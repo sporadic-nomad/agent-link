@@ -21,7 +21,7 @@ fn login_check_answers_only_for_verified_agents() {
         check("claude").map(|c| c.args),
         Some(&["auth", "status"][..])
     );
-    for id in ["opencode", "pi", "cursor"] {
+    for id in ["opencode", "pi", "cursor", "antigravity"] {
         assert!(check(id).is_none(), "{id}");
     }
     for id in registry.ids() {
@@ -89,6 +89,18 @@ mod unix {
             installed,
             signed_in,
         }
+    }
+
+    #[test]
+    fn antigravity_discovers_agy_and_reports_authentication_unknown() {
+        let dir = tempfile::tempdir().unwrap();
+        stub(
+            dir.path(),
+            "agy",
+            r#"test "$#" = 1 && test "$1" = --version && echo 1.5.17"#,
+        );
+        let results = probe_sh(&[builtin("antigravity")], &path_only(dir.path()));
+        assert_eq!(results["antigravity"], result(true, None));
     }
 
     /// A profile that is only launchers and a login check.

@@ -185,8 +185,8 @@ Direct child, and selected commands that exceed the shell line or PTY write limi
 Shell launches use fish quoting when the resolved Unix shell is named `fish`.
 Each relaunch uses the same arguments. See [PTY model selection and supported levels](docs/agents-and-delivery.md#pty-model-and-reasoning-effort).
 
-Any built-in id is accepted (`claude`, `opencode`, `pi`, `codex`, `cursor`), but verified
-submission requires a readable composer (see *Agent CLIs*). Launch, then wait
+The managed PTY example accepts `claude`, `opencode`, `pi`, `codex`, and `cursor`.
+Verified submission requires a readable composer (see *Agent CLIs*). Launch, then wait
 until the controller reports `Ready` ([`examples/agent_send.rs`](examples/agent_send.rs)):
 
 ```rust
@@ -254,7 +254,7 @@ cargo run -p agent-link --example rpc_child --features rpc
 ```
 
 `cat` stands in for an agent CLI in its stdio mode (`claude --print` with stream-json,
-`codex app-server`, `pi --mode rpc`, `opencode acp`). On unix it runs through your login
+`codex app-server`, `pi --mode rpc`, `opencode acp`, `agy acp`). On unix it runs through your login
 shell in a session of its own, as an agent would; on Windows it needs a `cat` on `PATH`
 ([`examples/rpc_child.rs`](examples/rpc_child.rs)):
 
@@ -479,6 +479,12 @@ result??;
 | pi | 0.85.1 | pre-trust flag; project-trust dialog |
 | opencode | 1.18.21 | no startup dialog |
 | cursor (**WIP**) | 2026.09.23 (trust); 2026.11.13 (`--force` login and isolated approval renderer) | pre-trust flag (saves a trust record); workspace-trust dialog; authenticated startup/composer unverified |
+
+The built-in `antigravity` profile discovers `agy`. For structured turns, launch
+`agy acp` with the `acp` feature. For a user-operated TUI, use a direct raw
+`Terminal`. Startup and verified PTY delivery through `AgentTerminal` are
+unsupported. [Antigravity setup and restore](docs/rpc-and-native-adapters.md#google-antigravity-cli)
+· [Recorded checks](docs/antigravity-validation.md)
 
 These versions describe the supplied screen evidence. Separate
 [recorded permission checks](docs/permission-validation.md) cover Codex `0.169.0`

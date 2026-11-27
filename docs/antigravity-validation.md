@@ -1,0 +1,40 @@
+# Google Antigravity CLI validation
+
+The `antigravity` profile resolves the `agy` executable. Structured stdio uses
+`agy acp` through the existing `AcpClient`. The checks below used Antigravity CLI
+1.5.17 on macOS arm64 on 2026-11-27. They used isolated temporary homes and
+workspaces, a cleared environment, and outbound connections restricted to loopback.
+The signed-out case had an empty home. Model turns used a dummy `GEMINI_API_KEY`
+and a scripted Gemini API peer named by `GOOGLE_GEMINI_BASE_URL`. The observations
+cover this binary and this local test context. Cloud sign-in, real model behavior,
+and native Linux and Windows behavior remain unverified.
+[Google's ACP guide](https://antigravity.google/docs/ide/extensions/acp/)
+
+| Operation | Observation |
+| --- | --- |
+| Initialize and authentication | The server identified itself as Antigravity ACP Server 1.5.17 and negotiated protocol version 1 even while signed out. Signed-out `session/new` returned native error `-32000` (`Authentication required`). |
+| Prompt and completion | With the local peer, the adapter delivered `PONG` as portable text, published a completed turn, and settled the prompt ticket with `stopReason: "end_turn"`. |
+| Exact-session restore | Fresh ACP processes resumed and loaded the exact ID issued by the initial process. This verifies request success and session identity. Replay contents and restored model context remain unverified. |
+| Cancellation | With the peer holding a model request open, the cancel ticket reported `Written` and the original prompt ticket returned `stopReason: "cancelled"`. |
+| Native permissions | An attempted workspace write requested `allow_once` or `reject_once`; choosing `reject_once` left the file absent. |
+| Unattended permissions | The same scripted write created the file with `agy acp --dangerously-skip-permissions` and no permission request. |
+| MCP | The initialize response omitted `mcpCapabilities.http`. Stdio MCP was untested. The profile declares no MCP attachment mapping. |
+| Raw PTY | A direct `Terminal::spawn` of `agy --dangerously-skip-permissions` at 110×32 had exact foreground ownership, enabled bracketed paste and displayed a color scheme picker. Confirming that choice exposed **Terms of Service & Data Use**, with interaction-data collection preselected. The check stopped at that screen. Ready composer and message delivery remain unverified. |
+
+The permission, cancellation, MCP and onboarding rows record the initial feasibility
+checks. The opt-in check below exercises the public profile on the same CLI version:
+the installation probe with unknown sign-in, signed-out initialization and failure to
+create a session, a local text turn, both exact-session restore operations, and the
+raw PTY color scheme screen. The smoke check sends no onboarding input.
+
+```sh
+python3 scripts/check_antigravity_acp.py --agy /absolute/path/to/agy
+```
+
+Run from a source checkout on macOS arm64 with Python 3, Cargo, the installed CLI
+1.5.17 and `/usr/bin/sandbox-exec`. Cargo builds the ignored Rust test outside the
+CLI sandbox. The script starts a loopback peer, creates disposable home and workspace
+directories, and runs `agy` through a sandboxed launcher with outbound access limited
+to the peer. The test uses a dummy credential, disables ACP telemetry, applies deadlines,
+and removes the temporary directories. Ordinary tests use offline fixtures and leave
+this check ignored.

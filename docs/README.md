@@ -110,4 +110,4 @@ These contracts guide host integration:
 
 ## Compatibility Evidence
 
-[Permission-default validation](permission-validation.md) records the versioned launch checks referenced by profile metadata. Native-adapter evidence and limitations are described in [RPC & Native Adapters](rpc-and-native-adapters.md#validation-evidence). These records describe measured operations, not blanket support for future CLI versions.
+[Permission-default validation](permission-validation.md) records the versioned launch checks referenced by profile metadata. [Antigravity CLI validation](antigravity-validation.md) records a local-peer check of `agy` 1.5.17. Native-adapter evidence and limitations are described in [RPC & Native Adapters](rpc-and-native-adapters.md#validation-evidence). These records describe measured operations, not blanket support for future CLI versions.

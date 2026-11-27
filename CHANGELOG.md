@@ -6,6 +6,14 @@ format. Versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
+### Added
+
+- Built-in Google Antigravity CLI profile (`antigravity`, launcher `agy`). Use
+  `AcpClient` with `agy acp` for structured prompts and exact-session restore,
+  or `Terminal` for a user-operated raw PTY. The installation probe leaves
+  sign-in unknown, and `AgentTerminal` rejects this profile before spawn.
+  [Local-peer evidence](docs/antigravity-validation.md)
+
 ## [0.3.1] — 2026-11-23
 
 ### Added

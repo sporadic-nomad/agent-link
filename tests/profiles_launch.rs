@@ -6,14 +6,14 @@
 use std::path::Path;
 use std::sync::Arc;
 
-use agent_link::agent::profiles::{ClaudeProfile, claude, opencode};
+use agent_link::agent::profiles::{ClaudeProfile, antigravity, claude, opencode};
 use agent_link::agent::{
     AgentProfile, Dialog, LaunchPlan, ModelChoice, Permissions, PreTrust, ProfileRegistry,
     RpcLaunch, RpcLaunchOptions, ShellKind, SignalHints, TrustPolicy, Unlock,
 };
 use agent_link::{Error, KnownTerminal};
 
-const IDS: [&str; 5] = ["claude", "opencode", "pi", "codex", "cursor"];
+const IDS: [&str; 6] = ["claude", "opencode", "pi", "codex", "cursor", "antigravity"];
 /// A cwd that does not exist, so it is used as given (an existing one is canonicalised).
 const CWD: &str = "/agent-link-test/a b";
 
@@ -73,6 +73,7 @@ fn explicit_unattended_launch_lines() {
     assert_eq!(posix("pi"), "pi --approve");
     assert_eq!(posix("opencode"), "opencode");
     assert_eq!(posix("cursor"), "agent --force --trust");
+    assert_eq!(posix("antigravity"), "agy --dangerously-skip-permissions");
 }
 
 #[test]
@@ -113,6 +114,7 @@ fn pre_trust_off_drops_only_the_trust_flags() {
     assert_eq!(off("cursor"), "agent --force");
     assert_eq!(off("claude"), "claude --permission-mode bypassPermissions");
     assert_eq!(off("opencode"), "opencode");
+    assert_eq!(off("antigravity"), "agy --dangerously-skip-permissions");
 }
 
 #[test]
@@ -141,7 +143,8 @@ fn agent_default_drops_the_unattended_args_and_env() {
             "opencode",
             "pi",
             "codex -c check_for_update_on_startup=false",
-            "agent"
+            "agent",
+            "agy"
         ]
     );
 }
@@ -256,7 +259,11 @@ fn opencode_gets_its_permission_env_as_a_default() {
 fn every_agent_posture_and_shell_gives_a_typable_line() {
     let postures = [Permissions::Unattended, Permissions::AgentDefault, custom()];
     for id in IDS {
-        let program = if id == "cursor" { "agent" } else { id };
+        let program = match id {
+            "cursor" => "agent",
+            "antigravity" => "agy",
+            _ => id,
+        };
         for perms in &postures {
             for pre_trust in [PreTrust::FlagsOnly, PreTrust::Off] {
                 for shell in [ShellKind::Posix, ShellKind::Cmd] {
@@ -698,10 +705,14 @@ fn rpc_launches_default_to_unattended_and_preserve_resume_and_probe_flags() {
             rpc("opencode", resume, probe).as_deref(),
             Some("opencode acp")
         );
+        assert_eq!(
+            rpc("antigravity", resume, probe).as_deref(),
+            Some("agy acp --dangerously-skip-permissions")
+        );
         assert_eq!(rpc("cursor", resume, probe), None);
     }
     // Only opencode carries an env default.
-    for id in ["claude", "pi", "codex"] {
+    for id in ["claude", "pi", "codex", "antigravity"] {
         let launch = profile(id).rpc_launch(false, false).unwrap();
         assert!(
             launch.env.is_empty() && launch.env_defaults.is_empty(),
@@ -724,6 +735,7 @@ fn rpc_native_and_custom_policies_replace_all_unattended_overrides() {
         ("claude", claude::CLAUDE_RPC_FLAGS),
         ("codex", codex::CODEX_RPC_FLAGS),
         ("opencode", opencode::OPENCODE_RPC_FLAGS),
+        ("antigravity", antigravity::ANTIGRAVITY_RPC_FLAGS),
         ("pi", pi::PI_RPC_FLAGS),
     ] {
         let p = profile(id);
@@ -866,7 +878,7 @@ fn login_checks_exist_only_for_verified_agents() {
     let claude = check("claude").expect("claude has a login check");
     assert_eq!(claude.args, ["auth", "status"]);
     assert_eq!(claude.signed_out_marker, "\"loggedIn\": false");
-    for id in ["opencode", "pi", "cursor"] {
+    for id in ["opencode", "pi", "cursor", "antigravity"] {
         assert!(check(id).is_none(), "{id}");
     }
     for id in IDS {
@@ -886,7 +898,8 @@ fn launchers_reset_commands_and_signals() {
             &["opencode"],
             &["pi"],
             &["codex"],
-            &["cursor-agent", "agent"]
+            &["cursor-agent", "agent"],
+            &["agy"]
         ]
     );
     let resets: Vec<Option<&str>> = IDS.iter().map(|id| profile(id).reset_command()).collect();
@@ -897,7 +910,8 @@ fn launchers_reset_commands_and_signals() {
             Some("/new"),
             Some("/new"),
             Some("/clear"),
-            Some("/new")
+            Some("/new"),
+            None
         ]
     );
     let hints = |title_spinner, sync_frames| SignalHints {
@@ -914,6 +928,7 @@ fn launchers_reset_commands_and_signals() {
             hints(false, Unlock::Always),
             hints(true, Unlock::Always),
             hints(false, Unlock::Never),
+            SignalHints::default(),
         ]
     );
 }
@@ -958,4 +973,27 @@ fn the_registry_holds_the_builtins_and_takes_overrides() {
     let mut empty = ProfileRegistry::new();
     assert!(empty.register(Arc::new(Scripted)).is_none());
     assert_eq!(empty.ids(), ["claude"]);
+}
+
+#[test]
+fn antigravity_managed_pty_is_rejected_before_direct_or_shell_spawn() {
+    use agent_link::agent::{AgentSpec, AgentTerminal, ScreenState};
+    use agent_link::{PtySize, SpawnSpec};
+
+    let p = profile("antigravity");
+    for text in ["Terms of Service & Data Use", "Ask anything\n> test"] {
+        assert_eq!(p.classify(text), ScreenState::Unknown);
+        assert_eq!(p.pending_input(text, "test"), None);
+    }
+
+    let cwd = std::env::temp_dir().join("agent-link-nonexistent-agy-workspace");
+    let size = PtySize { rows: 24, cols: 80 };
+    let direct = SpawnSpec::direct("nonexistent-agy-executable", ["--version"], &cwd, size);
+    let shell = SpawnSpec::shell(&cwd, size);
+    for spawn in [direct, shell] {
+        assert!(matches!(
+            AgentTerminal::spawn(spawn, AgentSpec::new(Arc::clone(&p))),
+            Err(Error::Unsupported(msg)) if msg.contains("managed PTY for antigravity")
+        ));
+    }
 }

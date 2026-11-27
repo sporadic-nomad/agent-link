@@ -1,8 +1,9 @@
 //! Real model turn over ACP stable-v1 (`acp` feature): run explicitly against an installed
-//! ACP-capable profile such as `opencode`.
+//! ACP-capable profile (`opencode` by default or `antigravity`).
 //!
 //! ```text
 //! cargo run -p agent-link --example acp_prompt --features acp
+//! cargo run -p agent-link --example acp_prompt --features acp -- antigravity
 //! ```
 
 use std::error::Error;
@@ -71,9 +72,13 @@ fn main() -> Result<(), Box<dyn Error>> {
         .to_str()
         .ok_or("current directory path must be valid UTF-8")?;
 
-    let profile = ProfileRegistry::builtin()
-        .get("opencode")
-        .ok_or("missing built-in opencode profile")?;
+    let id = std::env::args().nth(1).unwrap_or_else(|| "opencode".into());
+    let profile = match id.as_str() {
+        "opencode" | "antigravity" => ProfileRegistry::builtin()
+            .get(&id)
+            .ok_or("missing built-in ACP profile")?,
+        _ => return Err("usage: acp_prompt [opencode|antigravity]".into()),
+    };
     let launch = profile.rpc_launch_with_options(&RpcLaunchOptions::default())?;
     let spec = RpcSpawnSpec::new(launch, &cwd);
 

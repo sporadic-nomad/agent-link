@@ -82,8 +82,14 @@ impl AgentSpec {
         }
     }
 
-    /// Prepare an explicit selection before either tool rendering or child spawn.
-    fn selected_launch(&self, spec: &SpawnSpec, shell: ShellKind) -> Result<Option<LaunchPlan>> {
+    /// Check managed PTY support and prepare any explicit model choice before spawn.
+    fn prepare_launch(&self, spec: &SpawnSpec, shell: ShellKind) -> Result<Option<LaunchPlan>> {
+        if let Some(profile) = self.profile.as_ref().filter(|p| !p.supports_managed_pty()) {
+            return Err(crate::Error::Unsupported(format!(
+                "managed PTY for {}. Use Terminal for a raw PTY",
+                profile.id()
+            )));
+        }
         let Some(choice) = &self.model else {
             return Ok(None);
         };
@@ -248,7 +254,7 @@ impl AgentTerminal {
     ///   compatible with the base arguments. Its full quoted command must fit the
     ///   platform's canonical input line or the cmd.exe command-line limit.
     /// - [`Error::Unsupported`](crate::Error::Unsupported) if the profile cannot map
-    ///   the whole model and effort request.
+    ///   the whole model and effort request or does not support managed PTY use.
     /// - [`Error::InputTooLarge`](crate::Error::InputTooLarge) if an explicit choice
     ///   makes the quoted launch write, including the terminator and clear-line keys,
     ///   exceed [`max_write_bytes`](crate::InputLimits::max_write_bytes).
@@ -261,7 +267,7 @@ impl AgentTerminal {
     ) -> Result<(AgentTerminal, Receiver<Event>)> {
         agent.limits.validate()?;
         let shell = Self::resolve_shell(&mut spec);
-        let plan = agent.selected_launch(&spec, shell)?;
+        let plan = agent.prepare_launch(&spec, shell)?;
         Self::spawn_prepared(
             spec,
             agent,
@@ -308,7 +314,7 @@ impl AgentTerminal {
         }
         agent.limits.validate()?;
         let shell = Self::resolve_shell(&mut spec);
-        let plan = agent.selected_launch(&spec, shell)?;
+        let plan = agent.prepare_launch(&spec, shell)?;
         Self::spawn_prepared(
             spec,
             agent,
@@ -371,7 +377,7 @@ impl AgentTerminal {
         }
         agent.limits.validate()?;
         let shell = Self::resolve_shell(&mut spec);
-        let plan = agent.selected_launch(&spec, shell)?;
+        let plan = agent.prepare_launch(&spec, shell)?;
         Self::spawn_prepared(
             spec,
             agent,
@@ -511,7 +517,7 @@ impl AgentTerminal {
         })?;
         agent.limits.validate()?;
         let shell = Self::resolve_shell(&mut spec);
-        let mut plan = match (agent.selected_launch(&spec, shell)?, &spec.mode) {
+        let mut plan = match (agent.prepare_launch(&spec, shell)?, &spec.mode) {
             (Some(plan), _) => plan,
             (None, SpawnMode::Direct { program, args }) => {
                 let utf8 = |word: &std::ffi::OsStr| {
@@ -586,7 +592,7 @@ impl AgentTerminal {
             .ok_or_else(|| crate::Error::InvalidInput("tools require an agent profile".into()))?;
         agent.limits.validate()?;
         let shell = Self::resolve_shell(&mut spec);
-        let plan = if let Some(plan) = agent.selected_launch(&spec, shell)? {
+        let plan = if let Some(plan) = agent.prepare_launch(&spec, shell)? {
             plan.launch_line(shell, Some(spec.input_limits.max_write_bytes))?;
             tools.configure_pty(profile.as_ref(), plan)?
         } else if let SpawnMode::Direct { program, args } = &spec.mode {

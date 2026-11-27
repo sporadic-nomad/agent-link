@@ -1,4 +1,4 @@
-//! The built-in profiles: claude, codex, pi, opencode, cursor, and [`ProfileRegistry`].
+//! The built-in profiles: claude, codex, pi, opencode, cursor, antigravity, and [`ProfileRegistry`].
 //! Each module carries its marker sets and flags with the CLI version they were verified
 //! on.
 //!
@@ -21,6 +21,8 @@
 //! | [`AgentProfile::question_dialog`] | `AskUserQuestion` and its answer review (2.1.296) | Plan selections and notes (0.154.0) | — | `question` picker (1.18.21) | shell approval (2026.11.13-eacade1 packaged renderer) |
 //! | best-effort ambient questions (optional `questions`, any PTY: `observe_ambient_transcript_questions`, `OpenCodeAmbientQuestions`) | `AskUserQuestion` from the ambient transcript, relayed while its dialog shows it | Plan `request_user_input` from the ambient rollout, relayed while its dialog shows it | — | `GET /question` for the host-specified session of its TUI server after `spawn_with_ambient_feed` (1.18.21 shapes, declared) | — (its shell approval is read off the screen by `observe_questions`) |
 //! | screen evidence | 2.1.293; live smoke 2.1.295 | 0.154.0 (dialog wording since 0.142.5) | 0.85.1 | 1.18.21 | trust screen: cursor-agent 2026.09.23 |
+//!
+//! Antigravity uses the `agy` launcher. See [`AntigravityProfile`] for raw PTY and ACP.
 //!
 //! OSC 9;4 progress was not seen on any agent (no real turn measured).
 //! RPC permissions are configurable through
@@ -54,12 +56,13 @@
 //! let mut registry = ProfileRegistry::builtin();
 //! // claude without the bypass flag; its warning, should it show, is left to the user.
 //! registry.register(Arc::new(ClaudeProfile::accepting_bypass_warning(false)));
-//! assert_eq!(registry.ids(), ["claude", "opencode", "pi", "codex", "cursor"]);
+//! assert_eq!(registry.ids(), ["claude", "opencode", "pi", "codex", "cursor", "antigravity"]);
 //! ```
 
 /// Best-effort transcript sources for [`AgentProfile::ambient_turns`], on every platform.
 #[cfg(feature = "turns")]
 pub(in crate::agent) mod ambient;
+pub mod antigravity;
 pub mod claude;
 pub mod codex;
 pub mod cursor;
@@ -85,6 +88,7 @@ use std::sync::Arc;
 use super::compatibility::{Evidence, EvidenceKind};
 use super::{AgentProfile, ModelChoice};
 use crate::{Error, Result};
+pub use antigravity::AntigravityProfile;
 pub use claude::ClaudeProfile;
 pub use codex::CodexProfile;
 pub use cursor::CursorProfile;
@@ -189,7 +193,7 @@ fn long_model_args(
 }
 
 /// One instance of each built-in profile, in this order: claude, opencode, pi, codex,
-/// cursor.
+/// cursor, antigravity.
 pub fn builtin() -> Vec<Arc<dyn AgentProfile>> {
     vec![
         Arc::new(ClaudeProfile::new()),
@@ -197,6 +201,7 @@ pub fn builtin() -> Vec<Arc<dyn AgentProfile>> {
         Arc::new(PiProfile::new()),
         Arc::new(CodexProfile),
         Arc::new(CursorProfile),
+        Arc::new(AntigravityProfile),
     ]
 }
 
@@ -213,7 +218,7 @@ impl ProfileRegistry {
         Self::default()
     }
 
-    /// The built-ins ([`builtin`]): claude, opencode, pi, codex, cursor.
+    /// The built-ins ([`builtin`]): claude, opencode, pi, codex, cursor, antigravity.
     pub fn builtin() -> Self {
         Self {
             profiles: builtin(),
@@ -258,7 +263,10 @@ mod tests {
     #[test]
     fn builtin_ids_are_unique_and_in_order() {
         let ids: Vec<String> = builtin().iter().map(|p| p.id().to_string()).collect();
-        assert_eq!(ids, ["claude", "opencode", "pi", "codex", "cursor"]);
+        assert_eq!(
+            ids,
+            ["claude", "opencode", "pi", "codex", "cursor", "antigravity"]
+        );
         assert_eq!(ProfileRegistry::builtin().ids(), ids);
     }
 
@@ -283,7 +291,7 @@ mod tests {
         assert!(ProfileRegistry::new().ids().is_empty());
         assert_eq!(
             format!("{:?}", ProfileRegistry::builtin()),
-            r#"ProfileRegistry { ids: ["claude", "opencode", "pi", "codex", "cursor"] }"#
+            r#"ProfileRegistry { ids: ["claude", "opencode", "pi", "codex", "cursor", "antigravity"] }"#
         );
     }
 }

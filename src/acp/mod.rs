@@ -6,7 +6,10 @@
 //! timeout terminate the connection and settle tickets without automatic replay.
 //! Filesystem/terminal reverse methods are unadvertised and rejected with -32601.
 //! No SDK, async runtime, callbacks, persistence or automatic permission policy.
-//! Profile-based launches retain their existing unattended permission defaults.
+//! Use the built-in `opencode` or `antigravity` profile for ACP launch options.
+//! Profile-based launches use unattended permission settings by default.
+//! Antigravity restores using the exact session ID with [`AcpClient::session_load`]
+//! or [`AcpClient::session_resume`] after initialization.
 //! See `docs/rpc-and-native-adapters.md#agent-client-protocol-acp` in the public manual
 //! for the supported subset; its validation-evidence section records provenance.
 //!

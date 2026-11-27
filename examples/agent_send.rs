@@ -43,8 +43,17 @@ const DEFAULT_MESSAGE: &str = "Reply with the single word: pong";
 fn main() -> ExitCode {
     let registry = ProfileRegistry::builtin();
     let mut args = std::env::args().skip(1);
-    let Some(profile) = args.next().and_then(|id| registry.get(&id)) else {
-        let ids = registry.ids().join("|");
+    let Some(profile) = args
+        .next()
+        .and_then(|id| registry.get(&id))
+        .filter(|profile| profile.supports_managed_pty())
+    else {
+        let ids = registry
+            .ids()
+            .into_iter()
+            .filter(|id| registry.get(id).is_some_and(|p| p.supports_managed_pty()))
+            .collect::<Vec<_>>()
+            .join("|");
         eprintln!("usage: agent_send <{ids}> [message]");
         return ExitCode::from(2);
     };

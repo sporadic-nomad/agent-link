@@ -42,6 +42,23 @@ fn profile_evidence_artifacts_and_recorded_versions_exist() {
 }
 
 #[test]
+fn antigravity_distinguishes_the_raw_pty_from_managed_delivery() {
+    use agent_link::agent::compatibility::Support;
+
+    let profile = ProfileRegistry::builtin().get("antigravity").unwrap();
+    let metadata = profile.compatibility();
+    assert_eq!(metadata.pty, Support::Unsupported);
+    assert_eq!(metadata.rpc_launch, Support::Supported);
+    assert_eq!(metadata.login_check, Support::Unsupported);
+    assert!(metadata.evidence.iter().any(|record| {
+        record.operation == "raw PTY launch to interactive onboarding"
+            && record.kind == EvidenceKind::LiveCheck
+            && record.cli_version == Some("1.5.17")
+            && record.platform == Some("macos-aarch64")
+    }));
+}
+
+#[test]
 fn question_recognition_names_the_recorded_layout_for_each_builtin() {
     let registry = ProfileRegistry::builtin();
     for (id, version, fixture) in [

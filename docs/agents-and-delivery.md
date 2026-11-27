@@ -498,7 +498,7 @@ All `Duration` fields in `AgentSpec::timing` are clamped to `24 hours` at spawn.
 
 ## Built-in Profiles & Registry
 
-`ProfileRegistry::builtin()` registers five built-in profiles in order: `claude`, `opencode`, `pi`, `codex`, `cursor`.
+`ProfileRegistry::builtin()` registers six built-in profiles in order: `claude`, `opencode`, `pi`, `codex`, `cursor`, `antigravity`.
 
 | ID | Launchers | PTY Unattended Flags / Env | Pre-trust (`FlagsOnly`) | Reset | Composer Verification |
 | --- | --- | --- | --- | --- | --- |
@@ -507,6 +507,15 @@ All `Duration` fields in `AgentSpec::timing` are clamped to `24 hours` at spawn.
 | `pi` | `pi` | *(none needed)* | `--approve` (non-persistent; dialog steering uses `PiTrust::Persist` by default or `PiTrust::SessionOnly`) | `/new` | Measured (reads between `────` rules) |
 | `opencode` | `opencode` | `OPENCODE_PERMISSION={"*":"allow"}` env default | None (no startup dialog) | `/new` | **Unreadable** (`SubmitUnverified` on submit; opt-in `UnreadableComposer::EnterOnce`: one unverified Enter, `UnverifiedEnter`) |
 | `cursor` (**WIP**) | `cursor-agent`, `agent` | `--force` (on `agent`) | `--trust` (**persists** `~/.cursor/projects/<slug>/.workspace-trusted`) | `/new` | **Unreadable** (`SubmitUnverified` on submit; opt-in `UnreadableComposer::EnterOnce`: one unverified Enter, `UnverifiedEnter`) |
+
+`antigravity` (`agy`) provides a raw command plan through `AgentProfile::launch`.
+Use the plan's program and arguments with `SpawnSpec::direct`, merge its environment
+with `LaunchPlan::merge_env_into`, and use `Terminal::spawn` for a user-operated
+PTY. `AgentTerminal` returns `Error::Unsupported` before starting a shell or child
+for this profile. The user handles startup choices, including Terms of Service &
+Data Use. For programmatic prompting and session restoration use the ACP adapter.
+[Antigravity ACP](rpc-and-native-adapters.md#google-antigravity-cli)
+· [Recorded checks](antigravity-validation.md)
 
 With the optional `turns` feature, `opencode` also offers a best-effort ambient reply feed from its TUI's own server. It requires `AgentTerminal::spawn_with_ambient_feed`, which launches OpenCode with a loopback port and a fresh password. [Ambient OpenCode feed](pty-ambient-turns.md#opencode)
 

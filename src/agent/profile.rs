@@ -314,6 +314,13 @@ pub trait AgentProfile: Send + Sync {
     /// The agent's id (`claude`, `codex`, …).
     fn id(&self) -> &str;
 
+    /// Whether this profile can be used with [`AgentTerminal`](super::AgentTerminal).
+    /// Defaults to true. Profiles that only provide raw launch commands or structured
+    /// stdio can return false to reject managed PTY use before spawning a process.
+    fn supports_managed_pty(&self) -> bool {
+        true
+    }
+
     /// A recognised startup dialog in `text` (screen text or the raw rolling buffer), with
     /// the next key toward the profile's answer. When `text` holds several dialogs (a
     /// rolling buffer), the latest one counts.

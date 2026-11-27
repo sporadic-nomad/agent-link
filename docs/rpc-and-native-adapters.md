@@ -152,6 +152,33 @@ Enable `codex` (implies `rpc`, adds `serde_json`). Manages **one root thread per
 
 Enable `acp` (implies `rpc`, adds `serde_json`). Implements a bounded **stable-v1** JSON-RPC 2.0 subset (`protocolVersion: 1`, `clientCapabilities: {}` — no delegated fs/terminal methods; unsupported reverse requests receive `-32601`). Runnable example: [`examples/acp_prompt.rs`](../examples/acp_prompt.rs).
 
+### Google Antigravity CLI
+
+Install `agy` and configure authentication for the account or API key available to
+the child process. Enable `acp` and look up `ProfileRegistry::builtin().get("antigravity")`.
+Use its `rpc_launch_with_options` to build the launch for `RpcSpawnSpec`, then
+call `AcpClient::spawn`. A successful install probe or ACP initialization leaves
+authentication unconfirmed. The measured signed-out server initialized successfully
+and returned a native authentication error when creating a session.
+[Google's authentication guide](https://antigravity.google/docs/install?tab=cli)
+
+The default launches `agy acp --dangerously-skip-permissions`. Select
+`Permissions::AgentDefault` for the CLI's native policy, or `Permissions::Custom`
+for explicit arguments and environment. With native policy, handle permission
+requests through `AcpEvent::permission`. The profile offers no MCP attachment
+mapping. To restore, start a fresh ACP client using the same configuration and
+working directory, initialize, and send `session_resume` or `session_load` with
+the exact saved session ID. Each method requires its advertised capability.
+The launch options `resume` and `probe` leave the Antigravity command unchanged.
+
+The runnable example performs a real model turn with the default unattended policy.
+
+```text
+cargo run -p agent-link --example acp_prompt --features acp -- antigravity
+```
+
+[Antigravity 1.5.17 local-peer evidence and reproduction](antigravity-validation.md)
+
 ### Lifecycle & Methods (`AcpClient`)
 
 1. `AcpClient::spawn(spec, AcpLimits::default())` or `spawn_with_options(spec, AcpOptions)` -> `(client, events)`.

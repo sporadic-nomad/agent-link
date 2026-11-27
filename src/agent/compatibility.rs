@@ -78,7 +78,8 @@ impl Evidence {
 pub struct Compatibility {
     /// Implementation revision; built-ins use the crate version. Not the CLI version.
     pub revision: Option<&'static str>,
-    /// PTY screen interpretation and launch support.
+    /// Managed PTY support (screen interpretation and launch). Raw terminal launch
+    /// evidence can be recorded separately.
     pub pty: Support,
     /// Structured stdio launch support; does not imply a native protocol adapter.
     pub rpc_launch: Support,

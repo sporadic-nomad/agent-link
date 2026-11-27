@@ -10,6 +10,8 @@ The public `portable` module exposes versioned native-event projections (current
 `codex`, `acp` and `claude`); provider mappings and approval capabilities remain adapter-specific.
 Profiles expose operation-scoped compatibility evidence; optional probe reports keep
 runtime readiness and launch-context limitations separate from those declarations.
+Antigravity (`agy`) exposes a raw PTY command and `agy acp` through the existing
+ACP adapter. Its profile rejects managed `AgentTerminal` launches.
 The library has no UI or host-framework dependency. Optional `tools` prepares per-run
 consumer-owned CLI/MCP attachments and owns temporary configuration through child
 teardown; consumers still implement tools, IPC and server lifecycle.

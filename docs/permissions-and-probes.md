@@ -47,6 +47,11 @@ let launch = profile.rpc_launch_with_options(
 | `pi` | *(none; native tools run without approval)* | *(none)* |
 | `opencode` | `OPENCODE_PERMISSION={"*":"allow"}` env default | `OPENCODE_PERMISSION={"*":"allow"}` env default |
 | `cursor` | `--force` (explicit denies still apply) | `Error::Unsupported` |
+| `antigravity` | `--dangerously-skip-permissions` (raw PTY plan) | `agy acp --dangerously-skip-permissions` |
+
+The Antigravity install probe runs `agy --version` and leaves sign-in unknown.
+The profile supplies no pre-trust flags or startup steering.
+[Antigravity validation](antigravity-validation.md)
 
 For OpenCode, a narrow compatibility workaround (`profiles::opencode::OPENCODE_EXTERNAL_DIRECTORY_WORKAROUND` = `r#"{"external_directory":"allow"}"#`) is available for hosts that want to pre-allow external-directory reads in `task` subagents (which OpenCode 1.18.21–1.18.25 otherwise does not forward over ACP) without granting `{"*":"allow"}`. Pass it via `Permissions::Custom` env or `EnvPolicy::set`.
 
