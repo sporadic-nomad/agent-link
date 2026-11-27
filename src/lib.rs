@@ -74,8 +74,9 @@
 //! and next keystrokes, ready composer, or unsubmitted input), shell launch commands
 //! (`LaunchPlan` for approval posture and trust policy), reset command, `PATH` launchers,
 //! sign-in check and stdio launch. `agent::ProfileRegistry::builtin` includes `claude`,
-//! `opencode`, `pi`, `codex` and `cursor`. Cursor support is work in progress:
-//! authenticated unattended startup/composer behavior remains unverified.
+//! `opencode`, `pi`, `codex`, `cursor` and `antigravity`. Antigravity provides
+//! structured stdio through `agy acp` and a user-operated raw PTY. Cursor support is
+//! work in progress: authenticated unattended startup/composer behavior remains unverified.
 //!
 //! `agent::AgentTerminal` pairs a session with an agent controller: it types the launch
 //! line, steers startup dialogs within bounded budgets, and emits readiness (`AgentState`

@@ -87,6 +87,12 @@ fn check_raw_pty(profile: &dyn AgentProfile, root: &Path, url: &str) {
     assert_eq!(term.foreground().owner, ForegroundOwner::Agent);
     assert_eq!(term.foreground().confidence, Confidence::Exact);
     // Leave the entire onboarding flow to the user.
+    if std::env::var_os("AGENT_LINK_AGY_INJECT_HANG").is_some() {
+        std::fs::write(root.join("hang-ready"), b"").unwrap();
+        loop {
+            std::thread::park();
+        }
+    }
 }
 
 fn spawn(
@@ -225,5 +231,15 @@ fn antigravity_local_peer() {
         assert_eq!(client.snapshot().session_id.as_deref(), Some(id.as_str()));
     }
 
+    // Hold a live ACP session alongside the PTY to exercise cleanup of both.
+    let _held_acp = std::env::var_os("AGENT_LINK_AGY_INJECT_HANG").map(|_| {
+        spawn(
+            profile.as_ref(),
+            &root,
+            Some(&url),
+            Permissions::AgentDefault,
+            false,
+        )
+    });
     check_raw_pty(profile.as_ref(), &root, &url);
 }

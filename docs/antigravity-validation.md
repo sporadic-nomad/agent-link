@@ -32,9 +32,15 @@ python3 scripts/check_antigravity_acp.py --agy /absolute/path/to/agy
 ```
 
 Run from a source checkout on macOS arm64 with Python 3, Cargo, the installed CLI
-1.5.17 and `/usr/bin/sandbox-exec`. Cargo builds the ignored Rust test outside the
-CLI sandbox. The script starts a loopback peer, creates disposable home and workspace
-directories, and runs `agy` through a sandboxed launcher with outbound access limited
-to the peer. The test uses a dummy credential, disables ACP telemetry, applies deadlines,
-and removes the temporary directories. Ordinary tests use offline fixtures and leave
-this check ignored.
+1.5.17 and `/usr/bin/sandbox-exec`. The runner gives Cargo a build deadline and runs
+the compiled test directly under a separate deadline. It starts a loopback peer,
+creates disposable home and workspace directories, and runs `agy` with outbound
+access limited to the peer and subprocess creation denied. The test uses a dummy
+credential and disables ACP telemetry. Each launcher watches its own CLI child so
+the runner can confirm it has exited before closing the peer and removing the
+temporary directories, even if the Rust test is killed. Ordinary tests use offline
+fixtures and leave this check ignored.
+
+Append `--inject-hang` to check timeout cleanup. The test deliberately hangs with
+ACP and PTY sessions open. The runner kills the test, confirms CLI teardown, and
+verifies that the temporary directory was removed.
