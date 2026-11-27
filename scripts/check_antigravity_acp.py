@@ -77,6 +77,36 @@ class GeminiPeer(BaseHTTPRequestHandler):
 
 TEST_NAME = "antigravity_local_peer"
 CLEANUP_SECONDS = 5
+POLL_SECONDS = 0.1
+cancel_signal = None
+
+
+class Cancelled(Exception):
+    pass
+
+
+def request_cancel(signum, _frame):
+    # Defer unwinding until subprocesses and authorized watchers are tracked.
+    global cancel_signal
+    if cancel_signal is None:
+        cancel_signal = signal.Signals(signum)
+
+
+def check_cancel():
+    if cancel_signal is not None:
+        raise Cancelled
+
+
+def next_event(queue, deadline):
+    while True:
+        check_cancel()
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return None
+        events = queue.control(None, 1, min(remaining, POLL_SECONDS))
+        if events:
+            check_cancel()
+            return events[0]
 
 
 def stop_group(process):
@@ -110,14 +140,17 @@ def build_test(repo):
     # A file avoids waiting for stdout EOF from an inherited descriptor.
     with tempfile.TemporaryFile(mode="w+") as messages:
         with closing(select.kqueue()) as queue:
+            check_cancel()
             cargo = subprocess.Popen(
                 command, cwd=repo, stdout=messages, start_new_session=True,
             )
             try:
-                if watch_exit(queue, cargo) and not queue.control(None, 1, 180):
+                if (watch_exit(queue, cargo)
+                        and next_event(queue, time.monotonic() + 180) is None):
                     raise subprocess.TimeoutExpired(command, 180)
             finally:
                 status = stop_group(cargo)
+        check_cancel()
         messages.seek(0)
         executables = []
         for line in messages:
@@ -216,33 +249,35 @@ def run_test(executable, repo, env, listener, inject_hang):
             listener.fileno(), filter=select.KQ_FILTER_READ, flags=select.KQ_EV_ADD,
         )
         queue.control([accept], 0)
+        check_cancel()
         test = subprocess.Popen(command, cwd=repo, env=env, start_new_session=True)
         try:
             if watch_exit(queue, test):
                 while True:
-                    remaining = deadline - time.monotonic()
-                    events = queue.control(None, 1, remaining) if remaining > 0 else []
-                    if not events:
+                    event = next_event(queue, deadline)
+                    if event is None:
                         timed_out = True
                         break
-                    if events[0].filter == select.KQ_FILTER_PROC:
+                    if event.filter == select.KQ_FILTER_PROC:
                         break
                     try:
                         conn, _ = listener.accept()
                     except BlockingIOError:
                         continue
-                    conn.settimeout(min(remaining, CLEANUP_SECONDS))
+                    # Own the connection before permitting this watcher to launch agy.
+                    watches.append(conn)
+                    conn.settimeout(min(CLEANUP_SECONDS, max(0.01, deadline - time.monotonic())))
                     try:
                         conn.sendall(b"+")
                     except (BrokenPipeError, ConnectionResetError):
+                        watches.pop()
                         conn.close()
-                    else:
-                        watches.append(conn)
         finally:
             try:
                 stop_group(test)
             finally:
                 results = finish_watches(listener, watches)
+    check_cancel()
     if inject_hang:
         marker = Path(env["AGENT_LINK_AGY_SMOKE_ROOT"]) / "hang-ready"
         if not timed_out or not marker.is_file() or b"K" not in results:
@@ -328,4 +363,11 @@ if __name__ == "__main__":
     if sys.argv[1:2] == ["--watch-agy"]:
         # Both fork branches exit without flushing any inherited Python streams.
         os._exit(watch_agy(sys.argv[2], sys.argv[3:]) & 0xff)
-    main()
+    for signum in (signal.SIGTERM, signal.SIGINT):
+        signal.signal(signum, request_cancel)
+    try:
+        main()
+        check_cancel()
+    except Cancelled:
+        print(f"Antigravity smoke cancelled by {cancel_signal.name}", file=sys.stderr)
+        sys.exit(128 + cancel_signal)

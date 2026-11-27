@@ -41,6 +41,9 @@ the runner can confirm it has exited before closing the peer and removing the
 temporary directories, even if the Rust test is killed. Ordinary tests use offline
 fixtures and leave this check ignored.
 
+SIGTERM and Ctrl-C cancel the runner with a nonzero exit code after cleaning up
+the active build or test and its isolated files.
+
 Append `--inject-hang` to check timeout cleanup. The test deliberately hangs with
 ACP and PTY sessions open. The runner kills the test, confirms CLI teardown, and
 verifies that the temporary directory was removed.
