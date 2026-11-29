@@ -76,6 +76,9 @@ existed would ignore them. `AgentTools::rpc_launch` uses the same check.
   or extra arguments, the session flag stays after custom permission arguments, as before.
   `AgentTools::configure_rpc` has no profile, so it still refuses a launch with `--` if it
   has to add options, and so does `AgentTools::rpc_launch` if that `--` is an option's value.
+  `AgentTools::rpc_launch` also refuses a launch with `--` if it has to add options,
+  `resume` or `probe` is set, and there is no model or extra argument. Otherwise, the
+  session flag would be left after `--` and ignored.
 - **Program:** one executable name or an absolute path, without arguments. Relative paths
   are refused, because they could run a program from the working folder.
 - **Model:** an effort needs a model. The levels are the same as for
@@ -87,6 +90,11 @@ existed would ignore them. `AgentTools::rpc_launch` uses the same check.
 - **Extra arguments:** they must pass
   [`check_user_args`](permissions-and-probes.md#checking-operator-input). `--` is always
   refused, because tools or an adapter can still add options, such as Claude's resume ID.
+  **After custom permission arguments, the first extra argument must be an option.** Some
+  options take every bare word that follows. After `--allowedTools Read`, for example, an
+  extra `Bash` would allow another tool. This also applies to direct launches, even if a
+  model or session flag would come in between. There, `--` can also come first where it's
+  allowed.
   An unlisted option at the end could still take the next argument as its value. **The
   check finds conflicts. It doesn't show that the CLI accepts an option for this kind of
   launch.** For example, `codex app-server` doesn't list `--add-dir` (0.172.0).

@@ -114,12 +114,25 @@ let (terminal, events) = AgentTerminal::spawn(spec, agent)?;
   choose an effort.
 - An extra `--` is allowed only if nothing needs to follow it. It's refused if MCP tools
   add options, or if a `--` already ends the launch's own options. A `--` that is the value
-  of one of the launch's own options doesn't end them, but adding a model or MCP tools
-  after it returns `Error::InvalidInput`.
-- No shell reads the arguments, so shell quoting rules and line limits don't apply, and
-  line breaks are kept.
+  of one of the launch's own options doesn't end them, but MCP tools that add options
+  after it return `Error::InvalidInput`.
+- On Unix, no shell reads the arguments, so shell quoting rules and line limits don't
+  apply, and line breaks are kept. The same is true on Windows for a program given as the
+  full path of an existing `.exe`.
+- **Windows runs `.cmd` and `.bat` files, such as npm's `claude.cmd`, through `cmd.exe`,
+  and the terminal doesn't escape arguments for it.** Text after an `&` could run as
+  another command. A program name, or an `.exe` path that doesn't exist, can also start
+  one of these files. So unless the program is the full path of an existing `.exe`, the
+  builder refuses control characters and `% ^ & | < > !` in the program override, model,
+  extra arguments and tool options, including MCP URLs. It always refuses NUL on Windows.
+  It doesn't check the profile's own arguments, custom permission arguments or commands
+  that you build yourself. **These rules come from the portable-pty 0.9.0 source and
+  haven't been run on Windows.** Windows RPC launches use Rust's standard library, which
+  escapes arguments for these files.
 - `Debug` for the builder hides the model and extra arguments. **The finished `LaunchPlan`
-  shows every argument.**
+  shows every argument. On Windows, so do the `Error::Spawn` and the log entry for a direct
+  launch that fails to start. Don't show or log any of these if an argument may be
+  private.**
 
 ## Agent State, `blocking`, and `Activity`
 

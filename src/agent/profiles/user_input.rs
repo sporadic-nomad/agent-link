@@ -154,7 +154,10 @@ impl ArgRules {
     pub(super) fn options_end(&self, args: &[String]) -> usize {
         let mut at = 0;
         while let Some(word) = args.get(at).filter(|word| *word != "--") {
-            let takes_next = self.next_word == NextWord::Any && self.needs_value(word).is_some();
+            // `needs_value` ignores dashes for Go, but a word without one is never an option.
+            let takes_next = self.next_word == NextWord::Any
+                && word.starts_with('-')
+                && self.needs_value(word).is_some();
             at += if takes_next { 2 } else { 1 };
         }
         at.min(args.len())

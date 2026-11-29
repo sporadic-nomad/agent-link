@@ -286,7 +286,9 @@ impl AgentTools {
 
     /// Builds the profile's stdio launch with [`RpcLaunch::for_profile`], so unsupported
     /// options are refused first. Tool options go last, but before the launch's own `--`
-    /// ([`AgentProfile::options_end`]). Use the returned
+    /// ([`AgentProfile::options_end`]). If they would leave a session option after it, the
+    /// launch is refused with [`Error::InvalidInput`]. That can happen when `resume` or
+    /// `probe` is set without a model or extra arguments. Use the returned
     /// launch in RpcSpawnSpec and the matching native adapter, or implement its native
     /// protocol yourself. ACP definitions remain in `launch.tools` until sent by ACP.
     /// Performs bounded validation and optional temporary-file I/O; never spawns.
@@ -297,7 +299,15 @@ impl AgentTools {
     ) -> Result<RpcLaunch> {
         self.validate()?;
         let mut launch = RpcLaunch::for_profile(profile, options)?;
-        let operands = split_operands(profile, &mut launch.args);
+        // Such a launch can have its session option after its own `--`. Adding options
+        // before that `--` would let it run without resuming. Left whole, it's refused if
+        // options must be added.
+        let session_may_follow = (options.resume || options.probe) && !options.adds_arguments();
+        let operands = if session_may_follow {
+            Vec::new()
+        } else {
+            split_operands(profile, &mut launch.args)
+        };
         let backend = profile.mcp_backend(ToolTransport::Rpc);
         let mut launch = self.configure_rpc_optional(backend, launch)?;
         launch.args.extend(operands);

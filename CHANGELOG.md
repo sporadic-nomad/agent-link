@@ -41,11 +41,19 @@ format. Versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   - `DirectLaunchBuilder` builds the full command for a terminal that runs the agent
     without a shell, including permissions, trust, tools and these choices.
   - Extra arguments must pass `check_user_args`. An extra `--` is refused where it could
-    hide the launch's own arguments.
+    hide the launch's own arguments. After custom permission arguments, the first extra
+    argument must be an option, because a bare word could change the permissions.
+  - **On Windows, `cmd.exe` runs `.cmd` and `.bat` files, and direct launches don't escape
+    arguments for it.** Unless the program is the full path of an existing `.exe`,
+    `DirectLaunchBuilder` refuses control characters and `% ^ & | < > !` in anything it
+    adds. Direct commands that hosts build themselves aren't checked. If a direct launch
+    fails to start on Windows, its error and log entry show every argument. None of this
+    has been run on Windows.
   - Added options go before the `--` that ends the launch's own options. The new
     `AgentProfile::options_end` finds it. By default, it's the first standalone `--`.
     Claude, Pi and Antigravity skip one that is the value of an option they list.
-    `AgentTools::rpc_launch` now puts its options there too, instead of refusing the launch.
+    `AgentTools::rpc_launch` now puts its options there too, instead of refusing the
+    launch. It still refuses if that would leave a session option after the `--`.
     Launches that use none of these choices or tools keep their exact arguments.
   [RPC launches](docs/rpc-and-native-adapters.md#choosing-the-program-model-and-extra-arguments) ·
   [Direct launches](docs/agents-and-delivery.md#direct-launches)

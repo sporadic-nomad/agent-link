@@ -571,6 +571,112 @@ fn rpc_tool_options_stay_before_the_launchs_own_marker() {
     ));
 }
 
+fn custom_permissions(args: &[&str]) -> Permissions {
+    Permissions::Custom {
+        args: args.iter().map(|arg| arg.to_string()).collect(),
+        env: Vec::new(),
+    }
+}
+
+/// Without a model or extra arguments, the session option stays after the launch's own
+/// `--`, as it always has. Tool options must not make that launch work without it.
+#[test]
+fn rpc_tools_never_turn_a_session_option_into_an_operand() {
+    let registry = ProfileRegistry::builtin();
+    let own = ["--mine", "--", "operand"];
+    let options = RpcLaunchOptions::default().with_permissions(custom_permissions(&own));
+    let resumed = options.clone().with_resume(true);
+    let probe = options.clone().with_probe(true);
+    for (id, options) in [("claude", &resumed), ("pi", &resumed), ("pi", &probe)] {
+        let profile = registry.get(id).unwrap();
+        let refused = tools().rpc_launch(profile.as_ref(), options);
+        assert!(
+            matches!(&refused, Err(Error::InvalidInput(message)) if message.contains("end-of-options")),
+            "{id} {options:?}: {refused:?}"
+        );
+        // Command-line tools add no options, so the launch stays exactly as it was.
+        let cli_only = AgentTools::new().with_cli(CliTool::new(common::fake_agent_path(), "help"));
+        let launch = cli_only.rpc_launch(profile.as_ref(), options).unwrap();
+        let without_tools = RpcLaunch::for_profile(profile.as_ref(), options).unwrap();
+        assert_eq!(launch.args, without_tools.args, "{id}");
+    }
+
+    // Otherwise every option, including the session's, goes before the marker.
+    let claude = registry.get("claude").unwrap();
+    let with_extra = resumed.clone().with_extra_args(["--add-dir", "/extra"]);
+    let launch = tools().rpc_launch(claude.as_ref(), &with_extra).unwrap();
+    let config = config_path(&launch);
+    let config = config.to_str().unwrap();
+    assert_eq!(
+        launch.args[8..],
+        [
+            "--mine",
+            "--continue",
+            "--add-dir",
+            "/extra",
+            "--mcp-config",
+            config,
+            "--",
+            "operand"
+        ]
+    );
+    let launch = tools().rpc_launch(claude.as_ref(), &options).unwrap();
+    let config = config_path(&launch);
+    let config = config.to_str().unwrap();
+    assert_eq!(
+        launch.args[8..],
+        ["--mine", "--mcp-config", config, "--", "operand"]
+    );
+
+    // ACP servers are sent in a request, so a resumed launch doesn't change.
+    let opencode = registry.get("opencode").unwrap();
+    let launch = tools().rpc_launch(opencode.as_ref(), &resumed).unwrap();
+    assert_eq!(launch.args, ["acp", "--mine", "--", "operand"]);
+}
+
+/// The tool checks can't tell that this `--` is a value, so they refuse it.
+#[test]
+fn tool_options_are_refused_after_a_value_of_two_dashes() {
+    let home = tempfile::tempdir().unwrap();
+    let claude = ProfileRegistry::builtin().get("claude").unwrap();
+    let permissions = custom_permissions(&["--append-system-prompt", "--"]);
+    let options = RpcLaunchOptions::default().with_permissions(permissions.clone());
+    let tools = tools();
+    let rpc = tools.rpc_launch(claude.as_ref(), &options).map(|_| ());
+    let direct = DirectLaunchBuilder::new(claude.as_ref(), home.path())
+        .with_permissions(permissions)
+        .with_tools(&tools)
+        .build()
+        .map(|_| ());
+    for refused in [rpc, direct] {
+        assert!(
+            matches!(&refused, Err(Error::InvalidInput(message)) if message.contains("end-of-options")),
+            "{refused:?}"
+        );
+    }
+}
+
+/// Codex gets the URL as an argument, which `cmd.exe` would split at the `&` if `codex` is
+/// a `.cmd` file.
+#[test]
+fn direct_tool_options_are_checked_on_windows_too() {
+    let home = tempfile::tempdir().unwrap();
+    let codex = ProfileRegistry::builtin().get("codex").unwrap();
+    let url = "http://127.0.0.1:9123/mcp?a=1&b=2";
+    let tools = AgentTools::new().with_mcp(McpServer::http("app", url));
+    let built = DirectLaunchBuilder::new(codex.as_ref(), home.path())
+        .with_tools(&tools)
+        .build();
+    if cfg!(windows) {
+        assert!(
+            matches!(&built, Err(Error::InvalidInput(message)) if message.contains("cmd.exe")),
+            "{built:?}"
+        );
+    } else {
+        assert!(built.unwrap().args.last().unwrap().contains(url));
+    }
+}
+
 #[test]
 fn rpc_tools_follow_every_override_and_use_the_checked_builder() {
     let options = RpcLaunchOptions::default()

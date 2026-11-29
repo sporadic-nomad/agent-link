@@ -229,6 +229,22 @@ fn launch_options_refuse_what_claude_cannot_apply_or_could_hide() {
         args: vec!["--model=s3cret".into()],
         env: Vec::new(),
     };
+    // `--tools` takes bare words until the next option.
+    let several_values = Permissions::Custom {
+        args: vec!["--tools".into(), "Read".into()],
+        env: Vec::new(),
+    };
+    let extended = options
+        .clone()
+        .with_permissions(several_values)
+        .with_extra_args(["s3cret"]);
+    for stdio_approvals in [false, true] {
+        assert!(matches!(
+            launch_with_options(&extended, stdio_approvals),
+            Err(Error::InvalidInput(message))
+                if message.contains("first extra argument") && !message.contains("s3cret")
+        ));
+    }
     // `ClaudeSession::spawn` adds `--resume=ID` last, where `--` would make it a prompt.
     let marker = Permissions::Custom {
         args: vec!["--".into(), "s3cret".into()],

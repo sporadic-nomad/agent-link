@@ -301,14 +301,26 @@ impl ModelChoice {
 /// Checks that RPC and direct launches share, before the profile builds anything.
 pub(super) fn check_overrides(
     profile: &dyn AgentProfile,
+    permissions: &Permissions,
     launcher: Option<&str>,
     model: Option<&ModelChoice>,
     extra_args: &[String],
 ) -> Result<()> {
     launcher.map_or(Ok(()), check_launcher)?;
     model.map_or(Ok(()), ModelChoice::validate_ids)?;
-    if extra_args.is_empty() {
+    let Some(first) = extra_args.first() else {
         return Ok(());
+    };
+    // Some options take every bare word up to the next option, such as Claude's
+    // `--allowedTools`. `check_user_args` can't see an option before the extra arguments.
+    let has_custom_args =
+        matches!(permissions, Permissions::Custom { args, .. } if !args.is_empty());
+    if has_custom_args && (first == "-" || !first.starts_with('-')) {
+        return Err(Error::InvalidInput(
+            "with custom permission arguments, the first extra argument must be an option, \
+             because a bare word could change the permissions"
+                .into(),
+        ));
     }
     profile.check_user_args(extra_args)
 }
@@ -330,6 +342,38 @@ fn check_launcher(program: &str) -> Result<()> {
         return Err(Error::InvalidInput(
             "the program must be one executable name or an absolute path".into(),
         ));
+    }
+    Ok(())
+}
+
+/// Checks what a direct launch adds on Windows. Windows runs `.cmd` and `.bat` files
+/// through `cmd.exe`, which would run the text after an `&`, and `portable-pty` doesn't
+/// escape arguments for it. Its program search can swap the extension, so a name or a
+/// missing `.exe` can start one too. **Only the full path of an existing `.exe` is exempt.**
+fn check_windows_words<'a>(
+    program: &str,
+    words: impl IntoIterator<Item = &'a String>,
+) -> Result<()> {
+    let path = Path::new(program);
+    let extension = path.extension();
+    let is_exe = extension.is_some_and(|extension| extension.eq_ignore_ascii_case("exe"))
+        && path.is_absolute()
+        && path.is_file();
+    for word in words {
+        // Otherwise, `portable-pty` would repeat the argument in its own error.
+        if word.contains('\0') {
+            return Err(Error::InvalidInput(
+                "a direct launch cannot contain a NUL character".into(),
+            ));
+        }
+        if !is_exe && ShellKind::Cmd.validate_word(word).is_err() {
+            return Err(Error::InvalidInput(
+                "cmd.exe could run part of the program, model, extra arguments or tool \
+                 options: remove control characters and % ^ & | < > ! or use the full path \
+                 of an existing .exe file"
+                    .into(),
+            ));
+        }
     }
     Ok(())
 }
@@ -463,6 +507,12 @@ impl LaunchPlan {
                 "cannot append model arguments after an end-of-options marker".into(),
             ));
         }
+        self.extend_model_args(args)
+    }
+
+    /// Appends a model mapping, which must not be empty. The operands must already be
+    /// removed, so any `--` left is an option's value.
+    fn extend_model_args(&mut self, args: Vec<String>) -> Result<()> {
         if args.is_empty() {
             return Err(Error::InvalidInput(
                 "profile returned no arguments for a model choice".into(),
@@ -559,7 +609,8 @@ impl fmt::Debug for LaunchPlan {
 /// ```
 ///
 /// `Debug` hides the model and extra arguments. **The finished [`LaunchPlan`] shows all of
-/// its arguments, so don't log one whose extra arguments may be private.**
+/// its arguments, so don't log one whose extra arguments may be private.** On Windows, the
+/// error and log entry for a failed start show them too.
 pub struct DirectLaunchBuilder<'a> {
     profile: &'a dyn AgentProfile,
     cwd: &'a Path,
@@ -646,12 +697,22 @@ impl<'a> DirectLaunchBuilder<'a> {
     /// - [`Error::InvalidInput`] for an invalid program, model or effort, extra arguments
     ///   that [`AgentProfile::check_user_args`] refuses, or a model or tool setting that
     ///   the launch already has. An extra `--` is refused if tool options or the
-    ///   profile's own `--` would follow it.
+    ///   profile's own `--` would follow it. Tools that add options are refused if any
+    ///   earlier argument is `--`, even as an option's value. If
+    ///   [`Permissions::Custom`] has arguments, the first extra argument must be an option,
+    ///   because a bare word could become another value of the last one.
+    /// - [`Error::InvalidInput`], on Windows only, if the program override, model, extra
+    ///   arguments or tool options contain a control character or any of `% ^ & | < > !`.
+    ///   Windows runs `.cmd` and `.bat` files through `cmd.exe`, and their arguments
+    ///   aren't escaped for it. This doesn't apply if the program is the full path of an
+    ///   existing `.exe`, but NUL is always refused. The profile's own arguments and
+    ///   custom permission arguments aren't checked. This hasn't been run on Windows.
     /// - [`Error::Io`] if the tool files can't be written.
     pub fn build(self) -> Result<LaunchPlan> {
         let launcher = self.launcher_override.as_deref();
         check_overrides(
             self.profile,
+            &self.permissions,
             launcher,
             self.model.as_ref(),
             &self.extra_args,
@@ -664,15 +725,21 @@ impl<'a> DirectLaunchBuilder<'a> {
         if !operands.is_empty() {
             refuse_end_of_options(&self.extra_args)?;
         }
+        let own_args = plan.args.len();
         if let Some(choice) = &self.model {
             let args = self.profile.model_args(choice, &plan.args)?;
-            plan.append_model_args(args)?;
+            plan.extend_model_args(args)?;
         }
         plan.args.extend(self.extra_args);
         // This refuses an earlier `--` if it has to add options.
         #[cfg(feature = "tools")]
         if let Some(tools) = self.tools {
             plan = tools.configure_pty(self.profile, plan)?;
+        }
+        if cfg!(windows) {
+            let launcher = self.launcher_override.as_ref();
+            let program = launcher.unwrap_or(&plan.program);
+            check_windows_words(program, launcher.into_iter().chain(&plan.args[own_args..]))?;
         }
         plan.args.extend(operands);
         if let Some(program) = self.launcher_override {
@@ -784,6 +851,63 @@ mod tests {
         for program in refused.iter().chain(on_windows) {
             let error = check_launcher(program).unwrap_err();
             assert!(matches!(error, Error::InvalidInput(_)), "{program:?}");
+        }
+    }
+
+    /// The rule for Windows, tested on every platform with real files.
+    #[test]
+    fn only_an_existing_exe_path_can_take_text_that_cmd_would_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = |name: &str| dir.path().join(name).to_str().unwrap().to_owned();
+        let file = |name: &str| {
+            std::fs::write(path(name), "").unwrap();
+            path(name)
+        };
+        std::fs::create_dir(path("folder.exe")).unwrap();
+        let exes = [file("agent.exe"), file("OTHER.EXE")];
+        let others = [
+            "agent".to_owned(),
+            "agent.exe".to_owned(),
+            file("agent.cmd"),
+            file("agent.bat"),
+            file("agent"),
+            file("agent.exe.cmd"),
+            path("missing.exe"),
+            path("folder.exe"),
+        ];
+        let check = |program: &str, word: &str| {
+            let words = ["--safe".to_owned(), word.to_owned()];
+            check_windows_words(program, &words)
+        };
+        let special = "%^&|<>!\n\r\t\u{1b}".chars();
+        for word in special.map(|c| format!("s3cret{c}calc")) {
+            for program in &others {
+                let error = check(program, &word).unwrap_err();
+                assert!(matches!(error, Error::InvalidInput(_)), "{program}");
+                let text = error.to_string();
+                assert!(text.contains("cmd.exe"), "{text}");
+                assert!(!text.contains("s3cret"), "{text}");
+            }
+            for program in &exes {
+                check(program, &word).unwrap();
+            }
+        }
+        for program in others.iter().chain(&exes) {
+            for word in [
+                "",
+                "two words",
+                r#"say "hi""#,
+                r"C:\a b\",
+                "opus[1m]",
+                "a=b,c;d",
+            ] {
+                check(program, word).unwrap();
+            }
+            // `portable-pty` would repeat this argument in its own error.
+            let error = check(program, "s3cret\0").unwrap_err();
+            assert!(matches!(error, Error::InvalidInput(_)), "{program}");
+            assert!(!error.to_string().contains("s3cret"), "{error}");
+            check_windows_words(program, &[]).unwrap();
         }
     }
 

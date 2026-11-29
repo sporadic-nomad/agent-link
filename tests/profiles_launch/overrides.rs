@@ -581,6 +581,82 @@ fn a_marker_that_is_an_options_value_does_not_end_the_options() {
     );
 }
 
+/// Go's `flag` package reads only words with a dash as options, so this `i` is a value.
+#[test]
+fn a_bare_value_named_like_an_option_does_not_hide_the_marker() {
+    let args = ["--project", "i", "--", "note"];
+    let extra = safe_extra("antigravity");
+    let options = RpcLaunchOptions::default()
+        .with_permissions(custom_args(&args))
+        .with_extra_args(extra);
+    let expected = concat(&[&args[..2], &extra, &args[2..]]);
+    assert_eq!(rpc_args("antigravity", &options)[0], "acp");
+    assert_eq!(rpc_args("antigravity", &options)[1..], expected);
+    let plan = direct("antigravity", |b| {
+        b.with_permissions(custom_args(&args))
+            .with_extra_args(extra)
+    });
+    assert_eq!(plan.args, expected);
+    let antigravity = profile("antigravity");
+    let built = DirectLaunchBuilder::new(antigravity.as_ref(), Path::new(CWD))
+        .with_permissions(custom_args(&args))
+        .with_extra_args(["--", PRIVATE])
+        .build();
+    assert_invalid(built, "--", "the launch has its own marker");
+}
+
+/// Claude 2.1.332's `--help` lists `--allowedTools <tools...>`, `--tools <tools...>` and
+/// `--mcp-config <configs...>`. Each takes bare words until the next option. Pi gives an
+/// unknown option the next bare word.
+#[test]
+fn a_bare_extra_word_cannot_extend_custom_permission_arguments() {
+    for (id, args) in [
+        ("claude", &["--allowedTools", "Read"][..]),
+        ("claude", &["--tools", "Read"]),
+        ("claude", &["--mcp-config", "/host.json"]),
+        ("claude", &["--tools", "Read", "--", "operand"]),
+        ("pi", &["--read-only"]),
+    ] {
+        let custom = custom_args(args);
+        for word in [PRIVATE, "", "-"] {
+            let context = format!("{id} {args:?} {word:?}");
+            let extra = [word, "--verbose"];
+            let options = RpcLaunchOptions::default()
+                .with_permissions(custom.clone())
+                .with_extra_args(extra);
+            let conflict = "first extra argument";
+            assert_invalid(rpc(id, &options), conflict, &context);
+            let profile = profile(id);
+            let called_directly = profile.rpc_launch_with_options(&options);
+            assert_invalid(called_directly, conflict, &context);
+            let built = DirectLaunchBuilder::new(profile.as_ref(), Path::new(CWD))
+                .with_permissions(custom.clone())
+                .with_extra_args(extra)
+                .build();
+            assert_invalid(built, conflict, &context);
+        }
+    }
+
+    // An option first, or no custom arguments to extend.
+    let only_env = Permissions::Custom {
+        args: Vec::new(),
+        env: vec![kv("MINE", "1")],
+    };
+    for (permissions, extra) in [
+        (custom_args(&["--tools", "Read"]), ["--add-dir", "word"]),
+        (custom_args(&["--tools", "Read"]), ["--", "word"]),
+        (only_env, ["word", "--verbose"]),
+        (Permissions::AgentDefault, ["word", "--verbose"]),
+        (Permissions::Unattended, ["word", "--verbose"]),
+    ] {
+        let plan = direct("claude", |b| {
+            b.with_permissions(permissions.clone())
+                .with_extra_args(extra)
+        });
+        assert_eq!(plan.args[plan.args.len() - 2..], extra, "{permissions:?}");
+    }
+}
+
 /// A host profile for a CLI whose `--text` takes any word. `end` replaces its own answer.
 struct Operands {
     end: Option<usize>,
@@ -652,6 +728,39 @@ fn a_direct_launch_never_drops_a_model_that_maps_to_nothing() {
         .with_model(ModelChoice::new("m"))
         .build();
     assert_invalid(built, "model", "empty mapping");
+}
+
+/// The builder has already removed the real operands, so any other `--` is a value.
+#[test]
+fn a_direct_launch_adds_a_model_after_a_value_of_two_dashes() {
+    let args = ["--append-system-prompt", "--"];
+    for id in ["claude", "pi"] {
+        let choice = ModelChoice::new("m");
+        let expected = concat(&[&args, &["--model", "m"]]);
+        let plan = direct(id, |b| {
+            b.with_permissions(custom_args(&args))
+                .with_model(choice.clone())
+        });
+        assert_eq!(plan.args, expected, "{id}");
+        let options = RpcLaunchOptions::default()
+            .with_permissions(custom_args(&args))
+            .with_model(choice);
+        assert!(rpc_args(id, &options).ends_with(&expected), "{id}");
+    }
+    let host = |model: &[&str]| Operands {
+        end: None,
+        model: model.iter().map(|word| word.to_string()).collect(),
+    };
+    let build = |host: &Operands| {
+        DirectLaunchBuilder::new(host, Path::new(CWD))
+            .with_model(ModelChoice::new("m"))
+            .build()
+    };
+    assert_eq!(
+        build(&host(&["--use", "m"])).unwrap().args,
+        ["--text", "--", "--safe", "--use", "m", "--", "x"]
+    );
+    assert_invalid(build(&host(&[])), "model", "empty mapping");
 }
 
 /// `codex app-server` takes `-c`, so this is an extra argument that it can really use.
@@ -801,16 +910,50 @@ fn a_direct_launch_follows_the_given_profile_and_needs_no_shell() {
         .build()
         .unwrap();
     assert!(plan.args.is_empty(), "{plan:?}");
-    // No line is typed, so text that a shell couldn't carry is kept exactly.
+    // No line is typed, so text that a shell couldn't carry is kept exactly. On Windows,
+    // `claude` can be a `.cmd` file, which `cmd.exe` reads, so the same text is refused.
     let text = "100% \"two\"\nlines & more!";
-    let plan = direct("claude", |b| {
-        b.with_model(ModelChoice::new("%NAME%!"))
-            .with_extra_args(["--append-system-prompt", text])
-    });
-    assert_eq!(
-        plan.args[2..],
-        ["--model", "%NAME%!", "--append-system-prompt", text]
-    );
+    let claude = profile("claude");
+    let built = DirectLaunchBuilder::new(claude.as_ref(), Path::new(CWD))
+        .with_model(ModelChoice::new("%NAME%!"))
+        .with_extra_args(["--append-system-prompt", text])
+        .build();
+    if cfg!(windows) {
+        assert_invalid(built, "cmd.exe", "claude can be a .cmd file");
+    } else {
+        assert_eq!(
+            built.unwrap().args[2..],
+            ["--model", "%NAME%!", "--append-system-prompt", text]
+        );
+    }
+}
+
+/// Each kind of text that the builder adds is checked on Windows, and only there.
+#[test]
+fn windows_batch_files_never_get_text_that_cmd_would_run() {
+    let choice = |model: &str| ModelChoice::new(model);
+    for (case, model, extra, program) in [
+        ("model", "s3cret&calc", "--verbose", "claude"),
+        ("extra argument", "m", "--x=s3cret|calc", "claude"),
+        ("program", "m", "--verbose", "s3cret&claude"),
+        // The terminal can replace a missing `.exe` with the `.cmd` beside it.
+        ("bare .exe", "s3cret&calc", "--verbose", "claude.exe"),
+        ("missing .exe", "s3cret&calc", "--verbose", PROGRAM),
+    ] {
+        let claude = profile("claude");
+        let built = DirectLaunchBuilder::new(claude.as_ref(), Path::new(CWD))
+            .with_launcher_override(program)
+            .with_model(choice(model))
+            .with_extra_args([extra])
+            .build();
+        if cfg!(windows) {
+            assert_invalid(built, "cmd.exe", case);
+        } else {
+            let plan = built.unwrap();
+            assert_eq!(plan.program, program, "{case}");
+            assert_eq!(plan.args[2..], ["--model", model, extra], "{case}");
+        }
+    }
 }
 
 /// A host profile whose `rpc_launch_with_options` predates the overrides and ignores them.
@@ -902,6 +1045,13 @@ fn host_profiles_get_the_shared_checks_before_they_are_called() {
         (defaults.clone().with_launcher_override("./x"), "program"),
         (defaults.clone().with_model(ModelChoice::new("-m")), "model"),
         (defaults.clone().with_extra_args(["--"]), "--"),
+        (
+            defaults
+                .clone()
+                .with_permissions(custom())
+                .with_extra_args([PRIVATE]),
+            "first extra argument",
+        ),
         (
             defaults.with_extra_args(["--reserved", PRIVATE]),
             "--reserved",

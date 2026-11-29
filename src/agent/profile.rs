@@ -296,7 +296,9 @@ pub struct RpcLaunchOptions {
     /// The operator's own arguments, unquoted and already split. They go after the
     /// profile's arguments and the model, and before any tool options. They must pass
     /// [`AgentProfile::check_user_args`]. `--` is refused, because adapters and tools can
-    /// still add options after it, such as Claude's resume ID.
+    /// still add options after it, such as Claude's resume ID. If
+    /// [`Permissions::Custom`] has arguments, the first one here must be an option, because
+    /// a bare word could become another value of the last custom option.
     pub extra_args: Vec<String>,
 }
 
@@ -366,9 +368,20 @@ impl RpcLaunchOptions {
                 )));
             }
         }
-        let launcher = self.launcher_override.as_deref();
-        check_overrides(profile, launcher, self.model.as_ref(), &self.extra_args)?;
+        check_overrides(
+            profile,
+            &self.permissions,
+            self.launcher_override.as_deref(),
+            self.model.as_ref(),
+            &self.extra_args,
+        )?;
         refuse_end_of_options(&self.extra_args)
+    }
+
+    /// Whether these options add a model or extra arguments. If not, built-ins keep their
+    /// original argument order, with any session option after their own `--`.
+    pub(crate) fn adds_arguments(&self) -> bool {
+        self.model.is_some() || !self.extra_args.is_empty()
     }
 }
 
@@ -498,8 +511,9 @@ impl RpcLaunch {
     ///   override that [`AgentProfile::rpc_overrides`] doesn't report. The profile can also
     ///   return it, for example for an effort it doesn't have.
     /// - [`Error::InvalidInput`], also without calling that method, for an invalid program,
-    ///   model or effort, a `--` in the extra arguments, or ones that
-    ///   [`AgentProfile::check_user_args`] refuses. Built-ins also return it for a model
+    ///   model or effort, a `--` in the extra arguments, a bare first one after custom
+    ///   permission arguments, or ones that [`AgentProfile::check_user_args`] refuses.
+    ///   Built-ins also return it for a model
     ///   that the permission arguments already set.
     /// - Any other error from the profile.
     pub fn for_profile(
@@ -523,7 +537,7 @@ impl RpcLaunch {
     ) -> Result<Self> {
         // Checked here too, for hosts that call a built-in directly.
         options.check(profile)?;
-        let operands = if options.model.is_some() || !options.extra_args.is_empty() {
+        let operands = if options.adds_arguments() {
             split_operands(profile, &mut self.args)
         } else {
             Vec::new()
@@ -800,6 +814,7 @@ pub trait AgentProfile: Send + Sync {
     /// **Override this if an option can take `--` as its value.** Otherwise, options could
     /// be added between the two, which changes the value and turns the arguments after it
     /// into operands. Claude, Pi and Antigravity skip the values of the options they list.
+    /// Tools that add options still refuse any `--` before them, even a value.
     fn options_end(&self, args: &[String]) -> usize {
         args.iter()
             .position(|arg| arg == "--")
