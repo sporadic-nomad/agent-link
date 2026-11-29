@@ -263,6 +263,11 @@ required-features = ["acp", "test-support"]
 name = "claude_adapter"
 required-features = ["claude", "test-support"]
 
+# Opt-in checks of installed agent CLIs; its offline tests cover their privacy rules.
+[[test]]
+name = "evidence_live"
+required-features = ["acp", "claude", "codex"]
+
 [[test]]
 name = "example_behaviors"
 required-features = ["acp", "claude", "observers", "transcript", "test-support"]

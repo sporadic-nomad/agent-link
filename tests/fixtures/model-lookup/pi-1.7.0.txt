@@ -1,0 +1,4 @@
+provider            model            context  max-out  thinking  images
+made-up-provider-b  made-up-model-2  777      7.7K     no        yes   
+made-up-provider-a  made-up-model-3  7.7M     77K      yes       no    
+made-up-provider-b  made-up-model-1  77.7K    777      yes       yes   

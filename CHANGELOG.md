@@ -13,6 +13,20 @@ format. Versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   or `Terminal` for a user-operated raw PTY. The installation probe leaves
   sign-in unknown, and `AgentTerminal` rejects this profile before spawn.
   [Local-peer evidence](docs/antigravity-validation.md)
+- Recorded how Claude 2.1.332, Codex 0.172.0, OpenCode 2.4.2, Pi 1.7.0 and Antigravity
+  1.5.20 launch on macOS arm64. The model lookup samples are made up and show only each
+  list's format. **The OpenCode profile's `OPENCODE_PERMISSION` value doesn't give the main
+  session full access in 2.4.2**, which appears to ignore it. That last part comes from
+  reading the binary, not from a live test. What full access does for subagents isn't
+  known. Resumed Codex threads keep their saved model and effort instead of using `-c`
+  values.
+  **With `--safe-mode`**, Claude reports a resumed session's ID only after the first
+  message. A hook can report it earlier, so accept either order and always check the ID.
+  With `modelProvider: "gemini"` in a temporary home, Antigravity started a session with a
+  dummy `GEMINI_API_KEY` but not without one. No real key was tested. The opt-in tests are
+  in `tests/evidence_live.rs`, and each runs only when `AGENT_LINK_EVIDENCE_CHECK` names
+  it. No library behaviour or compatibility metadata changed.
+  [Results and limits](docs/agent-launch-validation.md)
 
 ## [0.3.1] — 2026-11-23
 

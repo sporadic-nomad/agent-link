@@ -1,0 +1,51 @@
+[
+  {
+    "data": [
+      {
+        "id": "made-up-id-b",
+        "model": "made-up-model-b",
+        "displayName": "Made-up label B",
+        "description": "Made-up text.",
+        "hidden": true,
+        "supportedReasoningEfforts": [
+          { "reasoningEffort": "xhigh", "description": "Made-up text." },
+          { "reasoningEffort": "minimal", "description": "Made-up text." }
+        ],
+        "defaultReasoningEffort": "minimal",
+        "isDefault": false
+      },
+      {
+        "id": "made-up-id-c",
+        "model": "made-up-model-c",
+        "displayName": "Made-up label C",
+        "description": "Made-up text.",
+        "hidden": false,
+        "supportedReasoningEfforts": [
+          { "reasoningEffort": "ultra", "description": "Made-up text." }
+        ],
+        "defaultReasoningEffort": "ultra",
+        "isDefault": true
+      }
+    ],
+    "nextCursor": "made-up-cursor-1"
+  },
+  {
+    "data": [
+      {
+        "id": "made-up-id-a",
+        "model": "made-up-model-a",
+        "displayName": "Made-up label A",
+        "description": "Made-up text.",
+        "hidden": false,
+        "supportedReasoningEfforts": [
+          { "reasoningEffort": "none", "description": "Made-up text." },
+          { "reasoningEffort": "max", "description": "Made-up text." },
+          { "reasoningEffort": "low", "description": "Made-up text." }
+        ],
+        "defaultReasoningEffort": "max",
+        "isDefault": false
+      }
+    ],
+    "nextCursor": null
+  }
+]

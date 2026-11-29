@@ -1,0 +1,33 @@
+{
+  "type": "control_response",
+  "response": {
+    "subtype": "success",
+    "request_id": "made-up-request",
+    "response": {
+      "models": [
+        {
+          "value": "made-up-model-c",
+          "resolvedModel": "made-up-resolved-c",
+          "displayName": "Made-up label C",
+          "description": "Made-up text."
+        },
+        {
+          "value": "made-up-model-a",
+          "resolvedModel": "made-up-resolved-a",
+          "displayName": "Made-up label A",
+          "description": "Made-up text.",
+          "supportsEffort": true,
+          "supportedEffortLevels": ["max", "low"]
+        },
+        {
+          "value": "made-up-model-b",
+          "resolvedModel": "made-up-resolved-b",
+          "displayName": "Made-up label B",
+          "description": "Made-up text.",
+          "supportsEffort": false,
+          "supportedEffortLevels": []
+        }
+      ]
+    }
+  }
+}
