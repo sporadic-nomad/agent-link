@@ -16,13 +16,14 @@ use std::sync::OnceLock;
 
 use regex::Regex;
 
+use super::user_input::{ArgRules, NextWord, Syntax, check_env, with_aws_keys, with_aws_routing};
 use crate::KnownTerminal;
 use crate::agent::detect::{
     dialog_at_bottom, from_last, has_all, has_any, pending_input_where, steer_two,
 };
 use crate::agent::{
     AgentProfile, Dialog, DialogKind, LaunchPlan, LoginCheck, ModelChoice, Permissions, RpcLaunch,
-    RpcLaunchOptions, ShellKind, SignalHints, TrustPolicy, Unlock,
+    RpcLaunchOptions, ShellKind, SignInCommand, SignalHints, TrustPolicy, Unlock,
 };
 use crate::screen::{cached, normalize};
 
@@ -81,6 +82,393 @@ const VALUE_OPTIONS: &[&str] = &[
     "--system-prompt-snapshot",
     "--tools",
 ];
+
+// Sources for the lists below are in docs/permissions-and-probes.md ("Profile facts").
+const API_KEY_ENV: &[&str] = with_aws_keys![
+    "ANTHROPIC_API_KEY",
+    "ANTHROPIC_AUTH_TOKEN",
+    "CLAUDE_CODE_OAUTH_TOKEN",
+    "CLAUDE_CODE_OAUTH_REFRESH_TOKEN",
+    "CLAUDE_CODE_OAUTH_SCOPES",
+    "ANTHROPIC_AWS_API_KEY",
+    "ANTHROPIC_FOUNDRY_API_KEY",
+    "ANTHROPIC_FOUNDRY_AUTH_TOKEN",
+    "ANTHROPIC_IDENTITY_TOKEN",
+    "ANTHROPIC_IDENTITY_TOKEN_FILE",
+    "CLAUDE_CODE_CLIENT_CERT",
+    "CLAUDE_CODE_CLIENT_KEY",
+    "CLAUDE_CODE_CLIENT_KEY_PASSPHRASE",
+    "AZURE_CLIENT_SECRET",
+    "CLAUDE_CODE_API_KEY_FILE_DESCRIPTOR",
+    "CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR",
+    "CLAUDE_CODE_GATEWAY_TOKEN",
+    "CLAUDE_CODE_GATEWAY_TOKEN_FILE_DESCRIPTOR",
+    "CLAUDE_CODE_HOST_CREDS_FILE",
+    "CLAUDE_CODE_HOST_AUTH_ENV_VAR",
+    "CLAUDE_CODE_SESSION_ACCESS_TOKEN",
+    "CLAUDE_CODE_SESSIONS_OAUTH_TOKEN",
+    "CLAUDE_SESSION_INGRESS_TOKEN_FILE",
+    "CLAUDE_CODE_WEBSOCKET_AUTH_FILE_DESCRIPTOR",
+    "AZURE_CLIENT_CERTIFICATE_PATH",
+    "AZURE_CLIENT_CERTIFICATE_PASSWORD",
+    "AZURE_PASSWORD",
+    "AZURE_FEDERATED_TOKEN_FILE",
+    "IDENTITY_HEADER",
+    "MSI_SECRET",
+    "CLOUDSDK_AUTH_ACCESS_TOKEN",
+    "CLOUDSDK_AUTH_ACCESS_TOKEN_FILE",
+];
+
+const ROUTING_ENV: &[&str] = with_aws_routing![
+    "ANTHROPIC_BASE_URL",
+    "ANTHROPIC_CUSTOM_HEADERS",
+    "ANTHROPIC_PROFILE",
+    "ANTHROPIC_FEDERATION_RULE_ID",
+    "ANTHROPIC_ORGANIZATION_ID",
+    "ANTHROPIC_SERVICE_ACCOUNT_ID",
+    "ANTHROPIC_WORKSPACE_ID",
+    "CLAUDE_CODE_USE_BEDROCK",
+    "CLAUDE_CODE_USE_VERTEX",
+    "CLAUDE_CODE_USE_FOUNDRY",
+    "CLAUDE_CODE_USE_MANTLE",
+    "CLAUDE_CODE_USE_ANTHROPIC_AWS",
+    "CLAUDE_CODE_USE_ANTHROPIC_GOOGLE_CLOUD",
+    "CLAUDE_CODE_SKIP_BEDROCK_AUTH",
+    "CLAUDE_CODE_SKIP_VERTEX_AUTH",
+    "CLAUDE_CODE_SKIP_FOUNDRY_AUTH",
+    "CLAUDE_CODE_SKIP_MANTLE_AUTH",
+    "CLAUDE_CODE_SKIP_ANTHROPIC_AWS_AUTH",
+    "CLAUDE_CODE_SKIP_ANTHROPIC_GOOGLE_CLOUD_AUTH",
+    "CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST",
+    "ANTHROPIC_BEDROCK_BASE_URL",
+    "ANTHROPIC_BEDROCK_MANTLE_BASE_URL",
+    "ANTHROPIC_BEDROCK_REGION_PREFIX",
+    "ANTHROPIC_SMALL_FAST_MODEL_AWS_REGION",
+    "ANTHROPIC_VERTEX_BASE_URL",
+    "ANTHROPIC_VERTEX_PROJECT_ID",
+    "CLOUD_ML_REGION",
+    "ANTHROPIC_FOUNDRY_BASE_URL",
+    "ANTHROPIC_FOUNDRY_RESOURCE",
+    "ANTHROPIC_AWS_BASE_URL",
+    "ANTHROPIC_AWS_WORKSPACE_ID",
+    "ANTHROPIC_GOOGLE_CLOUD_BASE_URL",
+    "ANTHROPIC_GOOGLE_CLOUD_LOCATION",
+    "ANTHROPIC_GOOGLE_CLOUD_PROJECT",
+    "ANTHROPIC_GOOGLE_CLOUD_WORKSPACE_ID",
+    "GOOGLE_APPLICATION_CREDENTIALS",
+    "GOOGLE_CLOUD_PROJECT",
+    "GCLOUD_PROJECT",
+    "AZURE_CLIENT_ID",
+    "AZURE_TENANT_ID",
+    "CLAUDE_CODE_API_BASE_URL",
+    "CLAUDE_CODE_CUSTOM_OAUTH_URL",
+    "CLAUDE_CODE_OAUTH_CLIENT_ID",
+    "ANTHROPIC_UNIX_SOCKET",
+    "CLAUDE_CODE_USE_GATEWAY",
+    "CLAUDE_LOCAL_OAUTH_API_BASE",
+    "CLAUDE_LOCAL_OAUTH_APPS_BASE",
+    "CLAUDE_LOCAL_OAUTH_CONSOLE_BASE",
+    "GOOGLE_CLOUD_QUOTA_PROJECT",
+    "GCE_METADATA_HOST",
+    "AZURE_USERNAME",
+    "AZURE_AUTHORITY_HOST",
+    "AZURE_TOKEN_CREDENTIALS",
+    "AZURE_CONFIG_DIR",
+    "AZURE_ADDITIONALLY_ALLOWED_TENANTS",
+    "AZURE_REGIONAL_AUTHORITY_NAME",
+    "AZURE_POD_IDENTITY_AUTHORITY_HOST",
+    "IDENTITY_ENDPOINT",
+    "MSI_ENDPOINT",
+    "IMDS_ENDPOINT",
+    "GCE_METADATA_IP",
+    "GCE_METADATA_ROOT",
+    "GOOGLE_API_CERTIFICATE_CONFIG",
+    "CLOUDSDK_CONFIG",
+    "CLOUDSDK_ACTIVE_CONFIG_NAME",
+    "CLOUDSDK_CORE_ACCOUNT",
+    "CLOUDSDK_CORE_PROJECT",
+    "ANTHROPIC_SCOPE",
+];
+
+/// Claude can also sign in with Anthropic profiles. 2.1.332 looks for them in
+/// `ANTHROPIC_CONFIG_DIR`, then `$XDG_CONFIG_HOME/anthropic`, then `~/.config/anthropic`.
+/// **Every `CLAUDE_CONFIG_DIR` shares that last folder.**
+const LOGIN_STORAGE_ENV: &[&str] = &[
+    "CLAUDE_SECURESTORAGE_CONFIG_DIR",
+    "ANTHROPIC_CONFIG_DIR",
+    "XDG_CONFIG_HOME",
+    "CLAUDE_CODE_FEDERATION_CACHE_DIR",
+    "CLAUDE_CODE_FORCE_WINDOWS_CREDMAN",
+];
+
+/// `CLAUDE_CODE_EXTRA_BODY` can replace any request field, including the model. The
+/// `ANTHROPIC_DEFAULT_*_MODEL` names change what `--model opus` and other aliases run.
+/// **`CLAUDE_CODE_SUBPROCESS_ENV_SCRUB` forces the default permission mode**, whatever the
+/// launch asks for. `CLAUDE_CODE_SANDBOXED`, `IS_DEMO` and `CLAUBBIT` can skip the folder
+/// trust prompt. `CLAUDE_CODE_CHILD_SESSION` can turn off saved sessions. Thinking settings can make
+/// the chosen effort fail, and subagent settings choose other models and efforts.
+const MANAGED_ENV: &[&str] = &[
+    "ANTHROPIC_MODEL",
+    "ANTHROPIC_DEFAULT_MODEL",
+    "CLAUDE_CODE_EFFORT_LEVEL",
+    "CLAUDE_CODE_EXTRA_BODY",
+    "CLAUDE_CODE_RESTRICTED",
+    "CLAUDE_CODE_SAFE_MODE",
+    "CLAUDE_CODE_SIMPLE",
+    "CLAUDE_CODE_SCRIPT_CAPS",
+    "CLAUDE_CODE_EVEN_MORE_DANGEROUSLY_SKIP_PERMISSIONS",
+    "CLAUDE_CODE_DISABLE_DANGEROUS_RM_TIMEOUT",
+    "CLAUDE_CODE_DISABLE_INLINE_SHELL_RM_PROMPT",
+    "CLAUDE_CODE_DISABLE_MOUNTED_DRIVE_RM_PROMPT",
+    "CLAUDE_CODE_DISABLE_SUBSTITUTION_RM_PROMPT",
+    "CLAUDE_CODE_STRICT_INLINE_SHELL_RM_PROMPT",
+    "CLAUDE_CODE_SKIP_PROMPT_HISTORY",
+    "CLAUDE_CODE_RESUME_INTERRUPTED_TURN",
+    "CLAUDE_CODE_PROJECT_DIR_NAME",
+    "ANTHROPIC_DEFAULT_OPUS_MODEL",
+    "ANTHROPIC_DEFAULT_SONNET_MODEL",
+    "ANTHROPIC_DEFAULT_HAIKU_MODEL",
+    "ANTHROPIC_DEFAULT_FABLE_MODEL",
+    "ANTHROPIC_SMALL_FAST_MODEL",
+    "CLAUDE_CODE_SANDBOXED",
+    "CLAUDE_CODE_RELAUNCH_HOME_TRUST",
+    "CLAUDE_CODE_RESUME_FROM_SESSION",
+    "CLAUDE_CODE_REMOTE_SDK_URL",
+    "CLAUDE_BG_SESSION_PERMISSION_RULES",
+    "CLAUDE_CODE_CLIENT_DATA_URL",
+    "CLAUDE_CODE_ALLOW_OTHER_MODELS",
+    "CLAUDE_CODE_IGNORE_PERSISTED_TRUST",
+    "CLAUDE_BG_WORKSPACE_TRUSTED",
+    "CLAUDE_CODE_RELAUNCH_BYPASS_SWITCH",
+    "CLAUDE_CODE_DISABLE_POWERSHELL_CMD_RM_DENY",
+    "CLAUDE_CODE_DISABLE_POWERSHELL_LIBRARY_LOAD_GUARD",
+    "CLAUDE_CODE_DISABLE_REDIRECT_DENY_RECHECK",
+    "MAX_THINKING_TOKENS",
+    "CLAUDE_CODE_DISABLE_THINKING",
+    "CLAUDE_CODE_DISABLE_ADAPTIVE_THINKING",
+    "CLAUDE_CODE_SUBAGENT_MODEL",
+    "CLAUDE_CODE_SUBAGENT_MODEL_FORCE",
+    "CLAUDE_CODE_SUBAGENT_EFFORT",
+    "CLAUDE_CODE_WORKFLOW_SUBAGENT_MODEL",
+    "CLAUDE_CODE_SUBPROCESS_ENV_SCRUB",
+    "CLAUDE_CODE_BRIDGE_CHILD_HELD_TO_AUTO",
+    "CLAUDE_CODE_BRIDGE_CHILD_AUTO_DEFAULT",
+    "CLAUDE_CODE_BRIDGE_CHILD_MACHINE_SETTINGS",
+    "IS_DEMO",
+    "CLAUBBIT",
+    "CLAUDE_CODE_CHILD_SESSION",
+    "CLAUDE_CODE_DISABLE_EXPORTED_VARIABLE_PROMPT",
+    "CLAUDE_CODE_DISABLE_POWERSHELL_ALIAS_SHADOW_CHECK",
+    "CLAUDE_CODE_RESTRICT_PERSONAL_CONFIG",
+];
+
+/// Settings files, agents and `--bare` can each change access, the model or the login.
+const REFUSED_OPTIONS: &[&str] = &[
+    "--permission-mode",
+    "--permission-prompts",
+    "--permission-prompt-tool",
+    "--dangerously-skip-permissions",
+    "--allow-dangerously-skip-permissions",
+    "--enable-auto-mode",
+    "--allowedTools",
+    "--allowed-tools",
+    "--disallowedTools",
+    "--disallowed-tools",
+    "--tools",
+    "--restricted",
+    "--remote-control",
+    "--rc",
+    "--settings",
+    "--managed-settings",
+    "--setting-sources",
+    "--bare",
+    "--safe-mode",
+    "--agent",
+    "--agents",
+    "--sdk-url",
+    "--model",
+    "--fallback-model",
+    "--effort",
+    "--continue",
+    "-c",
+    "--resume",
+    "-r",
+    "--resume-session-at",
+    "--session-id",
+    "--fork-session",
+    "--from-pr",
+    "--no-session-persistence",
+    "--cloud",
+    "--remote",
+    "--environment",
+    "--teleport",
+    "--desktop",
+    "--background",
+    "--bg",
+    "--exec",
+    "--worktree",
+    "-w",
+    "--tmux",
+    "--mcp-config",
+    "--strict-mcp-config",
+    "--print",
+    "-p",
+    "--input-format",
+    "--output-format",
+    "--init-only",
+    "--inherit-permission-mode",
+    "--plan-mode-required",
+    "--trust-workspace",
+    "--trusted-folder",
+    "--managed-settings-in-initialize",
+    "--project-config-root",
+    "--forward-home-settings",
+    "--cwd",
+    "--agent-type",
+    "--agent-id",
+    "--agent-name",
+    "--team-name",
+    "--pool",
+    "--project",
+    "--routine",
+    "--runner-declares",
+    "--client-data-url",
+    "--host-auth-is-org-sign-in",
+    "--parent-session-id",
+    "--attach-serve",
+    "--session-began-as-copy",
+    "--session-mirror",
+    "--session-tunnel",
+    "--messaging-socket-path",
+    "--rewind-files",
+    "--resume-drops-turn",
+    "--reply-on-resume",
+    "--allow-other-models",
+    "--deep-link-origin",
+    "--deep-link-cwd-b64",
+    "--deep-link-repo",
+    "--deep-link-last-fetch",
+    "--ignore-persisted-trust",
+    "--thinking",
+    "--max-thinking-tokens",
+    "--advisor",
+    "--handle-uri",
+    "--await-claim",
+    "--await-initialize",
+    "--initialize-fields",
+    "--channels",
+    "--dangerously-load-development-channels",
+];
+
+/// More 2.1.332 options that always need a value. Most aren't in `--help`. They're separate
+/// because `model_args` also uses `VALUE_OPTIONS`, and launches must not change.
+const MORE_VALUE_OPTIONS: &[&str] = &[
+    "--append-subagent-system-prompt",
+    "--append-subagent-system-prompt-file",
+    "--plan-mode-instructions",
+    "--max-turns",
+    "--task-budget",
+    "--thinking-display",
+    "--plugin-dir-no-mcp",
+    "--fast-mode",
+    "--proactivity",
+    "--prefill",
+    "--workload",
+    "--teammate-mode",
+    "--watch-artifact",
+    "--watch-artifact-no-autoreact",
+    "--ref",
+    "--on-branch",
+    "--correlation-id",
+    "--metadata",
+    "--prefill-b64",
+    "--agent-color",
+    "--lead-verify-key",
+];
+
+/// `refused_anywhere` has the refused flags that 2.1.332 looks for before normal parsing.
+/// It finds `--bare` and `--safe-mode` in every word before `--`, and
+/// `--ignore-persisted-trust`, `--session-tunnel`, `--handle-uri` and `--tmux` with
+/// `--worktree` in every word. Its other lookups skip the values of options they know, but that could change,
+/// so all of them are refused anywhere.
+const ARG_RULES: ArgRules = ArgRules {
+    agent: "claude",
+    syntax: Syntax::Joined,
+    refused: REFUSED_OPTIONS,
+    refused_anywhere: &[
+        "--settings",
+        "--managed-settings",
+        "--setting-sources",
+        "--bare",
+        "--safe-mode",
+        "--restricted",
+        "--sdk-url",
+        "--print",
+        "-p",
+        "--init-only",
+        "--input-format",
+        "--output-format",
+        "--background",
+        "--bg",
+        "--mcp-config",
+        "--strict-mcp-config",
+        "--session-id",
+        "--no-session-persistence",
+        "--ignore-persisted-trust",
+        "--session-tunnel",
+        "--tmux",
+        "--worktree",
+        "-w",
+        "--handle-uri",
+    ],
+    value_options: &[VALUE_OPTIONS, MORE_VALUE_OPTIONS],
+    next_word: NextWord::Any,
+    subcommands: &[
+        "agents",
+        "attach",
+        "auth",
+        "auto-mode",
+        "daemon",
+        "doctor",
+        "gateway",
+        "import",
+        "install",
+        "kill",
+        "logs",
+        "mcp",
+        "plugin",
+        "plugins",
+        "purge",
+        "remote-control",
+        "rc",
+        "remote",
+        "sync",
+        "bridge",
+        "import-conversations",
+        "workspace-trust",
+        "design-login",
+        "edit-hook",
+        "respawn",
+        "rm",
+        "self-hosted-runner",
+        "setup-token",
+        "stop",
+        "ultrareview",
+        "update",
+        "upgrade",
+        "edit-permission-rules",
+        "edit-memory-settings",
+        "edit-skill-overrides",
+        "edit-sandbox-settings",
+        "edit-chrome-settings",
+        "worktree-hook",
+        "project",
+        "sandbox",
+        "apply-project-settings",
+    ],
+    refused_operand: None,
+    config: None,
+};
 
 /// Claude's transport-only stdio flags: stream-json in and out, partial messages and
 /// echoed user messages. The profile adds `--permission-mode bypassPermissions` under
@@ -419,6 +807,42 @@ impl AgentProfile for ClaudeProfile {
             args: &["auth", "status"],
             signed_out_marker: "\"loggedIn\": false",
         })
+    }
+
+    fn display_name(&self) -> &str {
+        "Claude"
+    }
+
+    fn homepage(&self) -> Option<&str> {
+        Some("https://claude.com/product/claude-code")
+    }
+
+    fn config_dir_env(&self) -> Option<&'static str> {
+        Some("CLAUDE_CONFIG_DIR")
+    }
+
+    fn api_key_env(&self) -> &'static [&'static str] {
+        API_KEY_ENV
+    }
+
+    fn routing_env(&self) -> &'static [&'static str] {
+        ROUTING_ENV
+    }
+
+    fn login_storage_env(&self) -> &'static [&'static str] {
+        LOGIN_STORAGE_ENV
+    }
+
+    fn sign_in_command(&self) -> Option<SignInCommand> {
+        Some(SignInCommand::Fixed(&["auth", "login"]))
+    }
+
+    fn check_user_args(&self, args: &[String]) -> crate::Result<()> {
+        ARG_RULES.check(args)
+    }
+
+    fn check_user_env(&self, name: &str) -> crate::Result<()> {
+        check_env(self.id(), name, self.config_dir_env(), MANAGED_ENV)
     }
 
     /// `probe` changes nothing: claude has no "no session" flag here.

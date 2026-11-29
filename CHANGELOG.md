@@ -13,6 +13,16 @@ format. Versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   or `Terminal` for a user-operated raw PTY. The installation probe leaves
   sign-in unknown, and `AgentTerminal` rejects this profile before spawn.
   [Local-peer evidence](docs/antigravity-validation.md)
+- `AgentProfile` now describes each agent for a host's settings: `display_name`,
+  `homepage`, `config_dir_env`, `api_key_env`, `routing_env`, `login_storage_env`,
+  `sign_in_command` and `separation_evidence`. `check_user_args` and `check_user_env` check
+  the arguments and variable names that an operator adds. Built-ins refuse ones that change
+  access or something the host manages, and routing arguments. Errors never repeat a value.
+  All of these methods have defaults, so existing profiles still build and accept all
+  input. No launch runs the checks, and launches haven't changed. The new types are
+  `SignInCommand` and `SeparationEvidence`. **No profile has separation evidence yet, so
+  separate logins are unproven for every agent.**
+  [Sources, gaps and rules](docs/permissions-and-probes.md#profile-facts)
 - Recorded how Claude 2.1.332, Codex 0.172.0, OpenCode 2.4.2, Pi 1.7.0 and Antigravity
   1.5.20 launch on macOS arm64. The model lookup samples are made up and show only each
   list's format. **The OpenCode profile's `OPENCODE_PERMISSION` value doesn't give the main

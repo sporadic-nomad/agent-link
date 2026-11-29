@@ -1,6 +1,6 @@
 # Permissions, Trust, Compatibility & CLI Probes
 
-This chapter covers permission postures (`Permissions`), folder-trust steering (`TrustPolicy`), foreground trust (`ForegroundPolicy`), static profile compatibility metadata, and runtime CLI probes (`probe` feature).
+This chapter covers permission postures (`Permissions`), folder-trust steering (`TrustPolicy`), foreground trust (`ForegroundPolicy`), static profile compatibility metadata, profile facts and checks of operator input, and runtime CLI probes (`probe` feature).
 
 **Prev:** [Agents & Delivery](agents-and-delivery.md) · **Next:** [RPC & Native Adapters](rpc-and-native-adapters.md)
 
@@ -94,6 +94,108 @@ Without spawning anything, `profile.compatibility()` returns `agent::compatibili
 - `evidence: &'static [Evidence]` — operation-scoped provenance records naming `operation`, `kind` (`Declaration`, `Negotiated`, `SyntheticFixture`, `CapturedTerminal`, `CapturedTranscript`, `LiveCheck`), optional `cli_version` / `platform`, and `source`.
 
 Claude has separate `CapturedTranscript` records for binding the writer and parsing final replies. Both cover direct PTY launches of Claude Code 2.1.296 on macOS arm64. The host must control the configuration directory and enforce one writer per observed session. The capture shows a second CLI resuming an active UUID and appending indistinguishable turns. [Paired recordings](../tests/fixtures/transcripts/claude-2.1.296/README.md)
+
+---
+
+## Profile facts
+
+`AgentProfile` describes each CLI for a host's settings. These methods start nothing, and
+all have defaults, so existing host profiles still build: the display name is the ID, and
+the other facts are empty.
+
+| Method | What it returns |
+| --- | --- |
+| `display_name()`, `homepage()` | The agent's name and home page |
+| `config_dir_env()` | The variable that moves its config folder |
+| `api_key_env()` | Variables that hold a credential, or name a file that holds one |
+| `routing_env()` | Variables that choose where requests go, or as whom, including where a cloud account's credentials are found |
+| `login_storage_env()` | Other variables that move where logins, or state that may hold one, are kept |
+| `sign_in_command()` | `SignInCommand`. Use `args(provider)`. Only Pi needs a provider |
+| `separation_evidence()` | Tests of whether two config folders keep separate logins |
+
+**No separation evidence means unproven, and no built-in has any yet.** A record is either
+a pass (CLI version, operating system, architecture and date) or a known problem. A
+problem's version range includes both ends and may have no known end. The host compares
+the versions.
+
+| Profile | Config folder | Sign-in command |
+| --- | --- | --- |
+| `claude` | `CLAUDE_CONFIG_DIR` | `claude auth login` |
+| `codex` | `CODEX_HOME` | `codex login` |
+| `opencode` | `OPENCODE_CONFIG_DIR` | `opencode auth login` |
+| `pi` | `PI_CODING_AGENT_DIR` | `pi auth login <provider>` |
+| `cursor` | `CURSOR_CONFIG_DIR` | `agent login` (or `cursor-agent login`) |
+| `antigravity` | none | `agy acp --login` |
+
+### Sources and gaps
+
+The lists were checked on November 29, 2026. "Program" means that the name was found in the
+installed macOS arm64 program, **which doesn't show what it does**. No list was tested by
+signing in. The AWS SDK's standard variables are in the Claude, Codex, OpenCode and Pi
+lists. Claude's and Pi's docs cover some of them, and the rest are AWS SDK names. Claude's
+Azure and Google names, and OpenCode's and Pi's OpenAI, Anthropic and Google names, also
+include ones from the SDKs bundled with them. A cloud account's folders, such as
+`AWS_LOGIN_CACHE_DIRECTORY`, `AZURE_CONFIG_DIR` and `CLOUDSDK_CONFIG`, are routing
+variables. They choose a cloud account and don't move the agent's own login.
+
+| Profile | Sources | Known gaps |
+| --- | --- | --- |
+| Claude 2.1.332 | [Variables](https://code.claude.com/docs/en/env-vars), [sign-in order](https://code.claude.com/docs/en/authentication), [Bedrock](https://code.claude.com/docs/en/amazon-bedrock), [Vertex](https://code.claude.com/docs/en/google-vertex-ai), [Foundry](https://code.claude.com/docs/en/microsoft-foundry), [AWS](https://code.claude.com/docs/en/claude-platform-on-aws), [federation and profiles](https://platform.claude.com/docs/en/manage-claude/wif-reference), `--help`. Program only: `CLAUDE_SECURESTORAGE_CONFIG_DIR`, `XDG_CONFIG_HOME`, `CLAUDE_CODE_FEDERATION_CACHE_DIR`, `CLAUDE_CODE_FORCE_WINDOWS_CREDMAN`, `AZURE_*`, every variable here that isn't on those pages, and hidden options such as `--pool` | **An Anthropic profile in the default folder (`~/.config/anthropic`, or `%APPDATA%\Anthropic`) can sign in every `CLAUDE_CONFIG_DIR`. Removing variables doesn't stop that.** There are many undocumented variables, so more may matter. `VERTEX_REGION_*` names depend on the model and only choose a region, so they aren't listed |
+| Codex 0.172.0 | [Variables](https://learn.chatgpt.com/docs/config-file/environment-variables), [config keys](https://learn.chatgpt.com/docs/config-file/config-reference), [sign-in](https://learn.chatgpt.com/docs/auth), `--help`. Program only: every variable here that isn't on those pages, such as `OPENAI_BASE_URL`, `CODEX_OSS_*` and `CODEX_EXEC_SERVER_URL`, plus `--not-so-yolo`, some subcommands and some config keys | A custom provider's `env_key` can name any variable. `CODEX_SQLITE_HOME` isn't known to hold a login. It's listed so that accounts don't share state. Logins can be in the system keyring, and whether they are separate there is untested |
+| OpenCode 2.4.2 | [Providers](https://opencode.ai/docs/providers/), [CLI](https://opencode.ai/docs/cli/), [models.dev](https://models.dev/api.json), `--help`. Program only: `OPENCODE_CONFIG_DIR`, `OPENCODE_CONFIG`, `OPENCODE_CONFIG_CONTENT`, `OPENCODE_CLI_CONFIG_CONTENT`, `OPENCODE_PASSWORD`, `OPENCODE_MODELS_*`, `XDG_*`. From 1.x: `OPENCODE_AUTH_CONTENT`, `OPENCODE_PERMISSION` | **The key list is incomplete.** Providers can use any variable that models.dev names, and it named 321. The shared background service can also have its own environment |
+| Pi 1.7.0 | The package's `docs/providers.md`, `docs/llama-cpp.md`, `docs/environment-variables.md` and `docs/cli.md`, and `dist/cli/*.js`. Names that aren't in those docs come from the rest of `dist/` | Custom providers and extensions can use other variables. `HF_HOME` and `XDG_CACHE_HOME` can also change where a Hugging Face token is found, but they aren't listed because they move much more than that |
+| Cursor (not installed) | [Sign-in](https://cursor.com/docs/cli/reference/authentication), [options](https://cursor.com/docs/cli/reference/parameters), [configuration](https://cursor.com/docs/cli/reference/configuration). `CURSOR_DATA_DIR` comes from the existing transcript evidence | Only documented options are covered, and the docs name no routing variable. Whether `CURSOR_DATA_DIR` holds logins isn't known |
+| Antigravity 1.5.20 | [Sign-in](https://antigravity.google/docs/install), [reference](https://antigravity.google/docs/cli/reference), `agy --help`, `agy acp --help`, [1.5.17 check](antigravity-validation.md). The sign-in page says the CLI ignores `GOOGLE_API_KEY`, but the program mentions it, so it's listed. The page names `GOOGLE_GENAI_USE_VERTEXAI` for the SDK, and it's also in the program. Program only: `GOOGLE_GENAI_USE_ENTERPRISE`, `CLOUD_CODE_URL`, `GOOGLE_APPLICATION_CREDENTIALS`, `AGY_LLM_GATEWAY_*`, `AGY_ACP_ENABLE_GATEWAY_AUTH`, `AGY_CDE_*`, `JETSKI_*`, `AGY_CLI_FORCE_FILE_TOKEN_STORAGE` | Logins are in the system keyring. `AGY_CLI_FORCE_FILE_TOKEN_STORAGE` seems to use a file instead, but that's untested. `ANTIGRAVITY_APP_DATA_DIR` is in the program, but it isn't known whether Antigravity reads it. It isn't listed as a config folder, and the environment check refuses it |
+
+### Checking operator input
+
+Use these checks on settings that an operator adds. Don't pass the profile's own arguments:
+the checks would refuse those too.
+
+- **`check_user_args(args)`** refuses options that change access or routing, and ones that
+  replace something the host manages. That includes the model, effort, session, MCP
+  servers, config folder, working folder and transport. Subcommands that replace the
+  session are refused. So is a listed option at the end that's missing its value.
+- **`check_user_env(name)`** needs only the variable's name, so secrets don't have to be
+  read. It refuses variables that change access, the config folder, the home and Windows
+  app data folders, and other managed settings. **`CLAUDE_CODE_SUBPROCESS_ENV_SCRUB` is
+  refused because it makes Claude use its default permission mode, whatever the launch
+  asks for.** For Claude, the refused variables also include
+  `ANTHROPIC_DEFAULT_*_MODEL`, which changes what `--model opus` runs. With a cloud
+  provider, choose its full model ID instead. **Routing variables are accepted here**, but
+  the same choice as an argument is refused. Key and login storage variables are accepted
+  too. A host that keeps accounts apart must refuse login storage itself. **This checks
+  only what an operator adds.** A refused variable, such as
+  `CLAUDE_CODE_SUBPROCESS_ENV_SCRUB`, can still be inherited or set by shell startup
+  files, so a host that needs full access must check the final environment too.
+
+Both return `Error::InvalidInput`, which names the option, subcommand, config key or
+variable **but never repeats a value**. `--autocompact`, `CLAUDE_CODE_AUTO_COMPACT_WINDOW`,
+`CURSOR_API_KEY` and `GEMINI_API_KEY` are accepted. A host with its own field for one of
+these should refuse it elsewhere.
+
+**These checks find conflicts. They aren't a sandbox.** Unknown options are accepted,
+except Codex config keys and features, and later CLI versions can add new ones. The scanner treats a word as another option's value
+only if the CLI does the same, or stops with an error. `--` never ends the checks, because
+an option that isn't listed could take it as a value. In a group of short options, only
+the first letter can take the next word. In Claude's `-dn`, for example, `n` may be the
+value of `-d`. This can refuse harmless text, such as `-dapi` (use `--debug=api`):
+
+| Profile | How arguments are read |
+| --- | --- |
+| Claude, Codex | A needed value can start with `-`. Claude takes it, and Codex's parser should stop with an error. Short options can be joined, as in `-mvalue`. **Claude 2.1.332 finds `--bare` and `--safe-mode` in every word before `--`, even in place of a value. It finds `--ignore-persisted-trust`, `--session-tunnel`, `--handle-uri`, and `--tmux` with `--worktree`, in every word.** Its other early lookups, such as `--settings`, skip the values of options they know. The check refuses all of these flags there in case that changes, so it can refuse a harmless value |
+| OpenCode | **In 2.4.2, a word that starts with `-` is always an option, apart from numbers. Short names also work after two dashes, so `--s` is `--session`.** `--prompt --auto` turns on auto-approve, so it's refused. A bare word is the project folder, so it's refused too |
+| Cursor | Cursor's parser hasn't been checked, so no word is skipped as an option's value |
+| Pi | Short options are never joined. **`--agent-dir` is read first, even in place of a value.** `--no-extensions` is refused because it also turns off the built-in MCP support. Pi keeps `--name=value` for extensions, but those names are refused there too |
+| Antigravity | Go's `flag` package: `-model` and `--model` are the same, and `--switch=false` turns a switch off |
+
+**Codex's `-c` accepts only keys known to be safe**, such as `tui`, `history` and
+`shell_environment_policy`. There are too many others to check one by one, some have old
+names, and they change between versions. `--enable` and `--disable` are checked as
+`features.<name>`, and only a short list of features is accepted. Errors name the main
+refused keys, including all `agents` keys, because a role's config file can set anything.
+Refusing a key also refuses the keys below it and the tables above it. For example,
+`-c features={…}` could set `features.network_proxy`.
 
 ---
 

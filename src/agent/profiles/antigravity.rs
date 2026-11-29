@@ -3,9 +3,10 @@
 
 use std::path::Path;
 
+use super::user_input::{ArgRules, NextWord, Syntax, check_env};
 use crate::agent::{
     AgentProfile, Dialog, LaunchPlan, Permissions, RpcLaunch, RpcLaunchOptions, ShellKind,
-    TrustPolicy,
+    SignInCommand, TrustPolicy,
     compatibility::{Compatibility, Evidence, EvidenceKind, Support},
 };
 
@@ -13,6 +14,92 @@ use crate::agent::{
 pub const ANTIGRAVITY_RPC_FLAGS: &[&str] = &["acp"];
 
 const UNATTENDED_ARGS: &[&str] = &["--dangerously-skip-permissions"];
+/// From `agy --help` and `agy acp --help`, 1.5.20.
+const REFUSED_OPTIONS: &[&str] = &[
+    "--dangerously-skip-permissions",
+    "--sandbox",
+    "--mode",
+    "--agent",
+    "--settings",
+    "--remote-control",
+    "--model",
+    "--effort",
+    "--continue",
+    "-c",
+    "--conversation",
+    "--resume",
+    "-r",
+    "--project",
+    "--new-project",
+    "--remote-agent",
+    "--print",
+    "-p",
+    "--prompt",
+    "--input-format",
+    "--output-format",
+    "--gemini-dir",
+    "--gemini_dir",
+    "--app-data-dir",
+    "--app_data_dir",
+    "--cli_dir_name",
+    "--cloud_code_endpoint",
+    "--use_stubby_auth",
+    "--login",
+    "--worker",
+    "--ide-mcp-port",
+    "--ide_mcp_port",
+    "--stdio",
+];
+
+/// Found in the 1.5.20 program. It isn't known whether Antigravity reads the folder
+/// variable. By their names, the gateway ones may choose the model.
+const MANAGED_ENV: &[&str] = &[
+    "ANTIGRAVITY_APP_DATA_DIR",
+    "AGY_LLM_GATEWAY_MODELS",
+    "AGY_LLM_GATEWAY_TIER_FLASH",
+    "AGY_LLM_GATEWAY_TIER_FLASH_LITE",
+    "AGY_LLM_GATEWAY_TIER_PRO",
+];
+
+/// Go's `flag` package always takes the next word as the value of these.
+const VALUE_OPTIONS: &[&str] = &[
+    "--add-dir",
+    "--log-file",
+    "--cli_log_file",
+    "--json-schema",
+    "--print-timeout",
+    "--prompt-interactive",
+    "-i",
+    "--override_user_agent_name",
+];
+
+const ARG_RULES: ArgRules = ArgRules {
+    agent: "antigravity",
+    syntax: Syntax::Go,
+    refused: REFUSED_OPTIONS,
+    refused_anywhere: &[],
+    value_options: &[VALUE_OPTIONS],
+    next_word: NextWord::Any,
+    subcommands: &[
+        "acp",
+        "agent",
+        "agents",
+        "changelog",
+        "conversations",
+        "help",
+        "install",
+        "mcp",
+        "mic-serve",
+        "models",
+        "plugin",
+        "plugins",
+        "remote-control",
+        "update",
+    ],
+    refused_operand: None,
+    config: None,
+};
+
 const LOCAL_CHECK: Evidence = Evidence {
     operation: "ACP initialize, prompt, exact-session restore, cancel and permission posture with a local model peer",
     kind: EvidenceKind::LiveCheck,
@@ -73,6 +160,64 @@ impl AgentProfile for AntigravityProfile {
 
     fn pending_input(&self, _screen: &str, _sent: &str) -> Option<bool> {
         None
+    }
+
+    fn display_name(&self) -> &str {
+        "Antigravity"
+    }
+
+    fn homepage(&self) -> Option<&str> {
+        Some("https://antigravity.google/product/antigravity-cli")
+    }
+
+    fn api_key_env(&self) -> &'static [&'static str] {
+        &[
+            "GEMINI_API_KEY",
+            "GOOGLE_API_KEY",
+            "JETSKI_OAUTH_TOKEN",
+            "AGY_LLM_GATEWAY_API_KEY",
+            "AGY_LLM_GATEWAY_CLIENT_CERT",
+            "AGY_LLM_GATEWAY_CLIENT_KEY",
+        ]
+    }
+
+    fn routing_env(&self) -> &'static [&'static str] {
+        &[
+            "GOOGLE_GEMINI_BASE_URL",
+            "GOOGLE_GENAI_USE_VERTEXAI",
+            "GOOGLE_GENAI_USE_ENTERPRISE",
+            "CLOUD_CODE_URL",
+            "JETSKI_SERVICE_ENDPOINT_URL",
+            "AGY_CDE_SEAMLESS_AUTH",
+            "AGY_CDE_ENTERPRISE_AUTH",
+            "AGY_ADC_AUTH",
+            "AGY_ACP_ENABLE_GATEWAY_AUTH",
+            "AGY_LLM_GATEWAY_URL",
+            "AGY_LLM_GATEWAY_HEADERS",
+            "AGY_LLM_GATEWAY_PROXY_URL",
+            "AGY_LLM_GATEWAY_WIRE_PROTOCOL",
+            "GOOGLE_APPLICATION_CREDENTIALS",
+            "GOOGLE_CLOUD_PROJECT",
+            "GOOGLE_CLOUD_LOCATION",
+            "GOOGLE_CLOUD_QUOTA_PROJECT",
+        ]
+    }
+
+    /// Switches from the system keyring to a file. Its effect hasn't been tested.
+    fn login_storage_env(&self) -> &'static [&'static str] {
+        &["AGY_CLI_FORCE_FILE_TOKEN_STORAGE"]
+    }
+
+    fn sign_in_command(&self) -> Option<SignInCommand> {
+        Some(SignInCommand::Fixed(&["acp", "--login"]))
+    }
+
+    fn check_user_args(&self, args: &[String]) -> crate::Result<()> {
+        ARG_RULES.check(args)
+    }
+
+    fn check_user_env(&self, name: &str) -> crate::Result<()> {
+        check_env(self.id(), name, self.config_dir_env(), MANAGED_ENV)
     }
 
     /// Builds the raw PTY command. Unattended launches skip CLI permission prompts.

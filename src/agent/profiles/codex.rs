@@ -17,11 +17,14 @@ use std::sync::OnceLock;
 
 use regex::Regex;
 
+use super::user_input::{
+    ArgRules, ConfigRules, NextWord, Syntax, check_env, with_aws_keys, with_aws_routing,
+};
 use crate::agent::detect::{dialog_at_bottom, has_all, has_any, selected_option};
 use crate::agent::launch::toml_basic_string;
 use crate::agent::{
     AgentProfile, Dialog, DialogKind, LaunchPlan, LoginCheck, ModelChoice, Permissions, RpcLaunch,
-    RpcLaunchOptions, ShellKind, SignalHints, TrustKey, TrustPolicy, Unlock,
+    RpcLaunchOptions, ShellKind, SignInCommand, SignalHints, TrustKey, TrustPolicy, Unlock,
 };
 use crate::screen::{cached, normalize};
 
@@ -34,6 +37,266 @@ const UNATTENDED_ARGS: &[&str] = &["--dangerously-bypass-approvals-and-sandbox"]
 /// Plain enough to stay unquoted under cmd.exe, where the npm `codex.cmd` shim forwards
 /// `%*` verbatim (unverified on a Windows host).
 const NO_UPDATE_CHECK: &[&str] = &["-c", "check_for_update_on_startup=false"];
+
+// Sources for the lists below are in docs/permissions-and-probes.md ("Profile facts").
+const API_KEY_ENV: &[&str] = with_aws_keys![
+    "OPENAI_API_KEY",
+    "CODEX_API_KEY",
+    "CODEX_ACCESS_TOKEN",
+    "OPENAI_IDENTITY_TOKEN_FILE",
+    "CODEX_CONNECTORS_TOKEN",
+    "CODEX_GUARDIAN_DECISIONS_API_KEY",
+];
+
+const ROUTING_ENV: &[&str] = with_aws_routing![
+    "OPENAI_BASE_URL",
+    "OPENAI_FEDERATION_RULE_ID",
+    "OPENAI_ORGANIZATION",
+    "OPENAI_PROJECT",
+    "CODEX_REFRESH_TOKEN_URL_OVERRIDE",
+    "GOOGLE_APPLICATION_CREDENTIALS",
+    "GOOGLE_CLOUD_PROJECT",
+    "GOOGLE_CLOUD_LOCATION",
+    "OPENAI_IDENTITY_TOKEN_SOURCE",
+    "OPENAI_SPIFFE_ID",
+    "OPENAI_SPIFFE_AUDIENCE",
+    "CODEX_OSS_BASE_URL",
+    "CODEX_OSS_PORT",
+    "CODEX_APP_SERVER_LOGIN_ISSUER",
+    "CODEX_APP_SERVER_LOGIN_CLIENT_ID",
+    "CODEX_APP_SERVER_CHATGPT_BASE_URL",
+    "CODEX_REVOKE_TOKEN_URL_OVERRIDE",
+    "CODEX_AUTHAPI_BASE_URL",
+    "CODEX_AGENT_IDENTITY_AUTHAPI_BASE_URL",
+    "CODEX_AGENT_IDENTITY_JWKS_BASE_URL",
+    "SPIFFE_ENDPOINT_SOCKET",
+];
+
+/// Moves the state database out of `CODEX_HOME`. It isn't known to hold a login, but two
+/// accounts must not share it.
+const LOGIN_STORAGE_ENV: &[&str] = &["CODEX_SQLITE_HOME"];
+
+/// The `CODEX_EXEC_SERVER_*` names can run commands on another server. Codex sets the
+/// others for the commands it runs.
+const MANAGED_ENV: &[&str] = &[
+    "CODEX_EXEC_SERVER_URL",
+    "CODEX_EXEC_SERVER_URLS",
+    "CODEX_SANDBOX",
+    "CODEX_SANDBOX_NETWORK_DISABLED",
+    "CODEX_PERMISSION_PROFILE",
+    "CODEX_EXEC_SERVER_NOISE_REGISTRY_URL",
+    "CODEX_EXEC_SERVER_NOISE_ENVIRONMENT_ID",
+    "CODEX_EXEC_SERVER_NOISE_CHATGPT_ACCOUNT_ID",
+    "CODEX_EXEC_SERVER_NOISE_AUTH_TOKEN",
+];
+
+/// Codex 0.172.0 options that always need a value. Clap stops with an error if a word
+/// that starts with a dash follows one.
+const VALUE_OPTIONS: &[&str] = &["--image", "-i", "--add-dir", "--cloud-skills-snapshot"];
+
+const REFUSED_OPTIONS: &[&str] = &[
+    "--ask-for-approval",
+    "-a",
+    "--sandbox",
+    "-s",
+    "--approve-for-me",
+    "--full-auto",
+    "--yolo",
+    "--dangerously-bypass-approvals-and-sandbox",
+    "--dangerously-bypass-hook-trust",
+    "--model",
+    "-m",
+    "--oss",
+    "--local-provider",
+    "--profile",
+    "-p",
+    "--remote",
+    "--remote-auth-token-env",
+    "--cd",
+    "-C",
+    "--worktree",
+    "--listen",
+    "--stdio",
+    "--ws-auth",
+    "--ws-token-file",
+    "--ws-token-sha256",
+    "--ws-shared-secret-file",
+    "--ws-issuer",
+    "--ws-audience",
+    "--ws-max-clock-skew-seconds",
+    "--code-mode-host",
+    "--startup-client-info",
+    "--startup-sign-out",
+    "--print-startup-config",
+    "--not-so-yolo",
+    "--remote-control",
+    "--managed-daemon",
+    "--mcp-launch-cwd",
+    "--plugin-mcp-launch-cwd",
+];
+
+/// Only `safe` keys are accepted. `refused` has the main keys, so that errors can name
+/// them. `agents` is there because a role's config file can set any key. `apps` and
+/// `plugins` can add MCP servers, and hooks can decide approvals. Named keys come before
+/// the `*` entries so that errors are precise.
+const CONFIG_RULES: ConfigRules = ConfigRules {
+    set: &["--config", "-c"],
+    features: &["--enable", "--disable"],
+    safe: &[
+        "analytics",
+        "background_terminal_max_timeout",
+        "developer_instructions",
+        "disable_paste_burst",
+        "feedback",
+        "file_opener",
+        "goals",
+        "hide_agent_reasoning",
+        "history",
+        "log_dir",
+        "memories",
+        "notify",
+        "otel",
+        "personality",
+        "project_doc_fallback_filenames",
+        "project_doc_max_bytes",
+        "service_tier",
+        "shell_environment_policy",
+        "show_raw_agent_reasoning",
+        "skills",
+        "suppress_unstable_features_warning",
+        "tool_output_token_limit",
+        "tui",
+        "web_search",
+        "features.enable_request_compression",
+        "features.fast_mode",
+        "features.goals",
+        "features.memories",
+        "features.multi_agent",
+        "features.personality",
+        "features.prevent_idle_sleep",
+        "features.shell_snapshot",
+        "features.standalone_web_search",
+        "features.ultrafast_mode",
+        "features.view_image",
+        "features.web_search",
+        "features.web_search_cached",
+        "features.web_search_request",
+    ],
+    refused: &[
+        "approval_policy",
+        "approvals_reviewer",
+        "auto_review",
+        "sandbox_mode",
+        "sandbox_workspace_write",
+        "sandbox_permissions",
+        "sandbox_*",
+        "default_permissions",
+        "permissions",
+        "projects",
+        "rules",
+        "network_proxy",
+        "windows",
+        "features.network_proxy",
+        "features.guardian_approval",
+        "features.shell_tool",
+        "features.unified_exec",
+        "features.prefer_mxc",
+        "model",
+        "model_provider",
+        "model_providers",
+        "model_reasoning_effort",
+        "model_catalog_json",
+        "model_*",
+        "models",
+        "plan_mode_reasoning_effort",
+        "review_model",
+        "agents",
+        "profile",
+        "profiles",
+        "openai_base_url",
+        "chatgpt_base_url",
+        "oss_provider",
+        "config_server",
+        "mcp_servers",
+        "mcp_oauth_credentials_store",
+        "mcp_*",
+        "apps",
+        "plugins",
+        "features.apps",
+        "features.plugins",
+        "features.remote_plugin",
+        "features.mcp_lazy_stdio_startup",
+        "features.skill_mcp_dependency_install",
+        "cli_auth_credentials_store",
+        "forced_login_method",
+        "forced_chatgpt_workspace_id",
+        "sqlite_home",
+        "check_for_update_on_startup",
+        "browser_use",
+        "computer_use",
+        "hooks",
+        "allow_login_shell",
+        "allow_symlinked_codex_home",
+        "cloud",
+        "apps_*",
+        "experimental_*",
+        "memories.extract_model",
+        "memories.consolidation_model",
+    ],
+};
+
+const ARG_RULES: ArgRules = ArgRules {
+    agent: "codex",
+    syntax: Syntax::Joined,
+    refused: REFUSED_OPTIONS,
+    refused_anywhere: &[],
+    value_options: &[VALUE_OPTIONS],
+    next_word: NextWord::Any,
+    subcommands: &[
+        "agents",
+        "exec",
+        "e",
+        "review",
+        "login",
+        "logout",
+        "mcp",
+        "plugin",
+        "app-server",
+        "remote-control",
+        "app",
+        "completion",
+        "update",
+        "doctor",
+        "sandbox",
+        "debug",
+        "apply",
+        "a",
+        "resume",
+        "queue",
+        "archive",
+        "delete",
+        "migrate-rollouts",
+        "migrate-nfs-db",
+        "unarchive",
+        "fork",
+        "cloud",
+        "cloud-tasks",
+        "execpolicy",
+        "responses-api-proxy",
+        "exec-server",
+        "features",
+        "help",
+        "daemon",
+        "proxy",
+        "generate-ts",
+        "generate-json-schema",
+        "git-credential",
+        "tcp-tunnel",
+        "generate-internal-json-schema",
+    ],
+    refused_operand: None,
+    config: Some(&CONFIG_RULES),
+};
 
 /// Codex's transport-only stdio subcommand: persistent JSON-RPC (`app-server`).
 /// Under [`Permissions::Unattended`] the profile also adds
@@ -413,6 +676,42 @@ impl AgentProfile for CodexProfile {
 
     fn reset_command(&self) -> Option<&'static str> {
         Some("/clear")
+    }
+
+    fn display_name(&self) -> &str {
+        "Codex"
+    }
+
+    fn homepage(&self) -> Option<&str> {
+        Some("https://developers.openai.com/codex")
+    }
+
+    fn config_dir_env(&self) -> Option<&'static str> {
+        Some("CODEX_HOME")
+    }
+
+    fn api_key_env(&self) -> &'static [&'static str] {
+        API_KEY_ENV
+    }
+
+    fn routing_env(&self) -> &'static [&'static str] {
+        ROUTING_ENV
+    }
+
+    fn login_storage_env(&self) -> &'static [&'static str] {
+        LOGIN_STORAGE_ENV
+    }
+
+    fn sign_in_command(&self) -> Option<SignInCommand> {
+        Some(SignInCommand::Fixed(&["login"]))
+    }
+
+    fn check_user_args(&self, args: &[String]) -> crate::Result<()> {
+        ARG_RULES.check(args)
+    }
+
+    fn check_user_env(&self, name: &str) -> crate::Result<()> {
+        check_env(self.id(), name, self.config_dir_env(), MANAGED_ENV)
     }
 
     // Codex 0.169.0 draws the error at column zero. It word-wraps onto adjacent

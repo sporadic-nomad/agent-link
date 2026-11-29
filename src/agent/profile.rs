@@ -1,7 +1,9 @@
 //! [`AgentProfile`]: what a host needs to know about one agent CLI — its startup dialogs
 //! and the key that answers them, its ready composer, whether text just sent still sits in
 //! that composer; and how to start it ([`LaunchPlan`]), reset it, find it on `PATH`, ask
-//! whether it is signed in ([`LoginCheck`]) and run it over stdio ([`RpcLaunch`]).
+//! whether it is signed in ([`LoginCheck`]) and run it over stdio ([`RpcLaunch`]). It also
+//! holds facts for a host's settings ([`SignInCommand`], [`SeparationEvidence`], variables)
+//! and checks of what an operator adds to a launch.
 
 use std::fmt;
 use std::path::Path;
@@ -131,6 +133,120 @@ pub struct LoginCheck {
     /// case-insensitively with all whitespace removed on both sides, so pretty-printed and
     /// compact output both match.
     pub signed_out_marker: &'static str,
+}
+
+/// How an operator signs in to an agent CLI: run `<launcher> <args>` in a terminal.
+///
+/// The command can open a browser and wait for the operator. Never run it unattended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum SignInCommand {
+    /// The complete argv after the launcher.
+    Fixed(&'static [&'static str]),
+    /// The argv after the launcher, followed by the provider to sign in to.
+    WithProvider(&'static [&'static str]),
+}
+
+impl SignInCommand {
+    /// Whether [`args`](Self::args) needs a provider.
+    pub fn needs_provider(&self) -> bool {
+        matches!(self, Self::WithProvider(_))
+    }
+
+    /// The argv after the launcher, unquoted.
+    ///
+    /// `provider` must be set exactly when [`needs_provider`](Self::needs_provider) is
+    /// true. It becomes one argument, so it must be a single line, must not be blank and
+    /// must not start with `-`. Anything else is [`Error::InvalidInput`], which never
+    /// repeats the provider.
+    pub fn args(&self, provider: Option<&str>) -> Result<Vec<String>> {
+        let refuse = |reason: &str| Err(Error::InvalidInput(reason.into()));
+        let (fixed, provider) = match (*self, provider) {
+            (Self::Fixed(fixed), None) => (fixed, None),
+            (Self::Fixed(_), Some(_)) => return refuse("this sign-in command takes no provider"),
+            (Self::WithProvider(_), None) => {
+                return refuse("this sign-in command needs a provider");
+            }
+            (Self::WithProvider(fixed), Some(provider)) => (fixed, Some(provider)),
+        };
+        if let Some(provider) = provider {
+            // U+2028 and U+2029 end a line but are not control characters.
+            let one_line = !provider
+                .chars()
+                .any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'));
+            if provider.trim().is_empty() || provider.starts_with('-') || !one_line {
+                return refuse(
+                    "the sign-in provider must be one nonblank line that does not start with '-'",
+                );
+            }
+        }
+        Ok(fixed
+            .iter()
+            .copied()
+            .chain(provider)
+            .map(String::from)
+            .collect())
+    }
+}
+
+/// What a real test showed about whether two config folders keep separate logins.
+///
+/// The folders are set with [`AgentProfile::config_dir_env`]. **No evidence means unproven,
+/// not separate.** Versions are the CLI's own text. This crate doesn't compare
+/// them; the host decides what a record allows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum SeparationEvidence {
+    /// Logins stayed separate in a real test. Build with [`passed`](Self::passed).
+    #[non_exhaustive]
+    Passed {
+        /// The tested CLI version.
+        cli_version: &'static str,
+        /// The operating system, as in [`std::env::consts::OS`].
+        os: &'static str,
+        /// The architecture, as in [`std::env::consts::ARCH`].
+        arch: &'static str,
+        /// The test date, as `YYYY-MM-DD`.
+        date: &'static str,
+    },
+    /// These versions are known to share a login. Build with
+    /// [`known_problem`](Self::known_problem).
+    #[non_exhaustive]
+    KnownProblem {
+        /// The first affected version.
+        first_version: &'static str,
+        /// The last affected version, included. `None` while the range has no known end.
+        last_version: Option<&'static str>,
+    },
+}
+
+impl SeparationEvidence {
+    /// A passing test of `cli_version` on one operating system and architecture.
+    pub const fn passed(
+        cli_version: &'static str,
+        os: &'static str,
+        arch: &'static str,
+        date: &'static str,
+    ) -> Self {
+        Self::Passed {
+            cli_version,
+            os,
+            arch,
+            date,
+        }
+    }
+
+    /// A problem from `first_version` up to and including `last_version`, or with no known
+    /// end. Use the same version twice if only that one was tested.
+    pub const fn known_problem(
+        first_version: &'static str,
+        last_version: Option<&'static str>,
+    ) -> Self {
+        Self::KnownProblem {
+            first_version,
+            last_version,
+        }
+    }
 }
 
 /// Options for [`AgentProfile::rpc_launch_with_options`].
@@ -287,7 +403,8 @@ impl fmt::Debug for RpcLaunch {
 ///
 /// A host profile implements [`id`](Self::id), [`dialog`](Self::dialog) and
 /// [`input_ready`](Self::input_ready); the launch and data methods have defaults (launch
-/// the first launcher, else the id, with no flags; no reset, login check or RPC launch).
+/// the first launcher, else the id, with no flags; no reset, login check or RPC launch;
+/// no facts beyond its id, and checks of operator input that accept everything).
 ///
 /// Callbacks must return promptly. Screen classification runs on the monitor or delivery
 /// thread, outside the controller state mutex; the same profile may be called concurrently.
@@ -516,6 +633,85 @@ pub trait AgentProfile: Send + Sync {
     /// A verified "is it signed in" command. Default: none (the answer is unknown).
     fn login_check(&self) -> Option<LoginCheck> {
         None
+    }
+
+    /// The agent's name for people. Default: the [`id`](Self::id).
+    fn display_name(&self) -> &str {
+        self.id()
+    }
+
+    /// The agent's home page. Default: none.
+    fn homepage(&self) -> Option<&str> {
+        None
+    }
+
+    /// The variable that moves the CLI's config folder. Setting it doesn't prove that
+    /// logins move too; see [`separation_evidence`](Self::separation_evidence).
+    /// Default: none.
+    fn config_dir_env(&self) -> Option<&'static str> {
+        None
+    }
+
+    /// Variables that hold a key, token or other credential the CLI can sign in with,
+    /// including cloud providers' own. Some name a file that holds one. No name is in two
+    /// of the three lists, or is [`config_dir_env`](Self::config_dir_env). Default: empty.
+    ///
+    /// Built-in lists can be incomplete; the manual gives each list's sources and gaps.
+    fn api_key_env(&self) -> &'static [&'static str] {
+        &[]
+    }
+
+    /// Variables that choose where requests go or as whom: endpoints, headers, and
+    /// provider, profile, project, account or region choices. They include where a cloud
+    /// account's credentials are found. Default: empty.
+    fn routing_env(&self) -> &'static [&'static str] {
+        &[]
+    }
+
+    /// Variables other than [`config_dir_env`](Self::config_dir_env) that move where the
+    /// CLI keeps its login, or state that may hold one. Default: empty.
+    fn login_storage_env(&self) -> &'static [&'static str] {
+        &[]
+    }
+
+    /// The command that signs in to this agent. Default: none.
+    fn sign_in_command(&self) -> Option<SignInCommand> {
+        None
+    }
+
+    /// Test results about separate logins in separate config folders. Default: empty,
+    /// which means unproven. Overriding a built-in profile doesn't inherit its evidence.
+    fn separation_evidence(&self) -> &'static [SeparationEvidence] {
+        &[]
+    }
+
+    /// Checks arguments that an operator wants to add to this agent's launches.
+    ///
+    /// Built-ins refuse options that change access or routing, and ones that set or replace
+    /// what the host manages: for example the model, effort, session, MCP servers, config
+    /// folder, working folder or transport. The result is [`Error::InvalidInput`], which
+    /// names the option, subcommand or config key but **never repeats a value**. It's a
+    /// check for conflicts, not a sandbox: unknown options are accepted, except Codex
+    /// config keys and features. Default: accepts everything.
+    ///
+    /// Pass only the operator's words, already split. Arguments from the profile itself
+    /// would be refused too.
+    fn check_user_args(&self, args: &[String]) -> Result<()> {
+        let _ = args;
+        Ok(())
+    }
+
+    /// Checks the name of a variable that an operator wants to set for this agent. Its
+    /// value isn't needed, so secrets don't have to be read.
+    ///
+    /// Built-ins refuse variables that change access or replace what the host manages,
+    /// including the config folder, with [`Error::InvalidInput`] naming the variable.
+    /// [Key](Self::api_key_env), [routing](Self::routing_env) and
+    /// [login storage](Self::login_storage_env) variables are accepted. A host that keeps
+    /// accounts apart must refuse login storage itself. Default: accepts everything.
+    fn check_user_env(&self, name: &str) -> Result<()> {
+        let _ = name;
+        Ok(())
     }
 
     /// Convenience launch with default unattended permissions (YOLO or equivalent).

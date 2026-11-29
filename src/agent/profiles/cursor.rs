@@ -19,10 +19,11 @@ use std::sync::OnceLock;
 
 use regex::Regex;
 
+use super::user_input::{ArgRules, NextWord, Syntax, check_env};
 use crate::agent::detect::{dialog_at_bottom, from_last, has_all, selected_option};
 use crate::agent::{
-    AgentProfile, Dialog, DialogKind, LaunchPlan, Permissions, ShellKind, SignalHints, TrustKey,
-    TrustPolicy, Unlock,
+    AgentProfile, Dialog, DialogKind, LaunchPlan, Permissions, ShellKind, SignInCommand,
+    SignalHints, TrustKey, TrustPolicy, Unlock,
 };
 use crate::screen::{cached, normalize};
 
@@ -32,6 +33,66 @@ use crate::screen::{cached, normalize};
 // credentials, not a composer.
 // Follow-up authenticated startup/composer validation: cursor_force_live (profile is WIP).
 const UNATTENDED_ARGS: &[&str] = &["--force"];
+
+/// From https://cursor.com/docs/cli/reference/parameters, read on 2026-11-29. The CLI
+/// wasn't installed, so undocumented options aren't covered.
+const REFUSED_OPTIONS: &[&str] = &[
+    "--force",
+    "-f",
+    "--yolo",
+    "--sandbox",
+    "--mode",
+    "--plan",
+    "--approve-mcps",
+    "--trust",
+    "--api-key",
+    "--header",
+    "-H",
+    "--model",
+    "--resume",
+    "--continue",
+    "--workspace",
+    "--worktree",
+    "-w",
+    "--print",
+    "-p",
+    "--output-format",
+    "--list-models",
+];
+
+/// Cursor's parser hasn't been checked, so no word is skipped as an option's value.
+const ARG_RULES: ArgRules = ArgRules {
+    agent: "cursor",
+    syntax: Syntax::Joined,
+    refused: REFUSED_OPTIONS,
+    refused_anywhere: &[],
+    value_options: &[&["--plugin-dir", "--worktree-base"]],
+    next_word: NextWord::Unknown,
+    subcommands: &[
+        "agent",
+        "login",
+        "logout",
+        "status",
+        "whoami",
+        "about",
+        "models",
+        "mcp",
+        "sandbox",
+        "worker",
+        "acp",
+        "update",
+        "ls",
+        "resume",
+        "create-chat",
+        "generate-rule",
+        "rule",
+        "install-shell-integration",
+        "uninstall-shell-integration",
+        "help",
+    ],
+    refused_operand: None,
+    config: None,
+};
 
 // Workspace-trust box. verified: cursor-agent 2026.09.23: "⚠ Workspace Trust Required" /
 // "▶ [a] Trust this workspace" (listed first, selected) / "[q] Quit". It also contains
@@ -242,6 +303,38 @@ impl AgentProfile for CursorProfile {
 
     fn reset_command(&self) -> Option<&'static str> {
         Some("/new")
+    }
+
+    fn display_name(&self) -> &str {
+        "Cursor"
+    }
+
+    fn homepage(&self) -> Option<&str> {
+        Some("https://cursor.com/cli")
+    }
+
+    fn config_dir_env(&self) -> Option<&'static str> {
+        Some("CURSOR_CONFIG_DIR")
+    }
+
+    fn api_key_env(&self) -> &'static [&'static str] {
+        &["CURSOR_API_KEY"]
+    }
+
+    fn login_storage_env(&self) -> &'static [&'static str] {
+        &["CURSOR_DATA_DIR"]
+    }
+
+    fn sign_in_command(&self) -> Option<SignInCommand> {
+        Some(SignInCommand::Fixed(&["login"]))
+    }
+
+    fn check_user_args(&self, args: &[String]) -> crate::Result<()> {
+        ARG_RULES.check(args)
+    }
+
+    fn check_user_env(&self, name: &str) -> crate::Result<()> {
+        check_env(self.id(), name, self.config_dir_env(), &["XDG_CONFIG_HOME"])
     }
 
     /// verified: cursor-agent 2026.09.23, cold launch only — title `Cursor Agent`, no DEC

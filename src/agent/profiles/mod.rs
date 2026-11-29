@@ -13,6 +13,8 @@
 //! | isolated PTY transcript observation | Explicit final | Explicit final | Inferred stop | — | Explicit or next-prompt completion, opt-in mixed text |
 //! | `reset_command()` | `/clear` | `/clear` | `/new` | `/new` | `/new` |
 //! | `login_check()` | `auth status` | `login status` | — | — | — |
+//! | `sign_in_command()` | `auth login` | `login` | `auth login <provider>` | `auth login` | `login` |
+//! | `config_dir_env()` | `CLAUDE_CONFIG_DIR` | `CODEX_HOME` | `PI_CODING_AGENT_DIR` | `OPENCODE_CONFIG_DIR` | `CURSOR_CONFIG_DIR` |
 //! | `rpc_launch()` (unattended) | [`CLAUDE_RPC_FLAGS`](claude::CLAUDE_RPC_FLAGS) + bypass mode (+ `--continue`) | [`CODEX_RPC_FLAGS`](codex::CODEX_RPC_FLAGS) + `-c approval_policy="never" -c sandbox_mode="danger-full-access"` | [`PI_RPC_FLAGS`](pi::PI_RPC_FLAGS) (+ `--continue`, or `--no-session` for a probe) | [`OPENCODE_RPC_FLAGS`](opencode::OPENCODE_RPC_FLAGS) + unattended env default | — |
 //! | title spinner | no (`✳`/`◐`) | Braille | not seen | not measured | not measured |
 //! | sync frames | VS Code identity only | always | always | once DECRQM 2026 is answered | not at cold launch |
@@ -68,6 +70,7 @@ pub mod codex;
 pub mod cursor;
 pub mod opencode;
 pub mod pi;
+mod user_input;
 #[cfg(all(unix, any(test, feature = "turns")))]
 pub(in crate::agent) mod turns {
     pub(in crate::agent) mod claude;

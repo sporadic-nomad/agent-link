@@ -21,6 +21,9 @@
 //!   maps an optional [`ModelChoice`] onto that plan before [`LaunchPlan::command_line`]
 //!   quotes it for the PTY's [`ShellKind`]. The profile also supplies the reset command,
 //!   `PATH` launchers, [`SignalHints`], a [`LoginCheck`] and an [`RpcLaunch`].
+//! - For a host's settings, it gives the agent's name, variables, [`SignInCommand`] and
+//!   [`SeparationEvidence`], and checks the arguments and variables an operator adds
+//!   ([`AgentProfile::check_user_args`], [`AgentProfile::check_user_env`]).
 //! - [`profiles`] holds the built-ins (claude, codex, pi, opencode, cursor) and
 //!   [`ProfileRegistry`]; [`detect`] holds the screen helpers they share, for a host
 //!   writing its own profile.
@@ -100,7 +103,7 @@ pub use limits::AgentLimits;
 pub use permissions::{ForegroundPolicy, Permissions, PreTrust, TrustPolicy};
 pub use profile::{
     AgentProfile, Dialog, DialogKind, LoginCheck, RpcLaunch, RpcLaunchOptions, ScreenState,
-    SignalHints, TrustKey, Unlock,
+    SeparationEvidence, SignInCommand, SignalHints, TrustKey, Unlock,
 };
 pub use profiles::ProfileRegistry;
 pub use terminal::{AgentSpec, AgentState, AgentTerminal};

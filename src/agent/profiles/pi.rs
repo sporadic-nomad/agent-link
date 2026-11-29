@@ -15,12 +15,13 @@ use std::sync::OnceLock;
 
 use regex::Regex;
 
+use super::user_input::{ArgRules, NextWord, Syntax, check_env, with_aws_keys, with_aws_routing};
 use crate::agent::detect::{
     PENDING_SCAN_ROWS, composer_holds, from_last, has_all, has_any, selected_option,
 };
 use crate::agent::{
     AgentProfile, Dialog, DialogKind, LaunchPlan, ModelChoice, Permissions, RpcLaunch,
-    RpcLaunchOptions, ShellKind, SignalHints, TrustKey, TrustPolicy, Unlock,
+    RpcLaunchOptions, ShellKind, SignInCommand, SignalHints, TrustKey, TrustPolicy, Unlock,
 };
 use crate::screen::{ScreenText, cached, normalize};
 
@@ -52,6 +53,165 @@ const VALUE_OPTIONS: &[&str] = &[
     "--prompt-template",
     "--theme",
 ];
+
+// Sources for the lists below are in docs/permissions-and-probes.md ("Profile facts").
+const API_KEY_ENV: &[&str] = with_aws_keys![
+    "ANTHROPIC_API_KEY",
+    "ANTHROPIC_OAUTH_TOKEN",
+    "ANTHROPIC_AUTH_TOKEN",
+    "ANTHROPIC_IDENTITY_TOKEN_FILE",
+    "ANT_LING_API_KEY",
+    "OPENAI_API_KEY",
+    "DEEPSEEK_API_KEY",
+    "NVIDIA_API_KEY",
+    "GEMINI_API_KEY",
+    "COPILOT_GITHUB_TOKEN",
+    "MISTRAL_API_KEY",
+    "GROQ_API_KEY",
+    "CEREBRAS_API_KEY",
+    "XAI_API_KEY",
+    "OPENROUTER_API_KEY",
+    "AI_GATEWAY_API_KEY",
+    "ZAI_API_KEY",
+    "ZAI_CODING_CN_API_KEY",
+    "OPENCODE_API_KEY",
+    "RADIUS_API_KEY",
+    "TYPESAFE_API_KEY",
+    "HF_TOKEN",
+    "FIREWORKS_API_KEY",
+    "TOGETHER_API_KEY",
+    "BASETEN_API_KEY",
+    "KIMI_API_KEY",
+    "META_API_KEY",
+    "MINIMAX_API_KEY",
+    "MINIMAX_CN_API_KEY",
+    "MOONSHOT_API_KEY",
+    "QWEN_TOKEN_PLAN_TEAM_API_KEY",
+    "QWEN_TOKEN_PLAN_TEAM_CN_API_KEY",
+    "QWEN_TOKEN_PLAN_INDIVIDUAL_API_KEY",
+    "QWEN_TOKEN_PLAN_INDIVIDUAL_CN_API_KEY",
+    "XIAOMI_API_KEY",
+    "XIAOMI_TOKEN_PLAN_CN_API_KEY",
+    "XIAOMI_TOKEN_PLAN_AMS_API_KEY",
+    "XIAOMI_TOKEN_PLAN_SGP_API_KEY",
+    "AZURE_OPENAI_API_KEY",
+    "CLOUDFLARE_API_KEY",
+    "GOOGLE_CLOUD_API_KEY",
+    "ANTHROPIC_IDENTITY_TOKEN",
+    "LLAMA_API_KEY",
+    "QWEN_TOKEN_PLAN_API_KEY",
+    "QWEN_TOKEN_PLAN_CN_API_KEY",
+    "GOOGLE_API_KEY",
+    "OPENAI_ADMIN_KEY",
+    "GOOGLE_GENAI_ACCESS_TOKEN",
+    "GOOGLE_GENAI_API_KEY",
+    "HF_TOKEN_PATH",
+];
+
+const ROUTING_ENV: &[&str] = with_aws_routing![
+    "ANTHROPIC_FEDERATION_RULE_ID",
+    "ANTHROPIC_ORGANIZATION_ID",
+    "ANTHROPIC_SERVICE_ACCOUNT_ID",
+    "ANTHROPIC_WORKSPACE_ID",
+    "AZURE_OPENAI_BASE_URL",
+    "AZURE_OPENAI_RESOURCE_NAME",
+    "AZURE_OPENAI_DEPLOYMENT_NAME_MAP",
+    "AZURE_OPENAI_API_VERSION",
+    "CLOUDFLARE_ACCOUNT_ID",
+    "CLOUDFLARE_GATEWAY_ID",
+    "GOOGLE_APPLICATION_CREDENTIALS",
+    "GOOGLE_CLOUD_PROJECT",
+    "GCLOUD_PROJECT",
+    "GOOGLE_CLOUD_LOCATION",
+    "ANTHROPIC_PROFILE",
+    "ANTHROPIC_BASE_URL",
+    "OPENAI_BASE_URL",
+    "OPENROUTER_BASE_URL",
+    "LLAMA_BASE_URL",
+    "GOOGLE_GEMINI_BASE_URL",
+    "GOOGLE_VERTEX_BASE_URL",
+    "KIMI_CODE_OAUTH_HOST",
+    "KIMI_OAUTH_HOST",
+    "PI_RADIUS_GATEWAY",
+    "AWS_BEDROCK_SKIP_AUTH",
+    "AZURE_OPENAI_ENDPOINT",
+    "GOOGLE_CLOUD_QUOTA_PROJECT",
+    "GCE_METADATA_HOST",
+    "ANTHROPIC_CUSTOM_HEADERS",
+    "OPENAI_ORG_ID",
+    "OPENAI_PROJECT_ID",
+    "OPENAI_CUSTOM_HEADERS",
+    "OPENAI_API_VERSION",
+    "GOOGLE_GENAI_USE_VERTEXAI",
+    "GOOGLE_GENAI_USE_ENTERPRISE",
+    "GOOGLE_GENAI_USER_PROJECT",
+    "GCE_METADATA_IP",
+    "GOOGLE_API_CERTIFICATE_CONFIG",
+    "CLOUDSDK_CONFIG",
+];
+
+/// From Pi 1.7.0's `docs/cli.md` and `dist/cli/args.js`. `--name=value` is an extension
+/// option in Pi, but one named like these is refused too. `--no-extensions` also turns off
+/// the built-in MCP support.
+const REFUSED_OPTIONS: &[&str] = &[
+    "--provider",
+    "--api-key",
+    "--model",
+    "--models",
+    "--thinking",
+    "--continue",
+    "-c",
+    "--resume",
+    "-r",
+    "--session",
+    "--session-id",
+    "--session-dir",
+    "--fork",
+    "--no-session",
+    "--agent-dir",
+    "--tools",
+    "-t",
+    "--exclude-tools",
+    "-xt",
+    "--no-tools",
+    "-nt",
+    "--no-builtin-tools",
+    "-nbt",
+    "--no-mcp",
+    "--approve",
+    "-a",
+    "--no-approve",
+    "-na",
+    "--mode",
+    "--print",
+    "-p",
+    "--export",
+    "--list-models",
+    "--no-extensions",
+    "-ne",
+];
+
+/// `refused_anywhere`: `dist/cli/agent-dir-arg.js` takes this option out first.
+const ARG_RULES: ArgRules = ArgRules {
+    agent: "pi",
+    syntax: Syntax::Whole,
+    refused: REFUSED_OPTIONS,
+    refused_anywhere: &["--agent-dir"],
+    value_options: &[VALUE_OPTIONS],
+    next_word: NextWord::Any,
+    subcommands: &[
+        "install",
+        "remove",
+        "uninstall",
+        "update",
+        "list",
+        "config",
+        "auth",
+        "mcp",
+    ],
+    refused_operand: None,
+    config: None,
+};
 
 /// Which answer the pi profile gives its project-trust dialog.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -294,6 +454,43 @@ impl AgentProfile for PiProfile {
 
     fn reset_command(&self) -> Option<&'static str> {
         Some("/new")
+    }
+
+    fn display_name(&self) -> &str {
+        "Pi"
+    }
+
+    fn homepage(&self) -> Option<&str> {
+        Some("https://pi.dev")
+    }
+
+    fn config_dir_env(&self) -> Option<&'static str> {
+        Some("PI_CODING_AGENT_DIR")
+    }
+
+    fn api_key_env(&self) -> &'static [&'static str] {
+        API_KEY_ENV
+    }
+
+    fn routing_env(&self) -> &'static [&'static str] {
+        ROUTING_ENV
+    }
+
+    fn sign_in_command(&self) -> Option<SignInCommand> {
+        Some(SignInCommand::WithProvider(&["auth", "login"]))
+    }
+
+    fn check_user_args(&self, args: &[String]) -> crate::Result<()> {
+        ARG_RULES.check(args)
+    }
+
+    fn check_user_env(&self, name: &str) -> crate::Result<()> {
+        check_env(
+            self.id(),
+            name,
+            self.config_dir_env(),
+            &["PI_CODING_AGENT_SESSION_DIR"],
+        )
     }
 
     /// verified: pi 0.85.1 — title `π - <cwd name>`, no spinner seen (only instant error

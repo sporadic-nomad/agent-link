@@ -529,6 +529,11 @@ writes one Enter without composer evidence. Offline tests use a fake agent with 
 unreadable composer. No live run against either CLI shows that its Enter submits a
 pasted message.
 
+Profiles also give each agent's name, home page, sign-in command, and config folder,
+key, routing and login storage variables. They can check the arguments and variables that
+an operator adds, too. `AgentTerminal` and the RPC launches don't run these checks; the
+host does. [Profile facts](permissions-and-probes.md#profile-facts)
+
 Replace a built-in or register your own profile using `ProfileRegistry::register(Arc::new(...))`:
 
 ```rust

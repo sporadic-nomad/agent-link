@@ -21,10 +21,11 @@
 
 use std::path::Path;
 
+use super::user_input::{ArgRules, NextWord, Syntax, check_env, with_aws_keys, with_aws_routing};
 use crate::agent::detect::{dialog_at_bottom, has_any};
 use crate::agent::{
     AgentProfile, Dialog, LaunchPlan, ModelChoice, Permissions, RpcLaunch, RpcLaunchOptions,
-    ShellKind, SignalHints, TrustPolicy, Unlock,
+    ShellKind, SignInCommand, SignalHints, TrustPolicy, Unlock,
 };
 use crate::screen::normalize;
 
@@ -62,6 +63,140 @@ pub const OPENCODE_PERMISSION_DEFAULT: &str = r#"{"*":"allow"}"#;
 /// `(OPENCODE_PERMISSION_ENV.into(), OPENCODE_EXTERNAL_DIRECTORY_WORKAROUND.into())`,
 /// or set it in the host env policy. [`Permissions::AgentDefault`] applies no workaround.
 pub const OPENCODE_EXTERNAL_DIRECTORY_WORKAROUND: &str = r#"{"external_directory":"allow"}"#;
+
+// Sources for the lists below are in docs/permissions-and-probes.md ("Profile facts").
+/// Incomplete: OpenCode reads any key variable that its models.dev catalogue names.
+const API_KEY_ENV: &[&str] = with_aws_keys![
+    "OPENCODE_API_KEY",
+    "OPENCODE_AUTH_CONTENT",
+    "ANTHROPIC_API_KEY",
+    "OPENAI_API_KEY",
+    "GEMINI_API_KEY",
+    "GOOGLE_API_KEY",
+    "GOOGLE_GENERATIVE_AI_API_KEY",
+    "AZURE_API_KEY",
+    "OPENROUTER_API_KEY",
+    "GROQ_API_KEY",
+    "MISTRAL_API_KEY",
+    "XAI_API_KEY",
+    "DEEPSEEK_API_KEY",
+    "GITHUB_TOKEN",
+    "CLOUDFLARE_API_TOKEN",
+    "ANTHROPIC_AUTH_TOKEN",
+    "AZURE_OPENAI_API_KEY",
+    "AZURE_COGNITIVE_SERVICES_API_KEY",
+    "GOOGLE_VERTEX_API_KEY",
+];
+
+const ROUTING_ENV: &[&str] = with_aws_routing![
+    "OPENCODE_MODELS_URL",
+    "OPENCODE_MODELS_PATH",
+    "AZURE_RESOURCE_NAME",
+    "AZURE_COGNITIVE_SERVICES_RESOURCE_NAME",
+    "CLOUDFLARE_ACCOUNT_ID",
+    "CLOUDFLARE_GATEWAY_ID",
+    "GOOGLE_APPLICATION_CREDENTIALS",
+    "GOOGLE_CLOUD_PROJECT",
+    "GCLOUD_PROJECT",
+    "GOOGLE_CLOUD_LOCATION",
+    "GOOGLE_VERTEX_PROJECT",
+    "GOOGLE_VERTEX_LOCATION",
+    "VERTEX_LOCATION",
+    "ANTHROPIC_BASE_URL",
+    "ANTHROPIC_CUSTOM_HEADERS",
+    "OPENAI_BASE_URL",
+    "OPENAI_ORG_ID",
+    "OPENAI_PROJECT_ID",
+    "OPENAI_CUSTOM_HEADERS",
+    "GOOGLE_VERTEX_ENDPOINT",
+    "GOOGLE_CLOUD_QUOTA_PROJECT",
+    "GCE_METADATA_HOST",
+    "GCE_METADATA_IP",
+    "GCE_METADATA_ROOT",
+    "GOOGLE_API_CERTIFICATE_CONFIG",
+    "CLOUDSDK_CONFIG",
+];
+
+const LOGIN_STORAGE_ENV: &[&str] = &["OPENCODE_DB", "XDG_DATA_HOME", "XDG_STATE_HOME"];
+
+/// Config variables can set permissions, models, providers and MCP servers. The server
+/// variables belong to [`AgentProfile::ambient_feed_launch`]'s launches. `OPENCODE_ROUTE`
+/// can open a chosen session in the terminal UI. `OPENCODE_TEST_HOME` replaces the home
+/// folder for some files.
+const MANAGED_ENV: &[&str] = &[
+    OPENCODE_PERMISSION_ENV,
+    "OPENCODE_CONFIG",
+    "OPENCODE_CONFIG_CONTENT",
+    "OPENCODE_CLI_CONFIG_CONTENT",
+    "XDG_CONFIG_HOME",
+    "OPENCODE_SERVER_USERNAME",
+    "OPENCODE_SERVER_PASSWORD",
+    "OPENCODE_PASSWORD",
+    "OPENCODE_ROUTE",
+    "OPENCODE_TEST_HOME",
+];
+
+/// From the 2.4.2 help, plus 1.x options. 2.4.2 also accepts its short names after two
+/// dashes, so `--s` is `--session`.
+const REFUSED_OPTIONS: &[&str] = &[
+    "--auto",
+    "--no-auto",
+    "--yolo",
+    "--dangerously-skip-permissions",
+    "--agent",
+    "--model",
+    "-m",
+    "--variant",
+    "--server",
+    "--continue",
+    "-c",
+    "--session",
+    "-s",
+    "--fork",
+    "--port",
+    "--hostname",
+    "--mdns",
+    "--cors",
+    "--cwd",
+    "--login",
+    "--c",
+    "--s",
+    "--m",
+];
+
+/// 2.4.2's parser reads every word that starts with a dash as an option, never as a value,
+/// apart from numbers. A bare word is the project folder.
+const ARG_RULES: ArgRules = ArgRules {
+    agent: "opencode",
+    syntax: Syntax::Joined,
+    refused: REFUSED_OPTIONS,
+    refused_anywhere: &[],
+    value_options: &[&["--prompt", "--log-level", "--completions"]],
+    next_word: NextWord::NotDashed,
+    subcommands: &[
+        "upgrade",
+        "update",
+        "uninstall",
+        "acp",
+        "api",
+        "debug",
+        "auth",
+        "mcp",
+        "plugin",
+        "models",
+        "stats",
+        "mini",
+        "run",
+        "session",
+        "service",
+        "reload",
+        "machine",
+        "pair",
+        "serve",
+    ],
+    refused_operand: Some("a project folder"),
+    config: None,
+};
 
 // Ready composer. verified: opencode 1.18.21 (cold launch, signed out; no fixture): the
 // logo is block art, so "opencode" is not on screen; the composer shows "Ask anything…" with
@@ -244,6 +379,42 @@ impl AgentProfile for OpencodeProfile {
 
     fn reset_command(&self) -> Option<&'static str> {
         Some("/new")
+    }
+
+    fn display_name(&self) -> &str {
+        "OpenCode"
+    }
+
+    fn homepage(&self) -> Option<&str> {
+        Some("https://opencode.ai")
+    }
+
+    fn config_dir_env(&self) -> Option<&'static str> {
+        Some("OPENCODE_CONFIG_DIR")
+    }
+
+    fn api_key_env(&self) -> &'static [&'static str] {
+        API_KEY_ENV
+    }
+
+    fn routing_env(&self) -> &'static [&'static str] {
+        ROUTING_ENV
+    }
+
+    fn login_storage_env(&self) -> &'static [&'static str] {
+        LOGIN_STORAGE_ENV
+    }
+
+    fn sign_in_command(&self) -> Option<SignInCommand> {
+        Some(SignInCommand::Fixed(&["auth", "login"]))
+    }
+
+    fn check_user_args(&self, args: &[String]) -> crate::Result<()> {
+        ARG_RULES.check(args)
+    }
+
+    fn check_user_env(&self, name: &str) -> crate::Result<()> {
+        check_env(self.id(), name, self.config_dir_env(), MANAGED_ENV)
     }
 
     /// Its TUI's own server: OpenCode writes no transcript to tail. Best effort, read from
