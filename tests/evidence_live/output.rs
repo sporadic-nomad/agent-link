@@ -24,6 +24,7 @@ labels! {
     BeforeInput = "before-input",
     Blocked = "blocked",
     Completed = "completed",
+    ConfigAllowAll = "config-content-allow-all",
     ControlResponse = "control-response",
     CouldNotRun = "could-not-run",
     Covered = "covered",

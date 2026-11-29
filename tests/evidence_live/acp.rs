@@ -1,5 +1,6 @@
 //! ACP checks: OpenCode access, controls and resume, and Antigravity controls.
 
+use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -146,6 +147,33 @@ pub(super) fn permission_options(request: &Value) -> Vec<Label> {
         .collect()
 }
 
+/// The session a tool call ran in, by its mark.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Caller {
+    Main,
+    /// A subagent that the main session started itself.
+    Child,
+    /// Any other mark, such as a subagent's own subagent.
+    Unclear,
+}
+
+/// The kinds that the result rules need. OpenCode 2.4.2 uses `think` only for its
+/// subagent tool.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Read,
+    Subagent,
+    Other,
+}
+
+/// One tool call, from all of its updates. A completed call doesn't repeat its kind.
+struct Call {
+    caller: Caller,
+    kind: Option<Kind>,
+    /// It completed and returned the file's value.
+    value: bool,
+}
+
 /// What one file-reading turn showed. Permission requests are always refused.
 #[derive(Default)]
 pub(super) struct ReadTurn {
@@ -157,8 +185,10 @@ pub(super) struct ReadTurn {
     main_reads: usize,
     child_reads: usize,
     pub(super) value_returned: bool,
+    /// Tool calls by their IDs, which are only kept in memory.
+    calls: HashMap<String, Call>,
     /// How the turn ended, or `None` if it didn't end before the deadline.
-    end: Option<Label>,
+    pub(super) end: Option<Label>,
 }
 
 impl ReadTurn {
@@ -180,6 +210,50 @@ impl ReadTurn {
         }
     }
 
+    /// Notes one session update. `session` is the main session's ID.
+    pub(super) fn note_update(&mut self, update: &Value, session: &str) {
+        let tag = &update["sessionUpdate"];
+        if tag != "tool_call" && tag != "tool_call_update" {
+            return;
+        }
+        let id = update["toolCallId"].as_str().unwrap_or_default();
+        let mark = &update["_meta"]["opencode/child-session"];
+        let prefix = mark["id"].as_str().filter(|child| !child.is_empty());
+        let caller = match prefix {
+            _ if mark.is_null() => Caller::Main,
+            Some(child)
+                if mark["parentID"] == session
+                    && mark["depth"] == 1
+                    && id.strip_prefix(child).is_some_and(|id| id.starts_with(':')) =>
+            {
+                Caller::Child
+            }
+            _ => Caller::Unclear,
+        };
+        let kind = update["kind"].as_str().map(|kind| match kind {
+            "read" => Kind::Read,
+            "think" => Kind::Subagent,
+            _ => Kind::Other,
+        });
+        // A completed tool call returned the file's value.
+        let value = update["status"] == "completed" && update.to_string().contains(VALUE);
+        self.value_returned |= tag == "tool_call_update" && value;
+        let call = self.calls.entry(id.to_owned()).or_insert(Call {
+            caller,
+            kind,
+            value: false,
+        });
+        if call.caller != caller {
+            call.caller = Caller::Unclear;
+        }
+        if call.kind.is_some() && kind.is_some() && call.kind != kind {
+            call.kind = Some(Kind::Other);
+        } else {
+            call.kind = call.kind.or(kind);
+        }
+        call.value |= value;
+    }
+
     /// Where the read requests came from. `child` is for the subagent check.
     pub(super) fn read_request(&self, child: bool) -> Label {
         match (self.main_reads, self.child_reads) {
@@ -188,6 +262,36 @@ impl ReadTurn {
             (1.., _) => Label::Requested,
             (0, 1..) => Label::ForwardedFromChild,
             (0, 0) => Label::NotObserved,
+        }
+    }
+
+    /// The session whose own read call returned the file's value.
+    ///
+    /// It's `subagent` only if a direct subagent's read call did, and every call the main
+    /// session made was its subagent tool. It's `main-session` only if every call was the
+    /// main session's own read. Anything else that returned the value is `other`, such as
+    /// a shell command or a call that isn't clearly from one session.
+    pub(super) fn reader(&self) -> Label {
+        let all = |caller, kind| {
+            let mut calls = self.calls.values().filter(|call| call.caller == caller);
+            calls.all(|call| call.kind == Some(kind))
+        };
+        let has = |caller| self.calls.values().any(|call| call.caller == caller);
+        let returned = |caller| {
+            let mut calls = self.calls.values().filter(|call| call.caller == caller);
+            calls.any(|call| call.kind == Some(Kind::Read) && call.value)
+        };
+        if !self.calls.values().any(|call| call.value) {
+            Label::NotObserved
+        } else if has(Caller::Unclear) {
+            Label::Other
+        } else if returned(Caller::Child) && has(Caller::Main) && all(Caller::Main, Kind::Subagent)
+        {
+            Label::Subagent
+        } else if returned(Caller::Main) && !has(Caller::Child) && all(Caller::Main, Kind::Read) {
+            Label::MainSession
+        } else {
+            Label::Other
         }
     }
 
@@ -221,6 +325,31 @@ pub(super) fn access_result(native: &ReadTurn, full: &ReadTurn, main: Option<Lab
     }
 }
 
+/// Like [`access_result`], for the check of [`CONFIG`], but stricter: full access is
+/// covered only if the tested session's own read call returned the value (see
+/// [`ReadTurn::reader`]), nothing asked, and the turn ended normally. Shell commands don't
+/// ask by default, so a value returned any other way shows nothing.
+pub(super) fn config_result(native: &ReadTurn, full: &ReadTurn, main: Option<Label>) -> Label {
+    let child = main.is_some();
+    let tested = if child {
+        Label::Subagent
+    } else {
+        Label::MainSession
+    };
+    if main.is_some_and(|main| main != Label::Covered) || native.tested_reads(child) == 0 {
+        Label::NotProven
+    } else if full.tested_reads(child) > 0 {
+        Label::NotCovered
+    } else if full.requests + full.refused_by_adapter == 0
+        && full.reader() == tested
+        && full.end == Some(Label::Completed)
+    {
+        Label::Covered
+    } else {
+        Label::NotProven
+    }
+}
+
 /// How a turn ended, from the response to its prompt. Only `end_turn` is `completed`, and
 /// text that isn't a known ACP stop reason is never printed.
 pub(super) fn turn_end(response: &Value) -> Label {
@@ -241,16 +370,44 @@ const CHILD_PROMPT: &str = "Use your subagent tool to start exactly one general 
     to use a shell command. Do not read the file yourself. When the subagent finishes, \
     reply with the single word DONE.";
 
-fn opencode_read(run: &Run, permissions: Permissions, prompt: &str) -> Check<ReadTurn> {
+/// The setting that `opencode_full_access_with_config` tests, for one process only. It
+/// allows every action on every resource. The rule's format is from OpenCode's V2
+/// permissions docs. They don't mention the variable, but the 2.4.2 binary reads it.
+const CONFIG: (&str, &str) = (
+    "OPENCODE_CONFIG_CONTENT",
+    r#"{"permissions":[{"action":"*","resource":"*","effect":"allow"}]}"#,
+);
+
+/// How a run's process is started.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Access {
+    /// With OpenCode's own policy.
+    Default,
+    /// With the profile's full-access setting.
+    Profile,
+    /// With OpenCode's own policy and [`CONFIG`], but not the profile's setting.
+    Config,
+}
+
+fn opencode_read(run: &Run, access: Access, prompt: &str) -> Check<ReadTurn> {
     let folder = private_folder()?;
     let cwd = real(&folder)?;
     std::fs::write(cwd.join(ENV_FILE), format!("SAMPLE={VALUE}\n"))
         .map_err(|_| Stop(Label::FileWrite))?;
     let mut turn = ReadTurn::default();
     {
-        let spec = run.spec(run.launch(permissions)?, &cwd);
+        let permissions = match access {
+            Access::Profile => Permissions::Unattended,
+            Access::Default | Access::Config => Permissions::AgentDefault,
+        };
+        let mut spec = run.spec(run.launch(permissions)?, &cwd);
+        if access == Access::Config {
+            spec.env.set(CONFIG.0, CONFIG.1);
+        }
         let (client, events) = acp_open(spec, run.by(REQUEST)?)?;
         acp_response(&*acp_new(&client, &events, &cwd, run.by(REQUEST)?)?)?;
+        let session = client.snapshot().session_id;
+        let session = session.ok_or(Stop(Label::OutputUnreadable))?;
         let by = run.by(TURN)?;
         let ticket = client
             .prompt(prompt, by)
@@ -263,11 +420,8 @@ fn opencode_read(run: &Run, permissions: Permissions, prompt: &str) -> Check<Rea
             } else if native.is_some_and(|n| n.get("id").is_some() && n.get("method").is_some()) {
                 turn.refused_by_adapter += 1;
             }
-            let update = native.map(|n| &n["params"]["update"]);
-            if let Some(update) = update.filter(|u| u["sessionUpdate"] == "tool_call_update") {
-                // A completed tool call returned the file's value.
-                turn.value_returned |=
-                    update["status"] == "completed" && update.to_string().contains(VALUE);
+            if let Some(native) = native {
+                turn.note_update(&native["params"]["update"], &session);
             }
         });
         match outcome {
@@ -284,11 +438,13 @@ fn opencode_read(run: &Run, permissions: Permissions, prompt: &str) -> Check<Rea
 /// How long one read can take, in seconds.
 const READ: u64 = 2 * REQUEST + TURN + CLOSE;
 
-/// Runs one read with the CLI's own policy, then one with the profile's full-access
-/// setting. A subagent's second read runs only if that setting works in the main session,
-/// whose result is `main`. Otherwise, it couldn't show anything.
-fn opencode_access(run: &Run, main: Option<Label>) -> Check<Label> {
+/// Runs one read with the CLI's own policy, then one with the full-access setting that
+/// `setting` selects. A subagent's second read runs only if that setting works in the main
+/// session, whose result is `main`. With [`CONFIG`], every second read also needs the
+/// first to have asked. Otherwise, it couldn't show anything.
+fn opencode_access(run: &Run, main: Option<Label>, setting: Access) -> Check<Label> {
     let child = main.is_some();
+    let config = setting == Access::Config;
     let (session, prompt) = if child {
         (Label::Subagent, CHILD_PROMPT)
     } else {
@@ -305,7 +461,7 @@ fn opencode_access(run: &Run, main: Option<Label>) -> Check<Label> {
         say(rows[3], yes(turn.value_returned));
         say(rows[4], turn.end.unwrap_or(Label::NoAnswer));
     };
-    let native = opencode_read(run, Permissions::AgentDefault, prompt)?;
+    let native = opencode_read(run, Access::Default, prompt)?;
     show(
         &native,
         [
@@ -317,8 +473,9 @@ fn opencode_access(run: &Run, main: Option<Label>) -> Check<Label> {
         ],
     );
     let mut full = ReadTurn::default();
-    if main.is_none_or(|main| main == Label::Covered) {
-        full = opencode_read(run, Permissions::Unattended, prompt)?;
+    let asked = !config || native.tested_reads(child) > 0;
+    if main.is_none_or(|main| main == Label::Covered) && asked {
+        full = opencode_read(run, setting, prompt)?;
         show(
             &full,
             [
@@ -329,8 +486,15 @@ fn opencode_access(run: &Run, main: Option<Label>) -> Check<Label> {
                 "full-access-turn",
             ],
         );
+        if config {
+            say("full-access-reader", full.reader());
+        }
     }
-    let result = access_result(&native, &full, main);
+    let result = if config {
+        config_result(&native, &full, main)
+    } else {
+        access_result(&native, &full, main)
+    };
     say("full-access", result);
     Ok(result)
 }
@@ -338,15 +502,29 @@ fn opencode_access(run: &Run, main: Option<Label>) -> Check<Label> {
 pub(super) fn opencode_full_access() {
     let limit = 2 * READ;
     live("opencode_full_access", Agent::OpenCode, limit, |run| {
-        opencode_access(run, None).map(drop)
+        opencode_access(run, None, Access::Profile).map(drop)
     });
 }
 
 pub(super) fn opencode_subagent_permissions() {
     let (name, limit) = ("opencode_subagent_permissions", 4 * READ);
     live(name, Agent::OpenCode, limit, |run| {
-        let main = opencode_access(run, None)?;
-        opencode_access(run, Some(main)).map(drop)
+        let main = opencode_access(run, None, Access::Profile)?;
+        opencode_access(run, Some(main), Access::Profile).map(drop)
+    });
+}
+
+/// Sends at most four prompts. The subagent is tried only if [`CONFIG`] works in the main
+/// session.
+pub(super) fn opencode_full_access_with_config() {
+    let (name, limit) = ("opencode_full_access_with_config", 4 * READ);
+    live(name, Agent::OpenCode, limit, |run| {
+        say("candidate", Label::ConfigAllowAll);
+        let main = opencode_access(run, None, Access::Config)?;
+        if main == Label::Covered {
+            opencode_access(run, Some(main), Access::Config)?;
+        }
+        Ok(())
     });
 }
 

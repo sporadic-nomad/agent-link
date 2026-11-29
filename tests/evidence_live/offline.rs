@@ -15,7 +15,7 @@ use agent_link::rpc::{RpcChild, RpcEvent, RpcSpawnSpec};
 use agent_link::shell::login_shell;
 use serde_json::{Value, json};
 
-use super::acp::{ReadTurn, access_result, permission_options, turn_end};
+use super::acp::{ReadTurn, access_result, config_result, permission_options, turn_end};
 use super::claude::{
     AUTOCOMPACT, CUT, IGNORED, REJECTED, STDERR_MENTIONS, StderrWords, UNCLEAR, autocompact_result,
     claude_sign_in, mention, mentions, reported_windows,
@@ -536,6 +536,109 @@ pub(super) fn only_reads_from_the_tested_session_count() {
     // An unrelated request means that full access didn't cover everything.
     returned.note(&request("edit", false));
     assert_eq!(result(&main_read, &returned, None), Label::NotProven);
+}
+
+/// A returned value counts only if the tested session's own read call returned it.
+pub(super) fn only_a_sessions_own_read_proves_its_access() {
+    let mark = |parent: &str, depth: u32| json!({"opencode/child-session": {"id": "c", "parentID": parent, "depth": depth}});
+    let (main, child) = (json!({}), mark("s", 1));
+    // Each call starts with its kind, then completes without it.
+    let turn = |calls: &[(&str, &str, &Value)]| {
+        let mut turn = ReadTurn::default();
+        for (id, kind, meta) in calls {
+            turn.note_update(
+                &json!({"sessionUpdate": "tool_call", "toolCallId": id, "kind": kind,
+                    "status": "pending", "_meta": meta}),
+                "s",
+            );
+            turn.note_update(
+                &json!({"sessionUpdate": "tool_call_update", "toolCallId": id, "_meta": meta,
+                    "status": "completed", "content": [{"text": "evidence-sample-value"}]}),
+                "s",
+            );
+        }
+        turn.end = Some(Label::Completed);
+        turn
+    };
+    let asked = |child: bool| {
+        let meta = if child { mark("s", 1) } else { json!({}) };
+        let mut turn = ReadTurn::default();
+        turn.note(&json!({"toolCall": {"kind": "read", "_meta": meta}, "options": []}));
+        turn
+    };
+    let (main_asked, child_asked) = (asked(false), asked(true));
+    let works = Some(Label::Covered);
+    let for_main = |full: &ReadTurn| config_result(&main_asked, full, None);
+    let for_child = |full: &ReadTurn| config_result(&child_asked, full, works);
+
+    let start = ("m", "think", &main);
+    let read = turn(&[("m", "read", &main)]);
+    let subagent = turn(&[start, ("c:1", "read", &child)]);
+    assert_eq!(for_main(&read), Label::Covered);
+    assert_eq!(for_child(&subagent), Label::Covered);
+    // Each session's result needs its own read, and only the subagent's shows its access.
+    assert_eq!(for_main(&subagent), Label::NotProven);
+    assert_eq!(for_child(&read), Label::NotProven);
+    assert_eq!(
+        for_main(&turn(&[("m", "execute", &main)])),
+        Label::NotProven
+    );
+
+    let (other, deeper) = (mark("other", 1), mark("s", 2));
+    let unproven: &[&[(&str, &str, &Value)]] = &[
+        // The main session didn't start a subagent, or made any other call itself.
+        &[("c:1", "read", &child)],
+        &[start, ("n", "read", &main), ("c:1", "read", &child)],
+        &[start, ("n", "execute", &main), ("c:1", "read", &child)],
+        &[start, ("n", "search", &main), ("c:1", "read", &child)],
+        // The subagent returned the value without its read tool, or no subagent call did.
+        &[start, ("c:1", "execute", &child)],
+        &[start, ("c:1", "search", &child)],
+        &[start],
+        // The mark or the call's ID doesn't fit a subagent of this session.
+        &[start, ("c:1", "read", &other)],
+        &[start, ("c:1", "read", &deeper)],
+        &[start, ("1", "read", &child)],
+        // One call has two kinds, or two sessions.
+        &[start, ("c:1", "read", &child), ("c:1", "execute", &child)],
+        &[start, ("c:1", "execute", &child), ("c:1", "read", &child)],
+        &[start, ("c:1", "read", &child), ("c:1", "read", &main)],
+        // One call is clear, but another isn't.
+        &[start, ("c:1", "read", &child), ("c:2", "read", &deeper)],
+    ];
+    for (case, calls) in unproven.iter().enumerate() {
+        assert_eq!(for_child(&turn(calls)), Label::NotProven, "case {case}");
+    }
+    // A completed call whose kind was never sent could be any tool.
+    let mut unknown = turn(&[start]);
+    unknown.note_update(
+        &json!({"sessionUpdate": "tool_call_update", "toolCallId": "c:1", "_meta": child,
+            "status": "completed", "content": "evidence-sample-value"}),
+        "s",
+    );
+    assert_eq!(for_child(&unknown), Label::NotProven);
+
+    // The turn must end normally, nothing may ask, and each control must have asked.
+    for end in [None, Some(Label::StopCancelled), Some(Label::StopRefusal)] {
+        let mut cut = turn(&[start, ("c:1", "read", &child)]);
+        cut.end = end;
+        assert_eq!(for_child(&cut), Label::NotProven);
+    }
+    let mut hidden = turn(&[start, ("c:1", "read", &child)]);
+    hidden.refused_by_adapter = 1;
+    assert_eq!(for_child(&hidden), Label::NotProven);
+    let none = ReadTurn::default();
+    assert_eq!(config_result(&none, &read, None), Label::NotProven);
+    assert_eq!(
+        config_result(&main_asked, &subagent, works),
+        Label::NotProven
+    );
+    for main in [Label::NotCovered, Label::NotProven] {
+        let result = config_result(&child_asked, &subagent, Some(main));
+        assert_eq!(result, Label::NotProven);
+    }
+    assert_eq!(for_main(&asked(false)), Label::NotCovered);
+    assert_eq!(for_child(&asked(true)), Label::NotCovered);
 }
 
 /// Otherwise, a wait cut short by the limit could report something as not observed, or

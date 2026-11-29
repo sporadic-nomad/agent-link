@@ -15,8 +15,9 @@ separators, columns and headers. **Nothing in them shows which models, providers
 the account has, and the tests can't save anything from a list.** The
 [sign-in samples](../tests/fixtures/sign-in/README.md) contain only fixed text.
 
-After each of three reviews, some tests ran again on the same day with corrected code. The
-CLI versions didn't change between these rounds.
+After each of three reviews, some tests ran again on the same day with corrected code. A
+new OpenCode test was added later that day. The CLI versions didn't change between these
+rounds.
 
 - **Second round:** all Codex threads, OpenCode's four permission results and the options
   it offers, and all three Antigravity key tests. One key test was new. It also included
@@ -26,6 +27,9 @@ CLI versions didn't change between these rounds.
 - **Third round:** Claude's `--autocompact` test, and OpenCode's ACP protocol, session
   restore, and model and effort controls.
 - **Fourth round:** all five model lookups.
+- **Fifth round:** the new OpenCode test of `OPENCODE_CONFIG_CONTENT`, run twice. The first
+  run's subagent control didn't ask, so it couldn't show anything about subagents. Both
+  runs are [recorded below](#opencode-sessions).
 
 Every other result comes from the first round. [Some tests have changed since they last
 ran](#changes-since-the-tests-ran).
@@ -38,8 +42,8 @@ ran](#changes-since-the-tests-ran).
   run the login shell's startup files, as a normal launch does. Nothing set by an agent
   session or a terminal manager reaches the child.
 - **Updates:** Claude ran with `DISABLE_AUTOUPDATER=1`, and Antigravity with
-  `AGY_CLI_DISABLE_AUTO_UPDATE=true`. The vendors document both. In the third and
-  fourth rounds, every OpenCode process, including `--version`, ran with
+  `AGY_CLI_DISABLE_AUTO_UPDATE=true`. The vendors document both. From the third
+  round on, every OpenCode process, including `--version`, ran with
   `OPENCODE_DISABLE_AUTOUPDATE=1`. Reading the 2.4.2 binary shows that it supports the
   variable: it skips its update check if the value is `1` or `true`. OpenCode's V2 docs
   don't mention it, and the first two rounds didn't use it. The V2 docs describe only
@@ -59,12 +63,13 @@ ran](#changes-since-the-tests-ran).
   two checks, 5 ms apart, could be missed.
 - **Access:** agent sessions used the profile's full-access setting. **OpenCode 2.4.2
   appears to ignore its setting,** as explained [below](#opencode-sessions), so its
-  sessions probably used its default policy. Its permission tests also ran once without
-  the setting. Tests answered every permission request the adapter gave them with ACP's
-  `cancelled` outcome. They never chose one of the offered options. The adapter itself
-  refuses other requests, including ones for another session. **The recorded runs didn't
-  count those, so they can't rule out hidden requests.** The test now counts them, and
-  can't print `covered` if there were any. **Full access isn't a sandbox.**
+  sessions probably used its default policy, except in the fifth round, which tested
+  another setting. Each of its permission tests also ran without any setting. Tests
+  answered every permission request the adapter gave them with ACP's `cancelled` outcome.
+  They never chose one of the offered options. The adapter itself refuses other requests,
+  including ones for another session. **The first two rounds didn't count those, so their
+  results can't rule out hidden requests.** The tests now count them, and can't print
+  `covered` if there were any. The fifth round had none. **Full access isn't a sandbox.**
 
 Antigravity updated itself from 1.5.19 to 1.5.20 before any of its tests ran, so there are
 no results for 1.5.19.
@@ -149,8 +154,24 @@ creation or shell commands, so those can't show whether full access works.
 comes from reading the binary, not from a live test: the binary doesn't contain that
 name. So the full-access runs probably used the default policy, and can't show what full
 access does for subagents. The main-session test still shows that this setting doesn't
-give full access. A review of the binary found that it reads `OPENCODE_CONFIG_CONTENT`,
-but using that to give full access is untested.
+give full access.
+
+**`OPENCODE_CONFIG_CONTENT` gave full access in both the main session and a subagent.**
+The test set it to this exact value, only for the process being tested. It didn't use the
+profile's setting:
+
+```json
+{"permissions":[{"action":"*","resource":"*","effect":"allow"}]}
+```
+
+OpenCode's V2 [permissions docs](https://opencode.ai/docs/permissions/) define these rules.
+`*` matches anything, and the last matching rule wins. The V2 permissions, config and
+migration pages don't mention the variable, but the 2.4.2 binary reads it as
+configuration. **Other rules can still override this one.**
+The V2 docs say that global rules are added after lower-priority ones, that agent rules
+come last, and that managed settings have the highest precedence. The test doesn't read any
+settings, so it can't show which rules apply on another computer. It tested only file reads,
+and only with the built-in subagent that the prompt asks for.
 
 | CLI | Platform | Action | Result | Meaning or safe choice |
 | --- | --- | --- | --- | --- |
@@ -159,14 +180,30 @@ but using that to give full access is untested.
 | OpenCode 2.4.2 | macos-aarch64 | Inspect the permission request's options | `allow_once`, `allow_always`, `reject_once`, in that order | Requests use ACP `session/request_permission`. Choose an option by its kind, not its position. |
 | OpenCode 2.4.2 | macos-aarch64 | Ask a subagent to read the file, with the default policy | `default-read-request: forwarded-from-child`, `default-value-returned: no`, `default-turn: completed` | The one request was for a read, and its `toolCall` had `_meta["opencode/child-session"]`. After the same answer, this turn still ended with `end_turn`, **so a completed turn can include a refused request.** |
 | OpenCode 2.4.2 | macos-aarch64 | Ask a subagent to read the file, with the same setting | `full-access-read-request: forwarded-from-child`, `full-access-value-returned: no`, `full-access-turn: completed`, `full-access: not-proven` | **This doesn't show what full access does for subagents.** Again, the one request was the subagent's read. See the note on `value-returned` below. Keep a turn deadline in case a request isn't forwarded. |
+| OpenCode 2.4.2 | macos-aarch64 | Main session with `OPENCODE_CONFIG_CONTENT`, compared with the default policy. Both runs gave the same results | `default-read-request: requested`, `default-value-returned: no`, `default-turn: cancelled`; then `full-access-requests: none`, `full-access-refused-by-adapter: none`, `full-access-value-returned: yes`, `full-access-turn: completed`, `full-access-reader: main-session`, `full-access: covered` | **The setting gives the main session full access for this read.** By default, OpenCode asked. With the setting, the session's own read tool returned the file without any request. |
+| OpenCode 2.4.2 | macos-aarch64 | Subagent with `OPENCODE_CONFIG_CONTENT`, compared with the default policy, second run | `default-read-request: forwarded-from-child`, `default-value-returned: no`, `default-turn: completed`; then `full-access-requests: none`, `full-access-refused-by-adapter: none`, `full-access-value-returned: yes`, `full-access-turn: completed`, `full-access-reader: subagent`, `full-access: covered` | **The setting gives a direct subagent full access for this read.** The subagent's own read tool returned the file, and the main session used only its subagent tool. |
+| OpenCode 2.4.2 | macos-aarch64 | The same subagent test, first run | `default-requests: none`, `default-read-request: not-observed`, `default-value-returned: no`, `default-turn: completed`, `full-access: not-proven` | The control didn't ask, so the test didn't try the setting. **This isn't evidence against it.** The model may not have made the read call that time, so a subagent control must ask before its result means anything. |
 | OpenCode 2.4.2 | macos-aarch64 | Initialize ACP | `acp-protocol-version: 1`, `session-resume: advertised`, `session-load: advertised` | `opencode acp` starts its own private server, in a separate process. |
 | OpenCode 2.4.2 | macos-aarch64 | Restore the exact session, without a prompt | `resume-without-turn: passed`, `load-same-session: passed`, `resume-made-up-id: rejected` | Both methods accept the exact ID. OpenCode's docs require the session's own folder, which the test reused. The made-up ID was tried in its own new folder. |
 | OpenCode 2.4.2 | macos-aarch64 | Check ACP model and effort controls | `model-config-option: offered`, `effort-config-option: offered`, `models-state: not-advertised` | Both are `configOptions`. The tests didn't change either, so leave these controls off until that is proven. |
 
-**For subagents, `value-returned: no` is weak evidence.** From reading its binary, OpenCode
-sends a subagent's own updates only to clients that ask for them, and the adapter doesn't.
-The test would see the value only if the main session's own tool result repeated it. The
-`full-access` result doesn't use this value for subagents.
+**Only `full-access-reader` shows which session read the file.** The
+`OPENCODE_CONFIG_CONTENT` test tracks each tool call in memory, by its ID, kind and
+`_meta["opencode/child-session"]` mark. Full access counts only if the tested session's own
+read call returned the file, nothing asked, and the turn ended with `end_turn`. A subagent
+also counts only if the main session started it itself (`depth` is 1 and `parentID` is the
+main session) and used no other tool. Anything unclear is `not-proven`. These details come
+from reading the 2.4.2 binary.
+
+**In the first two subagent rows, `value-returned` doesn't show which session read the
+file.** It is `yes` if any completed call returned the value, including the main session's
+own. Those rows' `full-access` results don't use it. An earlier version of this page said
+that OpenCode sends a subagent's own updates only to clients that ask for them. A closer
+reading of the 2.4.2 binary shows that this was wrong. Without that request, it sends the
+updates of subagents started by the current prompt as ordinary `session/update` messages,
+marked with `_meta["opencode/child-session"]`. Setting
+`clientCapabilities._meta["opencode/child-session-updates"]` to `true` only moves them to
+another notification.
 
 The second round printed `full-access: not-covered` for the subagent, but that label needs
 proof that the setting works in the main session. Without it, the result is `not-proven`,
@@ -274,8 +311,10 @@ changes listed here.**
   is now `yes` or `no`, and the number of permission requests is `none`, `one` or `several`.
   All of these were numbers before. The Claude resume test now prints one more kind of
   frame as `other`.
-- **OpenCode permissions:** the subagent test now checks the main session first. Both tests
-  now count requests that the adapter refuses itself.
+- **OpenCode permissions (`opencode_full_access` and `opencode_subagent_permissions`):** the
+  subagent test now checks the main session first. Both now count requests that the adapter
+  refuses itself, and read tool updates with the same code as the new test, which did run
+  live.
 - **OpenCode restore:** this last ran in the third round. If the process ends early, that
   is now `session-failed`. `not-advertised` means only that OpenCode doesn't offer the
   method. The recorded restores all got an answer.
@@ -288,12 +327,13 @@ The tests use real accounts and delete only their own temporary folders. The CLI
 
 - **Claude:** sessions from the resume tests. Claude was asked not to save history during
   the safe-mode lookups and both `--autocompact` tests, but that effect wasn't checked. It
-  wasn't asked in the other lookups. Apart from the safe-mode runs, every Claude session also used the
-  user's own settings, including any hooks and MCP servers.
+  wasn't asked in the other lookups. Apart from the safe-mode runs, every Claude session
+  also used the user's own settings, including any hooks and MCP servers.
 - **Codex:** threads from every run of its thread test. Each run has one with a short
   turn.
 - **OpenCode:** sessions, including those for subagents. Each run of its restore test
-  saved one without a turn.
+  saved one without a turn. The fifth round ran seven prompts, each in its own session. Its
+  setting wasn't saved.
 - **Antigravity:** one session with no prompt in its normal home. The sandboxed sessions
   could write only to temporary folders.
 - **Any CLI:** logs, caches, usage records and refreshed sign-ins.
@@ -306,8 +346,9 @@ The tests use real accounts and delete only their own temporary folders. The CLI
 - Claude's resume order with hooks off but other customisations on. Safe mode turns off
   both.
 - Changing a resumed Codex thread's model or effort with thread parameters
-- Another way to give OpenCode 2.x full access, including `OPENCODE_CONFIG_CONTENT`
-- What full access does for OpenCode subagents
+- `OPENCODE_CONFIG_CONTENT` with any other action (such as edits, shell commands, web
+  access or MCP), another agent or a nested subagent, together with other settings,
+  managed settings or agent rules, or in a terminal
 - Any answer to a permission request except ACP's `cancelled` outcome, including
   `reject_once`
 - Changing a model or effort through ACP

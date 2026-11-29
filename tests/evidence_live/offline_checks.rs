@@ -410,6 +410,65 @@ pub(super) fn requests_the_adapter_refuses_rule_out_full_access() {
     }
 }
 
+/// The check's setting, written out again so that changing it by mistake fails a test.
+const ALLOW_ALL: &str = r#"{"permissions":[{"action":"*","resource":"*","effect":"allow"}]}"#;
+
+/// Each scene's results for the main session, then the subagent. A subagent is tried only
+/// if the setting works in the main session, and the setting only if its control asks.
+pub(super) fn config_access_needs_each_sessions_own_read_without_asking() {
+    let _only = lock(&ONE_AT_A_TIME);
+    let scenes: [(&str, &[&str], usize); 9] = [
+        ("works", &["covered", "covered"], 4),
+        ("ignored", &["not-covered"], 2),
+        ("main-only", &["covered", "not-covered"], 4),
+        // The main session reads the file itself, or the subagent uses a shell command,
+        // which never asks. Either way, the value is returned and nothing asks.
+        ("main-reads", &["covered", "not-proven"], 4),
+        ("child-shell", &["covered", "not-proven"], 4),
+        ("main-shell", &["not-proven"], 2),
+        ("hidden", &["not-proven"], 2),
+        ("child-hidden", &["covered", "not-proven"], 4),
+        ("never-asks", &["not-proven"], 1),
+    ];
+    let mut wrong = Vec::new();
+    for (scene, expected, prompts) in scenes {
+        let folder = private_folder().unwrap();
+        let opencode = stub(folder.path().join("opencode"), SCRIPTED_OPENCODE);
+        std::fs::write(folder.path().join("scene"), scene).unwrap();
+        let (passed, rows) = check_stub("opencode_full_access_with_config", &opencode);
+        assert!(passed, "the scripted check failed");
+        assert!(has(&rows, "candidate: config-content-allow-all"));
+        let results: Vec<_> = rows
+            .iter()
+            .filter_map(|row| row.strip_prefix("full-access: "))
+            .collect();
+        let sent = log_lines(&opencode, "request session/prompt").len();
+        if results != expected || sent != prompts {
+            wrong.push(scene);
+        }
+        // The setting reaches only the runs that test it: never a control or a version
+        // check. Each run starts one process.
+        let mut runs = vec!["unset"];
+        runs.extend((0..sent).map(|run| if run % 2 == 1 { ALLOW_ALL } else { "unset" }));
+        runs.push("unset");
+        assert!(
+            log_lines(&opencode, "config ") == runs,
+            "{scene}: the setting's runs"
+        );
+        // With the profile's setting too, a result wouldn't show which one worked.
+        let profile = log_lines(&opencode, "profile ");
+        assert!(profile.is_empty(), "{scene}: the profile's setting is on");
+        let updates = log_lines(&opencode, "updates ");
+        assert!(updates.iter().all(|updates| updates == "off"));
+        let answers = log_lines(&opencode, "answer ");
+        assert!(answers.iter().all(|answer| answer == "cancelled"));
+        let refused = log_lines(&opencode, "refused ");
+        assert!(refused.iter().all(|code| code == "-32601"));
+        assert_eq!(refused.len(), usize::from(scene.ends_with("hidden")));
+    }
+    assert!(wrong.is_empty(), "wrong results for {wrong:?}");
+}
+
 /// Only a missing capability is `not-advertised`, and only a missed deadline is
 /// `no-answer-before-deadline`.
 pub(super) fn crashes_are_not_missing_features_or_timeouts() {

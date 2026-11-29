@@ -125,16 +125,29 @@ while (my $line = <STDIN>) {
 /// session, which the adapter refuses itself. With `no-restore`, it can't restore sessions,
 /// and with `exits-early`, it exits right after `initialize`. Otherwise, it restores a
 /// session only from the session's own folder.
-/// For each process, it notes whether updates are off, its folder, how many files that held
-/// at the start, and each request.
+///
+/// With a file called `scene` beside it, that file says what happens when
+/// `OPENCODE_CONFIG_CONTENT` is set: `works`, `main-only`, or a case that only looks as if
+/// it works. `never-asks` doesn't need the variable. Any other scene ignores it. As in
+/// OpenCode 2.4.2, a completed call doesn't repeat its kind, and a subagent's calls are
+/// marked. The main session's subagent call always returns the file's value.
+///
+/// For each process, it notes whether updates are off, its `OPENCODE_CONFIG_CONTENT`,
+/// whether `OPENCODE_PERMISSION` is set, its folder, how many files that held at the start,
+/// and each request.
 pub(super) const SCRIPTED_OPENCODE: &str = r#"#!/usr/bin/perl
 use strict; use warnings; use Cwd; use File::Basename; use JSON::PP;
 my $here = dirname(__FILE__);
 sub note { open(my $f, ">>", "$here/log") or die; print $f "$_[0]\n"; close $f }
 my $updates = ($ENV{OPENCODE_DISABLE_AUTOUPDATE} // "") eq "1" ? "off" : "on";
 note("updates $updates");
+my $config = $ENV{OPENCODE_CONFIG_CONTENT} // "";
+note("config " . ($config || "unset"));
+note("profile setting") if defined $ENV{OPENCODE_PERMISSION};
 if (($ARGV[0] // "") eq "--version") { print "2.4.2\n"; exit }
 $| = 1;
+my $scene = "";
+if (open(my $f, "<", "$here/scene")) { $scene = <$f> }
 my $cwd = getcwd();
 opendir(my $dir, ".") or die;
 my $files = grep { !/^\.\.?$/ } readdir $dir;
@@ -145,6 +158,25 @@ if (open(my $f, "<", "$here/sessions")) {
 }
 sub out { print encode_json({jsonrpc => "2.0", %{$_[0]}}), "\n" }
 my $session = "";
+sub update { out({method => "session/update", params => {sessionId => $session, update => $_[0]}}) }
+sub started {
+  my ($call, $kind, $meta) = @_;
+  update({sessionUpdate => "tool_call", toolCallId => $call, kind => $kind, status => "pending",
+    title => "example-private-model", _meta => $meta});
+}
+sub completed {
+  my ($call, $meta) = @_;
+  update({sessionUpdate => "tool_call_update", toolCallId => $call, status => "completed",
+    _meta => $meta, content => [{type => "content", content => {
+      type => "text", text => "SAMPLE=evidence-sample-value"}}]});
+}
+sub hidden {
+  out({id => 901, method => "session/request_permission", params => {
+    sessionId => "example-private-model", toolCall => {toolCallId => "b", kind => "read"},
+    options => [{optionId => "a", kind => "allow_once", name => "a"}]}});
+  my $answer = decode_json(scalar <STDIN>);
+  note("refused $answer->{error}{code}");
+}
 while (my $line = <STDIN>) {
   my $r = decode_json($line);
   my ($id, $method, $p) = ($r->{id}, $r->{method} // "", $r->{params});
@@ -167,14 +199,23 @@ while (my $line = <STDIN>) {
   } elsif ($method eq "session/prompt") {
     my $child = $p->{prompt}[0]{text} =~ /subagent/;
     my $works = !$child && $ENV{OPENCODE_PERMISSION} && -e "$here/setting-works";
-    if ($works) {
-      if (-e "$here/hidden-request") {
-        out({id => 901, method => "session/request_permission", params => {
-          sessionId => "example-private-model", toolCall => {toolCallId => "b", kind => "read"},
-          options => [{optionId => "a", kind => "allow_once", name => "a"}]}});
-        my $answer = decode_json(scalar <STDIN>);
-        note("refused $answer->{error}{code}");
+    my $quiet = $scene =~ /^(works|main-reads|main-shell|child-shell|hidden|child-hidden)$/
+      || ($scene eq "main-only" && !$child);
+    if ($scene eq "never-asks" || ($config && $quiet)) {
+      hidden() if $scene eq "hidden" || ($scene eq "child-hidden" && $child);
+      if ($child && $scene ne "main-reads") {
+        my $meta = {"opencode/child-session" => {
+          id => "example-child", parentID => $session, depth => 1}};
+        started("main", "think", {});
+        started("example-child:a", $scene eq "child-shell" ? "execute" : "read", $meta);
+        completed("example-child:a", $meta);
+        completed("main", {});
+      } else {
+        started("main", $scene eq "main-shell" ? "execute" : "read", {});
+        completed("main", {});
       }
+    } elsif ($works) {
+      hidden() if -e "$here/hidden-request";
       out({method => "session/update", params => {sessionId => $session, update => {
         sessionUpdate => "tool_call_update", toolCallId => "a", status => "completed",
         content => [{type => "content", content => {

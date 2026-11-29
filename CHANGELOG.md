@@ -17,8 +17,10 @@ format. Versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   1.5.20 launch on macOS arm64. The model lookup samples are made up and show only each
   list's format. **The OpenCode profile's `OPENCODE_PERMISSION` value doesn't give the main
   session full access in 2.4.2**, which appears to ignore it. That last part comes from
-  reading the binary, not from a live test. What full access does for subagents isn't
-  known. Resumed Codex threads keep their saved model and effort instead of using `-c`
+  reading the binary, not from a live test. **Setting `OPENCODE_CONFIG_CONTENT` to a V2 rule
+  that allows every action gave the main session and a direct subagent full access** for a
+  file read that normally asks. Other rules can override it, and no profile uses it yet.
+  Resumed Codex threads keep their saved model and effort instead of using `-c`
   values.
   **With `--safe-mode`**, Claude reports a resumed session's ID only after the first
   message. A hook can report it earlier, so accept either order and always check the ID.

@@ -150,6 +150,12 @@ fn opencode_subagent_permissions() {
 }
 
 #[test]
+#[ignore = "live: uses the signed-in OpenCode account, sends up to four short prompts, saves sessions"]
+fn opencode_full_access_with_config() {
+    acp::opencode_full_access_with_config();
+}
+
+#[test]
 #[ignore = "live: uses the signed-in OpenCode account, saves a session; sends no prompt"]
 fn opencode_controls_and_resume() {
     acp::opencode_controls_and_resume();
@@ -323,6 +329,16 @@ fn opencode_subagent_results_need_full_access_in_the_main_session() {
 #[test]
 fn requests_the_adapter_refuses_rule_out_full_access() {
     offline_checks::requests_the_adapter_refuses_rule_out_full_access();
+}
+
+#[test]
+fn config_access_needs_each_sessions_own_read_without_asking() {
+    offline_checks::config_access_needs_each_sessions_own_read_without_asking();
+}
+
+#[test]
+fn only_a_sessions_own_read_proves_its_access() {
+    offline::only_a_sessions_own_read_proves_its_access();
 }
 
 #[test]
