@@ -140,6 +140,7 @@ that merely reproduce an implementation expression or unnecessarily expose priva
 | Best-effort ambient questions (transcript hook, screen agreement, OpenCode TUI question feed) | `agent::turns::ambient::question`, `agent::profiles::ambient` (question hooks, `tests/fixtures/transcripts/ambient/*/question-*.jsonl`), `agent::questions::opencode::ambient`, `tests/ambient_questions.rs`, `tests/pty_questions.rs` |
 | RPC framing, errors or privacy | `src/rpc/tests.rs`, framing/input unit tests, `tests/rpc_roundtrip.rs` |
 | Native adapter lifecycle or protocol | `src/codex/tests.rs`, `tests/codex_adapter.rs`, `src/claude/tests.rs`; synthetic pinned wire projections in `tests/fixtures/codex-app-server/` |
+| Program lookup or output capture | `program::`, `proc::capture` and `resolve::` unit tests; `tests/program_resolution.rs`, `tests/probe_agents.rs` |
 | CLI profiles or launch behavior | `tests/profiles_fixtures.rs`, `tests/profiles_launch.rs`, startup replay tests |
 | Application tool attachment/configuration | `src/tools/tests.rs`, `tests/tool_attachments.rs`; affected native adapter tests for MCP admission |
 | Async adapters or cancellation | `tests/tokio_api.rs` and async module tests |

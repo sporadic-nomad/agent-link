@@ -210,28 +210,41 @@ pub(crate) fn capture(
 }
 
 /// [`capture`] that doesn't wait for another process to close the output. Once `cmd` exits,
-/// its process group is killed, and the output gets [`LEFTOVER_GRACE`] to close. Then this
-/// returns what was read, even if a process outside the group still has it open. That
-/// process can't write to it any more: on Unix, it gets `SIGPIPE` or an error.
+/// the output gets time to close, as [`Leftover`] describes, and `cmd`'s process group is
+/// killed. Then this returns what was read, even if a process outside the group still has
+/// the output open. That process can't write to it any more: on Unix, it gets `SIGPIPE` or
+/// an error. If `cmd` exits before the deadline, its output is kept, but the waits end there.
 #[cfg(unix)]
 pub(crate) fn capture_until_exit(
     cmd: Command,
     timeout: Duration,
     limit: usize,
 ) -> io::Result<Option<Captured>> {
-    run(cmd, timeout, limit, Some(LEFTOVER_GRACE))
+    run(cmd, timeout, limit, Some(LEFTOVER))
 }
 
-/// Long enough to read what `cmd` wrote before it exited. Only used if a process outside
-/// its group keeps the output open.
+/// How long the output gets to close once `cmd` has exited. Neither wait is used if it
+/// closes straight away.
+#[derive(Clone, Copy)]
+struct Leftover {
+    /// Before the process group is killed. A process in it can still be passing on the
+    /// output of `cmd`, such as `tee` after `exec > >(tee log)`.
+    before_kill: Duration,
+    /// After that, in case a process outside the group is doing the same.
+    after_kill: Duration,
+}
+
 #[cfg(unix)]
-const LEFTOVER_GRACE: Duration = Duration::from_millis(500);
+const LEFTOVER: Leftover = Leftover {
+    before_kill: Duration::from_millis(200),
+    after_kill: Duration::from_millis(500),
+};
 
 fn run(
     mut cmd: Command,
     timeout: Duration,
     limit: usize,
-    leftover_grace: Option<Duration>,
+    leftover: Option<Leftover>,
 ) -> io::Result<Option<Captured>> {
     #[cfg(unix)]
     {
@@ -255,17 +268,18 @@ fn run(
     // Piped handles are guaranteed by the command construction above.
     let mut out = Reader::new(owner.child().stdout.take().expect("piped stdout"), limit)?;
     let mut err = Reader::new(owner.child().stderr.take().expect("piped stderr"), limit)?;
-    // Set once `cmd` has exited: when to stop waiting for the output to close.
-    let mut give_up = None;
+    // Set once `cmd` has exited: when to kill its group, and then when to stop waiting for
+    // the output to close. Neither is after the deadline, so they replace it.
+    let (mut kill_at, mut give_up) = (None, None);
     loop {
         let now = Instant::now();
-        if now >= deadline {
+        if now >= deadline && kill_at.is_none() {
             return Ok(None);
         }
         // Read both, even if the first had something.
         let was_read = out.read_available()? | err.read_available()?;
         let closed = out.is_closed() && err.is_closed();
-        if closed || leftover_grace.is_some() {
+        if closed || leftover.is_some() {
             if let Some(code) = owner.exit()? {
                 if closed || give_up.is_some_and(|at| now >= at) {
                     return Ok(Some(Captured {
@@ -274,10 +288,13 @@ fn run(
                         stderr: err.stream,
                     }));
                 }
-                if let (None, Some(grace)) = (give_up, leftover_grace) {
-                    // `exit` didn't reap it on Unix, so its PID still names its group.
-                    crate::proc::kill_tree(owner.child().id());
-                    give_up = Some(now + grace);
+                if let Some(wait) = leftover {
+                    let kill_at = *kill_at.get_or_insert((now + wait.before_kill).min(deadline));
+                    if give_up.is_none() && now >= kill_at {
+                        // `exit` didn't reap it on Unix, so its PID still names its group.
+                        crate::proc::kill_tree(owner.child().id());
+                        give_up = Some((now + wait.after_kill).min(deadline));
+                    }
                 }
             }
         }
@@ -290,6 +307,24 @@ fn run(
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+
+    fn leftover(before_kill: u64, after_kill: u64) -> Leftover {
+        Leftover {
+            before_kill: Duration::from_secs(before_kill),
+            after_kill: Duration::from_secs(after_kill),
+        }
+    }
+
+    /// Runs `script` in Bash, which can give background jobs their own groups.
+    fn bash(script: &str) -> Option<Command> {
+        if !std::path::Path::new("/bin/bash").exists() {
+            eprintln!("skipped: /bin/bash is not installed");
+            return None;
+        }
+        let mut cmd = Command::new("/bin/bash");
+        cmd.args(["-c", script]).stdin(Stdio::null());
+        Some(cmd)
+    }
 
     /// `sleep` keeps stdout open after the shell exits.
     fn leaves_a_process(output: &str) -> Command {
@@ -327,19 +362,29 @@ mod tests {
         let script = "set -m; (/bin/sleep 0.3; printf late) & printf 'early '";
         cmd.args(["-c", script]).stdin(Stdio::null());
         let wait = Duration::from_secs(60);
-        let output = run(cmd, wait, 100, Some(wait)).unwrap();
+        let output = run(cmd, wait, 100, Some(leftover(0, 60))).unwrap();
         let output = output.expect("finished in time");
         assert_eq!(output.code, Some(0));
         assert_eq!(output.stdout.bytes, b"early late");
     }
 
-    /// Without that kill, the output would stay open until the deadline.
+    /// Without that kill, the output would stay open until the deadline. The time limit is
+    /// only half of that, so a slow host can't fail this.
     #[test]
-    fn the_group_is_killed_as_soon_as_the_process_exits() {
-        let wait = Duration::from_secs(60);
-        let output = run(leaves_a_process("printf done"), wait, 100, Some(wait));
-        let output = output.unwrap().expect("the group was killed at exit");
+    fn the_group_is_killed_after_the_process_exits() {
+        let started = Instant::now();
+        let output = run(
+            leaves_a_process("printf done"),
+            Duration::from_secs(120),
+            100,
+            Some(leftover(0, 120)),
+        );
+        let output = output.unwrap().expect("the process finished in time");
         assert_eq!(output.stdout.bytes, b"done");
+        assert!(
+            started.elapsed() < Duration::from_secs(60),
+            "the group wasn't killed"
+        );
     }
 
     /// Job control gives the writer its own group, so it outlives the capture. Its writes
@@ -383,6 +428,48 @@ mod tests {
         let output = capture_until_exit(cmd, Duration::from_secs(1), 100);
         assert!(output.unwrap().is_none());
         assert!(started.elapsed() < Duration::from_secs(30));
+    }
+
+    /// Startup files can send stdout through a process in the same group, such as `tee`.
+    /// It needs time to pass on the output. The waits are long, so a slow host can't fail
+    /// this, and they end as soon as the relay closes the output.
+    #[test]
+    fn a_relay_in_the_group_can_pass_on_the_output() {
+        let script = "exec > >(/bin/sleep 0.3; exec /bin/cat); printf result";
+        let Some(cmd) = bash(script) else { return };
+        let wait = Duration::from_secs(60);
+        let output = run(cmd, wait, 100, Some(leftover(60, 0))).unwrap();
+        let output = output.expect("finished in time");
+        assert_eq!(output.code, Some(0));
+        assert_eq!(output.stdout.bytes, b"result");
+    }
+
+    /// Whichever wait the deadline falls in, the process had already finished. `sleep` has
+    /// its own group, so it keeps the output open. A slow host may need a later deadline.
+    #[test]
+    fn a_deadline_after_the_process_exits_keeps_its_output() {
+        for waits in [leftover(60, 60), leftover(0, 60), leftover(60, 0)] {
+            let mut output = None;
+            for seconds in [2, 15, 45] {
+                let script = "set -m; /bin/sleep 300 & printf %s $!";
+                let Some(cmd) = bash(script) else { return };
+                let timeout = Duration::from_secs(seconds);
+                let started = Instant::now();
+                output = run(cmd, timeout, 100, Some(waits)).unwrap();
+                assert!(started.elapsed() < timeout + Duration::from_secs(30));
+                if output.is_some() {
+                    break;
+                }
+            }
+            let output = output.expect("the process finished before the deadline");
+            assert_eq!(output.code, Some(0));
+            let pid = String::from_utf8(output.stdout.bytes).unwrap();
+            let pid: libc::pid_t = pid.parse().expect("a pid");
+            assert!(pid > 1);
+            // SAFETY: this test started the process. If it had ended, the output would
+            // have closed, so it's still running.
+            assert_eq!(unsafe { libc::kill(pid, libc::SIGKILL) }, 0);
+        }
     }
 
     #[test]

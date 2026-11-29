@@ -229,7 +229,9 @@ match find_program(profile.launchers(), &EnvPolicy::default(), &options) {
   complete `EnvPolicy`, including the launch's environment (`merge_env_into`). Anything
   invalid is refused before the shell starts.
 - **Result:** `ResolvedProgram` has the absolute path and the final `PATH`. An absolute
-  program gets that `PATH` too, for the programs it starts.
+  program gets that `PATH` too, for the programs it starts. `Debug` hides `PATH`. On Unix,
+  unlike `EnvPolicy::effective_path`, it leaves out an empty last prefix, which would mean
+  the working folder.
 - **`PATH` on Unix:** startup files run in the same login shell as an RPC launch. A `PATH`
   that the caller set (`EnvPolicy::configured_path`) then replaces theirs. An inherited or
   removed one doesn't count, so theirs is used. `path_prepend` goes in front. A folder can
@@ -240,13 +242,16 @@ match find_program(profile.launchers(), &EnvPolicy::default(), &options) {
 - **What can be found:** only files that this user can execute. Aliases, shell functions,
   and empty or relative `PATH` entries are never used, but those entries stay in the
   returned `PATH`. **`~` isn't expanded.** With `export PATH="~/bin:$PATH"`, Bash can run
-  a program in `~/bin`, but the lookup returns `NotFound`. Use `$HOME/bin` instead.
+  a program in `~/bin`, but Zsh can't. The lookup never uses that folder. If the program is
+  also in a folder it can search, that one is used, even if it comes later. If it's only in
+  a `~` entry, the error is `TildeInPath`. This uses `HOME` from the policy, and doesn't
+  check entries for other users, such as `~other/bin`. Use `$HOME/bin` instead.
 - **Windows:** there is no login shell. The search uses `PATHEXT` on
   `EnvPolicy::effective_path`, as before, but skips relative entries. This hasn't been run
   on Windows.
 
-**Only `ProgramError::NotFound` means that the program is missing from the folders it
-searched.** The other errors mean that the lookup couldn't tell:
+**Only `ProgramError::NotFound` means that the program is missing.** The other errors mean
+that the lookup couldn't tell, or that the program can't be used as `PATH` is now:
 
 | Error | Cause |
 | --- | --- |
@@ -255,6 +260,7 @@ searched.** The other errors mean that the lookup couldn't tell:
 | `TimedOut` | The shell, or the lookup it ran, took too long |
 | `ShellFailed` | The shell, or the lookup it ran, failed |
 | `OutputTooLarge` | More than 64 KiB of normal or error output. The result holds `PATH` twice, so a `PATH` of about 32 KiB or more also causes this |
+| `TildeInPath` | The program is only in a `PATH` entry that starts with `~`. Bash may still be able to run it |
 | `NoPath` | The caller set no `PATH`, and the login shell doesn't export one |
 | `NoResult` | The shell finished without running the lookup |
 | `InvalidResult` | A damaged result, or one that doesn't match the caller's `PATH` settings or a second search |
@@ -264,8 +270,8 @@ script, which prints the result between random markers. All other output is igno
 none is ever returned, logged or included in an error. `PATH` values go through temporary
 environment variables, which the script removes, and never through arguments. Inherited
 shell functions and options, such as a function called `test` or `SHELLOPTS=xtrace`, can
-make a lookup fail, but not change the answer. The script removes functions that could
-replace its commands. Rust then searches the returned `PATH` again and must find the same
+make a lookup fail, but not change the answer. The script turns off `xtrace` and
+`allexport`, and removes functions that could replace its commands. Rust then searches the returned `PATH` again and must find the same
 thing, including when nothing is found. That `PATH` must also include the caller's `PATH`
 and prefixes. If the caller set neither, Rust has nothing to compare it with. **This isn't
 protection against a hostile login shell or startup file**, which can already change what
@@ -279,12 +285,17 @@ a launch runs.
 - A lookup runs the startup files, so their side effects happen again. It blocks for up to
   the timeout (one day at most), plus up to two seconds to clean up. Starting the shell and
   the second search can't be interrupted, so it can take longer if either is slow.
-- When the shell exits or times out, its process group is killed, even after a successful
+- After the shell exits or times out, its process group is killed, even after a successful
   lookup. **A process that moved to another group or session isn't, even after a timeout.**
-  For example, `set -m` in a Bash startup file gives each background job its own group. A
-  process like that doesn't block the result. If it keeps the shell's output open, the
-  lookup waits up to half a second longer and then closes that output. If the process
-  writes to it after that, it gets `SIGPIPE`, or an error if it ignores that signal.
+  For example, `set -m` in a Bash startup file gives each background job its own group.
+- A process left by a startup file doesn't block the result. If the shell's output stays
+  open when it exits, the lookup waits up to 0.2 seconds before it kills the group, because
+  a process can still be passing on the output, such as `tee` after `exec > >(tee log)`.
+  **If it needs longer than that, the result can be lost, and the lookup fails.** If the
+  output is still open after that, the lookup waits up to another half a second. Neither
+  wait goes past the timeout, and the output read by then is kept. The lookup then closes
+  the output. If a process outside the group writes to it after that, it gets `SIGPIPE`,
+  or an error if it ignores that signal.
 - `/bin/sh` must have `test` and `printf` built in. Otherwise `PATH` values could appear in
   process arguments, or the lookup could fail. Every shell below has both.
 - Tested with Bash 3.2 and Zsh 5.9 as login shells on macOS. Fish isn't installed there, so

@@ -254,7 +254,7 @@ impl EnvPolicy {
     /// remove `key`. Terminal identity defaults and `PATH` prepends are not applied
     /// (use [`effective_path`](Self::effective_path) for `PATH`), and a login shell's
     /// startup files can still change what a program it starts sees.
-    #[cfg(feature = "turns")]
+    #[cfg(any(feature = "turns", all(unix, feature = "agent")))]
     pub(crate) fn child_var(&self, key: &OsStr) -> Option<OsString> {
         if self.removes(key) {
             return None;

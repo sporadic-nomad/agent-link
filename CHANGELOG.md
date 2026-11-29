@@ -67,12 +67,15 @@ format. Versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
     the caller replaces theirs, and `path_prepend` goes in front. **If there is neither a
     `PATH` from the caller nor one exported by the login shell, it returns `NoPath`.**
     Aliases, shell functions, files that this user can't execute, and empty or relative
-    `PATH` entries are never used, and `~` in `PATH` isn't expanded. Shell output is never
+    `PATH` entries are never used, and `~` in `PATH` isn't expanded. **If the program is
+    only in a `~` entry, it returns `TildeInPath` instead of `NotFound`.** Shell output is never
     returned, and more than 64 KiB of it fails the lookup. Inherited shell functions and
-    options can make a lookup fail, but not change the answer: the script removes functions
-    that could replace its commands, and Rust confirms each result with a second search.
-  - A process left running by a startup file doesn't block a lookup. It's killed when the
-    shell exits, unless it moved to another process group or session. If it did, it can't
+    options can make a lookup fail, but not change the answer: the script turns off
+    `xtrace` and `allexport`, and removes functions that could replace its commands, and
+    Rust confirms each result with a second search. `ResolvedProgram`'s `Debug` hides `PATH`.
+  - A process left running by a startup file doesn't block a lookup. It's killed up to 0.2
+    seconds after the shell exits, so that one like `tee` can pass on the shell's output,
+    unless it moved to another process group or session. If it did, it can't
     write to the shell's output after the lookup: it gets `SIGPIPE` or an error.
   - On Windows, it uses `PATHEXT` as before, but skips relative entries. This hasn't been
     run on Windows.

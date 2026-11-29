@@ -13,7 +13,8 @@
 //!   because `/bin/sh` would make one up, and that can include the working folder.
 //! - Only executable files are found. Aliases, shell functions, and empty or relative `PATH`
 //!   entries are never used, but those entries stay in the returned `PATH`. `~` isn't
-//!   expanded, although Bash can do that when it looks for a program.
+//!   expanded, although Bash can do that when it looks for a program. If nothing else was
+//!   found and a `~` entry has the program, the error is [`ProgramError::TildeInPath`].
 //! - The script first removes inherited functions that could replace its commands. Rust
 //!   then searches the returned `PATH` again, and the lookup fails unless both find the
 //!   same thing, and that `PATH` includes what the caller asked for. **The second search
@@ -79,15 +80,26 @@ impl Default for ProgramOptions {
 }
 
 /// A program, and the `PATH` it was found on.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct ResolvedProgram {
     /// The absolute path, as found. Symlinks and shims aren't followed.
     pub program: PathBuf,
     /// The exact `PATH` for the program's process. It already includes
     /// [`EnvPolicy::path_prepend`], and can hold empty or relative entries, which the
-    /// lookup skipped. An absolute program gets it too, for the programs it starts.
+    /// lookup skipped. An absolute program gets it too, for the programs it starts. On
+    /// Unix, unlike [`EnvPolicy::effective_path`], an empty last prefix is left out.
     pub path: OsString,
+}
+
+/// Hides `path`: it's an environment value, and a result can reach a log.
+impl std::fmt::Debug for ResolvedProgram {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ResolvedProgram")
+            .field("program", &self.program)
+            .field("path", &"[redacted]")
+            .finish()
+    }
 }
 
 /// Why a lookup returned no program. Only [`NotFound`](Self::NotFound) means that it's
@@ -118,6 +130,11 @@ pub enum ProgramError {
     /// `PATH` of about 32 KiB or more also causes this.
     #[error("the login shell printed more than 64 KiB")]
     OutputTooLarge,
+    /// None of the programs was found in the folders that were searched, but one is in a
+    /// `PATH` entry that starts with `~`. Those entries aren't expanded or searched,
+    /// although Bash can run programs from them. `$HOME` works in every shell.
+    #[error("the program is only in a PATH entry that starts with ~, which isn't expanded")]
+    TildeInPath,
     /// The caller set no `PATH`, and the login shell doesn't export one.
     #[error("the login shell does not export a PATH")]
     NoPath,
@@ -142,11 +159,13 @@ pub enum ProgramError {
 ///
 /// This blocks for up to the timeout, plus up to two seconds to clean up. Starting the
 /// shell and the second search can't be interrupted, so it can take longer if either is
-/// slow. When the shell exits, its process group is killed, whatever the result. **A
+/// slow. After the shell exits, its process group is killed, whatever the result. **A
 /// process that moved to another group or session isn't**, such as a background job after
-/// `set -m` in Bash. It doesn't block the result, but if it keeps the shell's output open,
-/// the lookup waits up to half a second longer and then closes that output. If the process
-/// writes to it after that, it gets `SIGPIPE`, or an error if it ignores that signal.
+/// `set -m` in Bash. Neither kind blocks the result. If one keeps the shell's output open,
+/// the lookup waits up to 0.2 seconds, in case it's passing on the output, as `tee` does.
+/// Then it kills the group and waits up to another half a second, but never past the
+/// timeout. Then it closes the output. If a process outside the group writes to it after
+/// that, it gets `SIGPIPE`, or an error if it ignores that signal.
 ///
 /// See the [module docs](self) for how it works and its limits.
 ///
@@ -261,10 +280,11 @@ mod unix {
     /// - If `PATH` isn't in its environment, `/bin/sh` makes one up, which can include the
     ///   working folder. Only `export -p` shows the difference. Giving `PATH` a random value
     ///   first means that no other variable can look like it. This happens in a subshell.
+    ///   `set +a` comes earlier, because an inherited `allexport` would export that value.
     /// - NUL separates the fields, because it can't be in any of them. Each field is
     ///   printed twice, so that text from another process can't get into one unnoticed.
     pub(super) const SCRIPT: &str = concat!(
-        "set +x; LC_ALL=C; unset -f test printf; ",
+        "set +x; set +a; LC_ALL=C; unset -f test printf; ",
         "marker=$1; shift; final=${PATH-}; ",
         "case ${AGENT_LINK_LOOKUP_BASE+x} in x) final=$AGENT_LINK_LOOKUP_BASE;; ",
         r#"*) case $(PATH=$marker$marker; export -p) in *"$marker$marker"*) ;; "#,
@@ -296,6 +316,9 @@ mod unix {
         pub(super) programs: &'a [&'a str],
         pub(super) configured: Option<&'a OsStr>,
         pub(super) prefix: Option<&'a OsStr>,
+        /// From the policy. Startup files can change it, but that only affects which
+        /// error is returned.
+        pub(super) home: Option<&'a Path>,
     }
 
     pub(super) fn find(
@@ -319,10 +342,12 @@ mod unix {
         }
         let (program, args) = crate::shell::login_shell_argv(&shell, &line);
         let prefix = (!env.path_prepend.is_empty()).then(|| env.prefixed(OsString::new()));
+        let home = env.child_var(OsStr::new("HOME"));
         let expected = Expected {
             programs,
             configured: env.configured_path(),
             prefix: prefix.as_deref(),
+            home: home.as_deref().map(Path::new),
         };
 
         let mut command = Command::new(program);
@@ -409,8 +434,23 @@ mod unix {
             }
             match program_now {
                 Some(program) => Ok(ResolvedProgram { program, path }),
+                None if self.is_in_tilde_entry(&path) => Err(ProgramError::TildeInPath),
                 None => Err(ProgramError::NotFound),
             }
+        }
+
+        /// Whether a `PATH` entry of `~` or `~/…` holds one of the programs. This only
+        /// chooses the error, and never a program. With a relative home, nothing matches,
+        /// because only absolute folders are searched.
+        fn is_in_tilde_entry(&self, path: &OsStr) -> bool {
+            let Some(home) = self.home else {
+                return false;
+            };
+            let dirs: Vec<PathBuf> = std::env::split_paths(path)
+                .filter_map(|dir| Some(home.join(dir.strip_prefix("~").ok()?)))
+                .collect();
+            let path = std::env::join_paths(dirs).unwrap_or_default();
+            first_match(self.programs, &path, candidate_names).is_some()
         }
 
         fn allows(&self, path: &OsStr) -> bool {

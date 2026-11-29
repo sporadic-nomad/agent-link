@@ -69,6 +69,18 @@ fn windows_rules_use_pathext_and_only_absolute_entries() {
     assert_eq!(find(&["agent"], &[relative, &native]), Some(exe));
 }
 
+/// `PATH` is an environment value, so a log of the result mustn't show it.
+#[test]
+fn debug_output_hides_path() {
+    let found = ResolvedProgram {
+        program: "/bin/agent".into(),
+        path: "/s3cret:/bin".into(),
+    };
+    let shown = format!("{found:?} {found:#?}");
+    assert!(shown.contains("/bin/agent"), "{shown}");
+    assert!(!shown.contains("s3cret"), "{shown}");
+}
+
 #[test]
 fn errors_say_what_failed_without_any_output() {
     for (error, text) in [
@@ -259,6 +271,7 @@ mod unix {
                 programs,
                 configured: None,
                 prefix: None,
+                home: None,
             };
             expected.confirm(Reported {
                 program: program.map(Path::to_path_buf),
@@ -297,6 +310,7 @@ mod unix {
                 programs: &["agent-link-test-missing"],
                 configured: configured.map(OsStr::new),
                 prefix: prefix.map(OsStr::new),
+                home: None,
             };
             expected.confirm(reported(b"", path.as_bytes()))
         };
@@ -443,6 +457,85 @@ mod unix {
                 let expected = reported(program.as_bytes(), path.as_bytes());
                 assert_eq!(parse(&output.stdout, MARKER), Ok(expected), "{command:?}");
             }
+        }
+    }
+
+    /// If `allexport` stayed on, giving `PATH` a value would also export it. Only Bash
+    /// reads `SHELLOPTS`. With `noexec`, it runs nothing, so there is no result.
+    #[test]
+    fn no_inherited_option_makes_up_a_path() {
+        for option in [
+            "allexport",
+            "braceexpand",
+            "emacs",
+            "errexit",
+            "errtrace",
+            "functrace",
+            "hashall",
+            "histexpand",
+            "history",
+            "ignoreeof",
+            "interactive-comments",
+            "keyword",
+            "monitor",
+            "noclobber",
+            "noexec",
+            "noglob",
+            "nolog",
+            "notify",
+            "nounset",
+            "onecmd",
+            "physical",
+            "pipefail",
+            "posix",
+            "privileged",
+            "verbose",
+            "vi",
+            "xtrace",
+            "allexport:errexit:nounset:xtrace",
+        ] {
+            for mut command in sh_commands() {
+                let output = command
+                    .args(["-c", SCRIPT, "agent-link", MARKER, "ls"])
+                    .env_clear()
+                    .env("SHELLOPTS", option)
+                    .output()
+                    .unwrap();
+                let result = parse(&output.stdout, MARKER);
+                let is_empty = option == "noexec" && result == Err(ProgramError::NoResult);
+                assert!(
+                    is_empty || result == Err(ProgramError::NoPath),
+                    "{command:?} {option}: {result:?}"
+                );
+            }
+        }
+    }
+
+    /// `bash --posix` ignores an inherited `SHELLOPTS`, so this checks plain Bash, and
+    /// that `xtrace` really was on.
+    #[test]
+    fn plain_bash_shows_nothing_to_xtrace() {
+        if !Path::new("/bin/bash").exists() {
+            eprintln!("skipped: /bin/bash is not installed");
+            return;
+        }
+        let root = tempfile::tempdir().unwrap();
+        let agent = write_exec(&root.path().join("s3cret"), "agent");
+        let path = agent.parent().unwrap().to_str().unwrap();
+        for variable in [PATH_VAR, "PATH"] {
+            let output = Command::new("/bin/bash")
+                .args(["-c", SCRIPT, "agent-link", MARKER, "missing", "agent"])
+                .env("SHELLOPTS", "xtrace")
+                .env(variable, path)
+                .env(PREFIX_VAR, "/s3cret-prefix")
+                .output()
+                .unwrap();
+            let path = format!("/s3cret-prefix:{path}");
+            let expected = reported(agent.to_str().unwrap().as_bytes(), path.as_bytes());
+            assert_eq!(parse(&output.stdout, MARKER), Ok(expected), "{variable}");
+            let shown = String::from_utf8_lossy(&output.stderr);
+            assert!(shown.contains("set +x"), "xtrace was off: {shown}");
+            assert!(!shown.contains("s3cret"), "{variable}: {shown}");
         }
     }
 

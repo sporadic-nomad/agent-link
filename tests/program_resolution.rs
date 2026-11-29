@@ -756,6 +756,119 @@ mod unix {
         }
     }
 
+    /// No inherited option can turn a missing `PATH` into one, with or without a prefix.
+    #[test]
+    fn inherited_options_never_make_up_a_path() {
+        for shell in posix_shells() {
+            // With `allexport`, `export -n` has to come last, or the assignment would
+            // export `PATH` again.
+            let scripts = match shell.name {
+                "bash" => ["unset PATH", "PATH=/opt/tools; export -n PATH"],
+                _ => ["unset PATH", "typeset +x PATH; PATH=/opt/tools"],
+            };
+            let f = Fixture::new();
+            let (prefix, _) = f.tool("prefix", "agent", "prefix");
+            let options = f.options(&shell);
+            for script in scripts {
+                f.startup(&shell, script);
+                for shell_options in ["", "allexport", "allexport:xtrace", "errexit:nounset"] {
+                    for prefixes in [vec![], vec![prefix.clone()]] {
+                        let mut env = f.env();
+                        if !shell_options.is_empty() {
+                            env.remove.retain(|name| name != "SHELLOPTS");
+                            env.set("SHELLOPTS", shell_options);
+                        }
+                        env.path_prepend = prefixes;
+                        for program in ["ls", "agent", "agent-link-test-missing"] {
+                            let result = find_program(&[program], &env, &options);
+                            let what = format!("{} [{script}] {shell_options}", shell.name);
+                            let expected = Err(ProgramError::NoPath);
+                            assert_eq!(result, expected, "{what} {program}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Bash can run a program from a `~` entry, so that isn't the same as missing. The
+    /// entry is still never used.
+    #[test]
+    fn a_program_only_in_a_tilde_entry_is_not_reported_as_missing() {
+        for shell in all_shells() {
+            let f = Fixture::new();
+            let (_, agent) = f.tool("home/bin", "agent", "home");
+            write_exec(&f.path("home").join("in-home"), "echo home");
+            let (later, later_agent) = f.tool("later", "agent", "later");
+            let plain = f.path("home").join("bin").join("plain");
+            std::fs::write(&plain, "").unwrap();
+            let options = f.options(&shell);
+            let find = |programs: &[&str], path: &str| {
+                let mut env = f.env();
+                env.set("PATH", path);
+                find_program(programs, &env, &options)
+            };
+            let tilde = Err(ProgramError::TildeInPath);
+            let missing = Err(ProgramError::NotFound);
+            assert_eq!(find(&["agent"], "/usr/bin:~/bin"), tilde, "{}", shell.name);
+            assert_eq!(
+                find(&["missing", "agent"], "~/bin"),
+                tilde,
+                "{}",
+                shell.name
+            );
+            assert_eq!(find(&["in-home"], "~"), tilde, "{}", shell.name);
+            assert_eq!(find(&["in-home"], "~/"), tilde, "{}", shell.name);
+            for (program, path) in [
+                ("missing", "~/bin:~"),
+                ("plain", "~/bin"),
+                ("agent", "~"),
+                ("agent", "~other/bin:x~/bin:./~/bin"),
+                ("agent", "/usr/bin"),
+                (text(&f.path("missing")), "~/bin"),
+            ] {
+                let result = find(&[program], path);
+                assert_eq!(result, missing, "{} {program} {path}", shell.name);
+            }
+
+            // Any folder that can be searched is used first, even a later one.
+            let path = format!("~/bin:{}", text(&later));
+            let found = find(&["agent"], &path).unwrap();
+            assert_eq!(found.program, later_agent, "{}", shell.name);
+            assert_eq!(found.path, path.as_str(), "{}", shell.name);
+            let found = find(&[text(&agent)], "~/bin").unwrap();
+            assert_eq!(found.program, agent, "{}", shell.name);
+
+            // Startup files can add the entry too.
+            f.set_path(&shell, OsStr::new("/usr/bin:~/bin"));
+            if shell.name != "fish" {
+                let result = find_program(&["agent"], &f.env(), &options);
+                assert_eq!(result, tilde, "{}", shell.name);
+            }
+
+            // The policy's home is the one that counts, if it's absolute.
+            for home in ["", "home", text(&later)] {
+                let mut env = f.env();
+                env.set("HOME", home).set("PATH", "~/bin");
+                let result = find_program(&["agent"], &env, &options);
+                assert_eq!(result, missing, "{} {home}", shell.name);
+            }
+        }
+    }
+
+    /// An empty last prefix would mean the working folder, so it's left out.
+    #[test]
+    fn an_empty_last_prefix_is_left_out() {
+        let f = Fixture::new();
+        let (tools, agent) = f.tool("tools", "agent", "ok");
+        let mut env = f.env();
+        env.set("PATH", &tools);
+        env.path_prepend = vec!["/a".into(), "".into()];
+        let found = find_program(&["agent"], &env, &f.stub_shell("eval \"$4\"")).unwrap();
+        assert_eq!(found.program, agent);
+        assert_eq!(found.path, join(&[Path::new("/a"), &tools]));
+    }
+
     /// Only values from this lookup count as the caller's.
     #[test]
     fn inherited_lookup_variables_are_ignored() {
@@ -838,6 +951,8 @@ mod unix {
                     assert!(Instant::now() < deadline, "{}: {pid} survived", shell.name);
                     std::thread::sleep(Duration::from_millis(20));
                 }
+                // Another process could get its PID now, so the guard mustn't use it.
+                std::fs::remove_file(&pid_file).unwrap();
             }
         }
     }
@@ -871,6 +986,10 @@ mod unix {
                 let result = find_program(&["agent"], &env, &options);
                 let result = result.as_ref().map(|found| &found.program);
                 assert_eq!(result, expected.as_ref().copied(), "{noise}");
+
+                // If it had been in the group, this wouldn't have tested anything.
+                let pid = std::fs::read_to_string(&pid_file).unwrap();
+                assert!(!gone(pid.trim().parse().unwrap()), "{noise}: it was killed");
             }
         }
     }
