@@ -14,6 +14,7 @@
 //! | run an agent CLI with startup handling and verified delivery | `agent::AgentTerminal` (module `agent`) | `agent` |
 //! | run an agent CLI headless over stdio (JSON lines) | `rpc::RpcChild` (module `rpc`) | `rpc` |
 //! | use native Codex threads, turns and approvals over owned stdio | `codex::CodexAppServer` | `codex` |
+//! | find an agent's program and the `PATH` for its process | `program::find_program` | `agent` |
 //! | tell whether an agent CLI is installed and signed in | `probe::probe_agents` | `probe` |
 //! | consume any of these from async code | module `async_api` | `tokio` |
 //!
@@ -165,6 +166,7 @@ extern crate self as agent_link;
 //   resolve.rs               PATH / PATHEXT launcher resolution
 //   proc/mod.rs              kill_tree, kill_process_tree, no_console_window, system32_program,
 //                            output_with_timeout, status_with_timeout
+//   proc/capture.rs          bounded output capture for `program` and `probe`
 //   proc/job.rs              Windows Job Object, Toolhelp process snapshot
 //   pty/mod.rs               SessionId, PtySize, SpawnMode, SpawnSpec, ScreenConfig,
 //                            SessionLogConfig, Event, Foreground, ExitInfo, InputLimits
@@ -203,6 +205,7 @@ extern crate self as agent_link;
 //   agent/detect.rs          shared screen-detection helpers
 //   agent/profiles/          ProfileRegistry + builtin profiles (claude, codex, pi,
 //                            opencode, cursor)
+//   program.rs     [agent]   find_program: login-shell lookup of a program and final PATH
 //   rpc/mod.rs     [rpc]     RpcChild, RpcSpawnSpec, RpcLimits, RpcEvent, preflight,
 //                            forward_rpc, frame_line
 //   rpc/command.rs           child command construction and pre-spawn validation
@@ -242,6 +245,8 @@ pub mod portable;
 #[cfg(feature = "probe")]
 pub mod probe;
 pub mod proc;
+#[cfg(feature = "agent")]
+pub mod program;
 #[cfg(any(feature = "codex", feature = "acp", feature = "claude"))]
 mod protocol;
 pub mod pty;

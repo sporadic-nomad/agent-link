@@ -68,7 +68,8 @@ pub mod compatibility;
 mod controller;
 mod delivery;
 pub mod detect;
-// `pub(crate)`: `rpc` and `probe` quote their one-shot shell commands with it.
+// `pub(crate)`: `rpc` and `probe` quote their one-shot shell commands with it, and
+// `program` shares its quoting and launcher check.
 pub(crate) mod launch;
 mod leftover;
 mod limits;

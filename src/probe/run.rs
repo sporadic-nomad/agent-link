@@ -5,11 +5,14 @@ use std::process::{Command, Stdio};
 #[cfg(all(test, unix))]
 use std::time::Duration;
 
-use super::capture::{Captured, STREAM_LIMIT, capture};
 use super::login::{classify_login, describe_login};
 use super::*;
 use crate::agent::{AgentProfile, Timing};
 use crate::env::EnvPolicy;
+use crate::proc::capture::{Captured, capture};
+
+/// How much of each output stream a probe keeps.
+const STREAM_LIMIT: usize = 8 * 1024;
 
 pub(super) struct Probe {
     env: EnvPolicy,
@@ -264,7 +267,7 @@ impl Probe {
             return (observation, None);
         };
         let shown = self.shown(bin, executable, args);
-        match capture(cmd, self.options.timeout) {
+        match capture(cmd, self.options.timeout, STREAM_LIMIT) {
             Ok(Some(output)) => {
                 observation.outcome = ProbeOutcome::Exited {
                     success: output.code == Some(0),
@@ -301,7 +304,8 @@ impl Probe {
     }
     #[cfg(all(test, unix))]
     pub(super) fn run(&self, command: &str) -> Option<(bool, String)> {
-        let output = capture(self.shell_command_for(command), self.options.timeout).ok()??;
+        let cmd = self.shell_command_for(command);
+        let output = capture(cmd, self.options.timeout, STREAM_LIMIT).ok()??;
         Some((output.code == Some(0), combined(&output)))
     }
 }

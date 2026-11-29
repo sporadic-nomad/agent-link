@@ -40,6 +40,9 @@
 //! which PTY sessions use, and the crate-internal liveness check `pid_alive` (`turns`),
 //! which the ambient transcript lookups use.
 
+// `program` starts a process only on Unix.
+#[cfg(any(all(unix, feature = "agent"), feature = "probe"))]
+pub(crate) mod capture;
 #[cfg(all(unix, feature = "agent", any(test, feature = "turns")))]
 pub(crate) mod instance;
 #[cfg(any(windows, test))]

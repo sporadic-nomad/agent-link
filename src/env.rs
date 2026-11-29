@@ -154,6 +154,22 @@ impl EnvPolicy {
         self.effective_path_with(std::env::var_os(PATH_KEY))
     }
 
+    /// The `PATH` in [`set`](Self::set), unless it's removed. Unlike
+    /// [`effective_path`](Self::effective_path), it never includes the inherited `PATH` or
+    /// `path_prepend`. `Some("")` means that the caller set an empty one.
+    ///
+    /// ```
+    /// use agent_link::env::EnvPolicy;
+    ///
+    /// let mut env = EnvPolicy::default();
+    /// assert_eq!(env.configured_path(), None); // inherited, so not configured
+    /// env.set("PATH", "/opt/tools");
+    /// assert_eq!(env.configured_path(), Some("/opt/tools".as_ref()));
+    /// ```
+    pub fn configured_path(&self) -> Option<&OsStr> {
+        self.set_value(OsStr::new(PATH_KEY))
+    }
+
     /// [`effective_path`](Self::effective_path) with the inherited `PATH` passed in, so
     /// tests need not touch the process environment.
     fn effective_path_with(&self, inherited: Option<OsString>) -> OsString {
@@ -167,11 +183,16 @@ impl EnvPolicy {
         } else {
             OsString::new()
         };
+        self.prefixed(base)
+    }
+
+    /// `path` with `path_prepend` in front of it.
+    pub(crate) fn prefixed(&self, path: OsString) -> OsString {
         // Prepend in reverse so the first entry ends up first.
         self.path_prepend
             .iter()
             .rev()
-            .fold(base, |path, dir| prepend_path(dir, &path))
+            .fold(path, |path, dir| prepend_path(dir, &path))
     }
 
     /// Write the policy onto `target`: clear (if `!inherit`) → set → remove → `PATH`
@@ -466,6 +487,31 @@ mod tests {
             envs(&cmd).get(OsStr::new(PATH_KEY)),
             Some(&Some("/only/bin".into()))
         );
+    }
+
+    #[test]
+    fn only_a_path_the_caller_set_counts_as_configured() {
+        let mut policy = EnvPolicy::default();
+        assert!(
+            std::env::var_os(PATH_KEY).is_some(),
+            "there is one to inherit"
+        );
+        policy.path_prepend.push("/a".into());
+        assert_eq!(policy.configured_path(), None, "inherited, with a prefix");
+
+        policy.set(PATH_KEY, "/first").set(PATH_KEY, "/last");
+        assert_eq!(policy.configured_path(), Some(OsStr::new("/last")));
+        policy.inherit = false;
+        assert_eq!(policy.configured_path(), Some(OsStr::new("/last")));
+        policy.set(PATH_KEY, "");
+        assert_eq!(policy.configured_path(), Some(OsStr::new("")));
+        policy.remove(PATH_KEY);
+        assert_eq!(policy.configured_path(), None, "removed");
+
+        let mut policy = EnvPolicy::default();
+        policy.set("Path", "/x");
+        let expected = cfg!(windows).then_some(OsStr::new("/x"));
+        assert_eq!(policy.configured_path(), expected);
     }
 
     #[test]

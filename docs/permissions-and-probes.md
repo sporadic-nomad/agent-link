@@ -1,6 +1,6 @@
 # Permissions, Trust, Compatibility & CLI Probes
 
-This chapter covers permission postures (`Permissions`), folder-trust steering (`TrustPolicy`), foreground trust (`ForegroundPolicy`), static profile compatibility metadata, profile facts and checks of operator input, and runtime CLI probes (`probe` feature).
+This chapter covers permission postures (`Permissions`), folder-trust steering (`TrustPolicy`), foreground trust (`ForegroundPolicy`), static profile compatibility metadata, profile facts and checks of operator input, program lookup, and runtime CLI probes (`probe` feature).
 
 **Prev:** [Agents & Delivery](agents-and-delivery.md) · **Next:** [RPC & Native Adapters](rpc-and-native-adapters.md)
 
@@ -198,6 +198,97 @@ names, and they change between versions. `--enable` and `--disable` are checked 
 refused keys, including all `agents` keys, because a role's config file can set anything.
 Refusing a key also refuses the keys below it and the tables above it. For example,
 `-c features={…}` could set `features.network_proxy`.
+
+---
+
+## Finding a Program (`program`)
+
+`program::find_program` (feature `agent`) finds an agent's program and the `PATH` its
+process should get, so that a check and a launch can use the same ones. **It only looks
+them up. Existing launches and probes don't use the result yet.**
+
+```rust
+use agent_link::agent::ProfileRegistry;
+use agent_link::env::EnvPolicy;
+use agent_link::program::{ProgramError, ProgramOptions, find_program};
+
+let profile = ProfileRegistry::builtin().get("claude").unwrap();
+let mut options = ProgramOptions::default(); // 8 s, the user's login shell
+options.cwd = Some("/path/to/project".into());
+
+match find_program(profile.launchers(), &EnvPolicy::default(), &options) {
+    Ok(found) => println!("{}", found.program.display()), // found.path: the final PATH
+    Err(ProgramError::NotFound) => println!("not installed"),
+    Err(error) => println!("could not check: {error}"),
+}
+```
+
+- **Input:** each program is an executable name or an absolute path, without arguments.
+  Pass the launchers in order, or only the operator's own program if there is one. The
+  caller's order beats the order of `PATH`. Use the launch's own shell, working folder and
+  complete `EnvPolicy`, including the launch's environment (`merge_env_into`). Anything
+  invalid is refused before the shell starts.
+- **Result:** `ResolvedProgram` has the absolute path and the final `PATH`. An absolute
+  program gets that `PATH` too, for the programs it starts.
+- **`PATH` on Unix:** startup files run in the same login shell as an RPC launch. A `PATH`
+  that the caller set (`EnvPolicy::configured_path`) then replaces theirs. An inherited or
+  removed one doesn't count, so theirs is used. `path_prepend` goes in front. A folder can
+  appear twice if the shell already had it, which doesn't change the result. **If the caller
+  set no `PATH` and the login shell exports none, the lookup fails with `NoPath`.**
+  `/bin/sh` would make one up, and that can include the working folder. This can happen
+  with `/bin/sh` as the login shell and `inherit: false` or a removed `PATH`.
+- **What can be found:** only files that this user can execute. Aliases, shell functions,
+  and empty or relative `PATH` entries are never used, but those entries stay in the
+  returned `PATH`. **`~` isn't expanded.** With `export PATH="~/bin:$PATH"`, Bash can run
+  a program in `~/bin`, but the lookup returns `NotFound`. Use `$HOME/bin` instead.
+- **Windows:** there is no login shell. The search uses `PATHEXT` on
+  `EnvPolicy::effective_path`, as before, but skips relative entries. This hasn't been run
+  on Windows.
+
+**Only `ProgramError::NotFound` means that the program is missing from the folders it
+searched.** The other errors mean that the lookup couldn't tell:
+
+| Error | Cause |
+| --- | --- |
+| `InvalidInput` | An invalid program, shell or working folder. Nothing was started |
+| `Io` | The shell couldn't start, or its output couldn't be read |
+| `TimedOut` | The shell, or the lookup it ran, took too long |
+| `ShellFailed` | The shell, or the lookup it ran, failed |
+| `OutputTooLarge` | More than 64 KiB of normal or error output. The result holds `PATH` twice, so a `PATH` of about 32 KiB or more also causes this |
+| `NoPath` | The caller set no `PATH`, and the login shell doesn't export one |
+| `NoResult` | The shell finished without running the lookup |
+| `InvalidResult` | A damaged result, or one that doesn't match the caller's `PATH` settings or a second search |
+
+**How the result is checked.** The login shell uses `exec` to run one fixed `/bin/sh`
+script, which prints the result between random markers. All other output is ignored, and
+none is ever returned, logged or included in an error. `PATH` values go through temporary
+environment variables, which the script removes, and never through arguments. Inherited
+shell functions and options, such as a function called `test` or `SHELLOPTS=xtrace`, can
+make a lookup fail, but not change the answer. The script removes functions that could
+replace its commands. Rust then searches the returned `PATH` again and must find the same
+thing, including when nothing is found. That `PATH` must also include the caller's `PATH`
+and prefixes. If the caller set neither, Rust has nothing to compare it with. **This isn't
+protection against a hostile login shell or startup file**, which can already change what
+a launch runs.
+
+**Limits:**
+
+- **This finds a file, not a version.** A version manager's shim, such as one from asdf or
+  mise, is returned as it is, and can still choose a version each time it runs. Check the
+  CLI's own version too. Symlinks aren't followed, and the file can change afterwards.
+- A lookup runs the startup files, so their side effects happen again. It blocks for up to
+  the timeout (one day at most), plus up to two seconds to clean up. Starting the shell and
+  the second search can't be interrupted, so it can take longer if either is slow.
+- When the shell exits or times out, its process group is killed, even after a successful
+  lookup. **A process that moved to another group or session isn't, even after a timeout.**
+  For example, `set -m` in a Bash startup file gives each background job its own group. A
+  process like that doesn't block the result. If it keeps the shell's output open, the
+  lookup waits up to half a second longer.
+- `/bin/sh` must have `test` and `printf` built in. Otherwise `PATH` values could appear in
+  process arguments, or the lookup could fail. Every shell below has both.
+- Tested with Bash 3.2 and Zsh 5.9 as login shells on macOS. Fish isn't installed there, so
+  its tests were skipped. The script alone was also tested with dash, ksh and Zsh's `sh`
+  mode. BusyBox isn't installed there, and nothing has been run on Linux.
 
 ---
 

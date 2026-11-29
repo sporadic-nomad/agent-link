@@ -223,6 +223,10 @@ required-features = ["tokio", "test-support"]
 name = "codex_adapter"
 required-features = ["codex", "test-support"]
 
+[[test]]
+name = "program_resolution"
+required-features = ["agent"]
+
 [[example]]
 name = "codex_app_server"
 required-features = ["codex"]

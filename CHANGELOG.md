@@ -60,6 +60,26 @@ format. Versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
     Launches that use none of these choices or tools keep their exact arguments.
   [RPC launches](docs/rpc-and-native-adapters.md#choosing-the-program-model-and-extra-arguments) ·
   [Direct launches](docs/agents-and-delivery.md#direct-launches)
+- The new `program` module (feature `agent`) finds an agent's program and the final `PATH`
+  for its process. **Existing launches and probes don't use it yet.**
+  - `find_program` returns a `ResolvedProgram` or a `ProgramError`. Only
+    `ProgramError::NotFound` means that the program is missing.
+  - On Unix, it runs startup files in the same login shell as an RPC launch. A `PATH` set by
+    the caller replaces theirs, and `path_prepend` goes in front. **If there is neither a
+    `PATH` from the caller nor one exported by the login shell, it returns `NoPath`.**
+    Aliases, shell functions, files that this user can't execute, and empty or relative
+    `PATH` entries are never used, and `~` in `PATH` isn't expanded. Shell output is never
+    returned, and more than 64 KiB of it fails the lookup. Inherited shell functions and
+    options can make a lookup fail, but not change the answer: the script removes functions
+    that could replace its commands, and Rust confirms each result with a second search.
+  - A process left running by a startup file doesn't block a lookup. It's killed when the
+    shell exits, unless it moved to another process group or session.
+  - On Windows, it uses `PATHEXT` as before, but skips relative entries. This hasn't been
+    run on Windows.
+  - Version-manager shims are returned as they are, and can still choose a version each time
+    they run.
+  - The new `EnvPolicy::configured_path` returns only a `PATH` that the caller set.
+  [How it works, errors and limits](docs/permissions-and-probes.md#finding-a-program-program)
 - Recorded how Claude 2.1.332, Codex 0.172.0, OpenCode 2.4.2, Pi 1.7.0 and Antigravity
   1.5.20 launch on macOS arm64. The model lookup samples are made up and show only each
   list's format. **The OpenCode profile's `OPENCODE_PERMISSION` value doesn't give the main

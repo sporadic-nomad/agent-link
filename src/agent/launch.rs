@@ -45,7 +45,7 @@ impl ShellKind {
         }
     }
 
-    pub(super) fn for_unix_shell(program: &Path) -> Self {
+    pub(crate) fn for_unix_shell(program: &Path) -> Self {
         if program.file_name() == Some(OsStr::new("fish")) {
             Self::Fish
         } else {
@@ -102,11 +102,25 @@ impl ShellKind {
         if is_plain(arg) && !(self == Self::Fish && arg.starts_with('%')) {
             return Ok(arg.to_owned());
         }
-        Ok(match self {
+        Ok(self.quoted(arg))
+    }
+
+    /// [`quote`](Self::quote) that also quotes plain words. Zsh can expand an unquoted
+    /// word anywhere in a command as a global alias.
+    // Used by the unix `program` lookup only.
+    #[cfg_attr(not(unix), allow(dead_code))]
+    pub(crate) fn quote_always(self, arg: &str) -> Result<String> {
+        self.validate_word(arg)?;
+        Ok(self.quoted(arg))
+    }
+
+    /// `arg` in quotes. Call [`validate_word`](Self::validate_word) first.
+    fn quoted(self, arg: &str) -> String {
+        match self {
             ShellKind::Posix => format!("'{}'", arg.replace('\'', r"'\''")),
             ShellKind::Fish => format!("'{}'", arg.replace('\\', r"\\").replace('\'', r"\'")),
             ShellKind::Cmd => msvc_quote(arg),
-        })
+        }
     }
 
     fn validate_word(self, arg: &str) -> Result<()> {
@@ -332,7 +346,7 @@ pub(super) fn check_overrides(
 
 /// A relative path could run a program from the agent's working folder. The login shell's
 /// `exec` would read a leading dash as its own option.
-fn check_launcher(program: &str) -> Result<()> {
+pub(crate) fn check_launcher(program: &str) -> Result<()> {
     let path = Path::new(program);
     let mut parts = path.components();
     let is_name = matches!(
@@ -853,6 +867,24 @@ mod tests {
                 assert!(matches!(error, Error::InvalidInput(_)), "{id:?}");
             }
         }
+    }
+
+    #[test]
+    fn quote_always_quotes_plain_words_and_refuses_what_quote_does() {
+        for (shell, word, quoted) in [
+            (ShellKind::Posix, "agent", "'agent'"),
+            (ShellKind::Posix, "it's", r"'it'\''s'"),
+            (ShellKind::Fish, "%1", "'%1'"),
+            (ShellKind::Cmd, "agent", "\"agent\""),
+        ] {
+            assert_eq!(shell.quote_always(word).unwrap(), quoted);
+        }
+        for shell in [ShellKind::Posix, ShellKind::Fish, ShellKind::Cmd] {
+            for word in ["a\nb", "a\0b", "\u{1b}"] {
+                assert!(shell.quote_always(word).is_err(), "{shell:?} {word:?}");
+            }
+        }
+        assert!(ShellKind::Cmd.quote_always("%PATH%").is_err());
     }
 
     #[test]

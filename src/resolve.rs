@@ -55,18 +55,20 @@ pub fn find_in_path_os(path: &OsStr, bins: &[&str]) -> Option<PathBuf> {
 /// parses `PATHEXT` and allocates, and a real Windows `PATH` is dozens of dirs
 /// scanned for each of several launchers, often in parallel.
 pub(crate) fn find_bin_in(dirs: &[PathBuf], bins: &[&str]) -> Option<PathBuf> {
-    for bin in bins {
-        let names = candidate_names(bin);
-        for dir in dirs {
-            for name in &names {
-                let candidate = dir.join(name);
-                if is_executable_file(&candidate) {
-                    return Some(candidate);
-                }
-            }
-        }
-    }
-    None
+    bins.iter()
+        .find_map(|bin| find_candidate(dirs, &candidate_names(bin), is_executable_file))
+}
+
+/// The first of `dir` → name that `usable` accepts. [`find_bin_in`] uses it for each
+/// `bin`, and `program` uses it with a stricter check.
+pub(crate) fn find_candidate(
+    dirs: &[PathBuf],
+    names: &[String],
+    usable: impl Fn(&Path) -> bool,
+) -> Option<PathBuf> {
+    dirs.iter()
+        .flat_map(|dir| names.iter().map(move |name| dir.join(name)))
+        .find(|candidate| usable(candidate))
 }
 
 // The `PATHEXT` core below is `cfg(any(windows, test))`, not `cfg(windows)`: it is
@@ -99,7 +101,7 @@ pub const LAUNCHABLE_EXTS: &[&str] = &[".com", ".exe", ".bat", ".cmd"];
 /// with [`LAUNCHABLE_EXTS`]), in `PATHEXT` order — the search `CreateProcess` will
 /// not do for us (`Command::new` appends only `.exe`).
 #[cfg(windows)]
-fn candidate_names(bin: &str) -> Vec<String> {
+pub(crate) fn candidate_names(bin: &str) -> Vec<String> {
     candidate_names_for(bin, std::env::var("PATHEXT").ok().as_deref())
 }
 
@@ -119,7 +121,7 @@ fn candidate_names(bin: &str) -> Vec<String> {
 /// accepted one (`idea.sh`) yields no candidate at all. That is correct — it is
 /// unlaunchable on Windows.
 #[cfg(any(windows, test))]
-fn candidate_names_for(bin: &str, pathext: Option<&str>) -> Vec<String> {
+pub(crate) fn candidate_names_for(bin: &str, pathext: Option<&str>) -> Vec<String> {
     let exts = launchable_exts(pathext);
     // Windows appends `PATHEXT` only to a name with NO extension; one that carries
     // an extension is taken as given — and is unlaunchable when that extension is
@@ -192,12 +194,12 @@ fn extension_of(bin: &str) -> Option<&str> {
 
 /// Unix launchers carry no extension: the caller's name is the filename.
 #[cfg(not(windows))]
-fn candidate_names(bin: &str) -> Vec<String> {
+pub(crate) fn candidate_names(bin: &str) -> Vec<String> {
     vec![bin.to_string()]
 }
 
 /// Is `path` a file we could exec? A directory named `code` on `PATH` is not.
-fn is_executable_file(path: &Path) -> bool {
+pub(crate) fn is_executable_file(path: &Path) -> bool {
     let Ok(meta) = std::fs::metadata(path) else {
         return false;
     };

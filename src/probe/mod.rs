@@ -40,7 +40,6 @@
 //! }
 //! ```
 
-mod capture;
 mod login;
 mod report;
 mod run;
