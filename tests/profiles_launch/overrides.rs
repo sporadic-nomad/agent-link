@@ -618,7 +618,8 @@ fn a_bare_extra_word_cannot_extend_custom_permission_arguments() {
         ("pi", &["--read-only"]),
     ] {
         let custom = custom_args(args);
-        for word in [PRIVATE, "", "-"] {
+        // Some parsers read a negative number as a value, so it may not end the list.
+        for word in [PRIVATE, "", "-", "-1", "-12", "-.5", "-5e3"] {
             let context = format!("{id} {args:?} {word:?}");
             let extra = [word, "--verbose"];
             let options = RpcLaunchOptions::default()
@@ -644,6 +645,7 @@ fn a_bare_extra_word_cannot_extend_custom_permission_arguments() {
     };
     for (permissions, extra) in [
         (custom_args(&["--tools", "Read"]), ["--add-dir", "word"]),
+        (custom_args(&["--tools", "Read"]), ["-n", "word"]),
         (custom_args(&["--tools", "Read"]), ["--", "word"]),
         (only_env, ["word", "--verbose"]),
         (Permissions::AgentDefault, ["word", "--verbose"]),

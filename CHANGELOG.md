@@ -42,11 +42,14 @@ format. Versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
     without a shell, including permissions, trust, tools and these choices.
   - Extra arguments must pass `check_user_args`. An extra `--` is refused where it could
     hide the launch's own arguments. After custom permission arguments, the first extra
-    argument must be an option, because a bare word could change the permissions.
+    argument must be an option, because a bare word or negative number could change the
+    permissions.
   - **On Windows, `cmd.exe` runs `.cmd` and `.bat` files, and direct launches don't escape
     arguments for it.** Unless the program is the full path of an existing `.exe`,
-    `DirectLaunchBuilder` refuses control characters and `% ^ & | < > !` in anything it
-    adds. Direct commands that hosts build themselves aren't checked. If a direct launch
+    `DirectLaunchBuilder` refuses control characters, `% ^ & | < > ! )` and an odd number
+    of `"` in each argument it adds, and in the program override. The `.exe` exception
+    doesn't cover what that program starts itself, and is checked only when the plan is
+    built. Direct commands that hosts build themselves aren't checked. If a direct launch
     fails to start on Windows, its error and log entry show every argument. None of this
     has been run on Windows.
   - Added options go before the `--` that ends the launch's own options. The new

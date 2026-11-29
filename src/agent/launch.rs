@@ -313,12 +313,17 @@ pub(super) fn check_overrides(
     };
     // Some options take every bare word up to the next option, such as Claude's
     // `--allowedTools`. `check_user_args` can't see an option before the extra arguments.
+    // Some parsers also take a negative number as a value, so it isn't an option here.
     let has_custom_args =
         matches!(permissions, Permissions::Custom { args, .. } if !args.is_empty());
-    if has_custom_args && (first == "-" || !first.starts_with('-')) {
+    let is_option = first
+        .strip_prefix('-')
+        .and_then(|rest| rest.chars().next())
+        .is_some_and(|next| !next.is_ascii_digit() && next != '.');
+    if has_custom_args && !is_option {
         return Err(Error::InvalidInput(
             "with custom permission arguments, the first extra argument must be an option, \
-             because a bare word could change the permissions"
+             because a bare word or number could change the permissions"
                 .into(),
         ));
     }
@@ -350,6 +355,13 @@ fn check_launcher(program: &str) -> Result<()> {
 /// through `cmd.exe`, which would run the text after an `&`, and `portable-pty` doesn't
 /// escape arguments for it. Its program search can swap the extension, so a name or a
 /// missing `.exe` can start one too. **Only the full path of an existing `.exe` is exempt.**
+/// That doesn't cover an `.exe` that starts `cmd.exe` itself, or one that is moved after
+/// this check.
+///
+/// - A `)` can end the block around `%*`, as in pnpm's launcher, so that more text runs.
+///   It's refused even in quotes, because unchecked earlier arguments can change them.
+/// - `portable-pty` writes `"` as `\"`, but `cmd.exe` ignores the backslash, so each `"`
+///   starts or ends quoting. An odd number would do that to every later argument.
 fn check_windows_words<'a>(
     program: &str,
     words: impl IntoIterator<Item = &'a String>,
@@ -366,11 +378,14 @@ fn check_windows_words<'a>(
                 "a direct launch cannot contain a NUL character".into(),
             ));
         }
-        if !is_exe && ShellKind::Cmd.validate_word(word).is_err() {
+        let safe_for_batch = ShellKind::Cmd.validate_word(word).is_ok()
+            && !word.contains(')')
+            && word.matches('"').count() % 2 == 0;
+        if !is_exe && !safe_for_batch {
             return Err(Error::InvalidInput(
                 "cmd.exe could run part of the program, model, extra arguments or tool \
-                 options: remove control characters and % ^ & | < > ! or use the full path \
-                 of an existing .exe file"
+                 options: remove control characters, % ^ & | < > ! ) and any unpaired \
+                 double quote, or use the full path of an existing .exe file"
                     .into(),
             ));
         }
@@ -700,15 +715,24 @@ impl<'a> DirectLaunchBuilder<'a> {
     ///   profile's own `--` would follow it. Tools that add options are refused if any
     ///   earlier argument is `--`, even as an option's value. If
     ///   [`Permissions::Custom`] has arguments, the first extra argument must be an option,
-    ///   because a bare word could become another value of the last one.
+    ///   because a bare word or negative number could become another value of the last one.
     /// - [`Error::InvalidInput`], on Windows only, if the program override, model, extra
-    ///   arguments or tool options contain a control character or any of `% ^ & | < > !`.
-    ///   Windows runs `.cmd` and `.bat` files through `cmd.exe`, and their arguments
-    ///   aren't escaped for it. This doesn't apply if the program is the full path of an
-    ///   existing `.exe`, but NUL is always refused. The profile's own arguments and
-    ///   custom permission arguments aren't checked. This hasn't been run on Windows.
+    ///   arguments or tool options contain a control character, any of `% ^ & | < > ! )`,
+    ///   or an odd number of `"` in one argument. Windows runs `.cmd` and `.bat` files
+    ///   through `cmd.exe`, and their arguments aren't escaped for it. This doesn't apply
+    ///   if the program is the full path of an existing `.exe`, but NUL is always refused.
+    ///   **That exception covers only the program that Windows starts, not one that it
+    ///   starts itself, such as `cmd.exe`. It's checked only here, so build a new plan for
+    ///   each start and use it straight away.** The profile's own arguments and custom
+    ///   permission arguments aren't checked. This hasn't been run on Windows.
     /// - [`Error::Io`] if the tool files can't be written.
     pub fn build(self) -> Result<LaunchPlan> {
+        self.build_for(cfg!(windows))
+    }
+
+    /// [`build`](Self::build), with the Windows check on or off, so that every platform
+    /// can test it. The profile's launch is still the one for this platform.
+    fn build_for(self, windows: bool) -> Result<LaunchPlan> {
         let launcher = self.launcher_override.as_deref();
         check_overrides(
             self.profile,
@@ -736,7 +760,7 @@ impl<'a> DirectLaunchBuilder<'a> {
         if let Some(tools) = self.tools {
             plan = tools.configure_pty(self.profile, plan)?;
         }
-        if cfg!(windows) {
+        if windows {
             let launcher = self.launcher_override.as_ref();
             let program = launcher.unwrap_or(&plan.program);
             check_windows_words(program, launcher.into_iter().chain(&plan.args[own_args..]))?;
@@ -909,6 +933,142 @@ mod tests {
             assert!(!error.to_string().contains("s3cret"), "{error}");
             check_windows_words(program, &[]).unwrap();
         }
+    }
+
+    /// pnpm's launcher has `%*` inside `IF … ( … ) ELSE ( … )`. `portable-pty` writes `"`
+    /// as `\"`, but `cmd.exe` ignores the backslash, so each `"` starts or ends quoting.
+    #[test]
+    fn batch_files_cannot_get_a_block_end_or_an_odd_number_of_quotes() {
+        let dir = tempfile::tempdir().unwrap();
+        let exe = dir.path().join("agent.exe");
+        std::fs::write(&exe, "").unwrap();
+        let exe = exe.to_str().unwrap();
+        for word in [
+            "s3cret)",
+            "s3cret\" x) else calc \"",
+            r"C:\s3cret(1)",
+            r#"a={command="C:\\Program Files (x86)\\s3cret.exe"}"#,
+            "s3cret\"",
+            "\"s3cret",
+            "\"s3cret\"\"",
+        ] {
+            let words = [word.to_owned()];
+            let error = check_windows_words("claude", &words).unwrap_err();
+            assert!(matches!(error, Error::InvalidInput(_)), "{word}");
+            assert!(error.to_string().contains("cmd.exe"), "{error}");
+            assert!(!error.to_string().contains("s3cret"), "{error}");
+            check_windows_words(exe, &words).unwrap();
+        }
+        // Codex's tool options always have quotes, in pairs.
+        for word in [
+            r#"say "hi""#,
+            r#"mcp_servers.app={command="C:\\tools\\s.exe",args=["--x"],enabled=true}"#,
+            r#"model_reasoning_effort="high""#,
+            "(open",
+        ] {
+            check_windows_words("claude", &[word.to_owned()]).unwrap();
+        }
+        // Each word is checked on its own: two odd ones don't make a pair.
+        let odd = ["a\"", "b\""].map(String::from);
+        check_windows_words("claude", &odd).unwrap_err();
+    }
+
+    /// Its own program, and arguments that the Windows rule would refuse if it read them.
+    struct Own(String);
+
+    impl AgentProfile for Own {
+        fn id(&self) -> &str {
+            "own"
+        }
+        fn dialog(&self, _: &str) -> Option<crate::agent::Dialog> {
+            None
+        }
+        fn input_ready(&self, _: &str) -> bool {
+            false
+        }
+        fn launch(
+            &self,
+            permissions: &Permissions,
+            _: &TrustPolicy,
+            _: &Path,
+            _: ShellKind,
+        ) -> LaunchPlan {
+            let mut plan = LaunchPlan::new(&self.0).with_permissions(permissions, &[], &[]);
+            plan.args.extend(["own&", "--", "own|"].map(String::from));
+            plan
+        }
+        fn model_args(&self, choice: &ModelChoice, _: &[String]) -> Result<Vec<String>> {
+            Ok(vec!["--model".into(), choice.model.clone()])
+        }
+        #[cfg(feature = "tools")]
+        fn mcp_backend(&self, _: crate::tools::ToolTransport) -> Option<crate::tools::McpBackend> {
+            Some(crate::tools::McpBackend::Codex)
+        }
+    }
+
+    /// Runs the Windows branch of the builder on every platform.
+    #[test]
+    fn the_windows_rule_covers_all_added_text_and_judges_the_program_that_runs() {
+        let dir = tempfile::tempdir().unwrap();
+        let exe = dir.path().join("agent.exe");
+        std::fs::write(&exe, "").unwrap();
+        let exe = exe.to_str().unwrap();
+        let by_name = Own("agent".into());
+        let by_exe = Own(exe.into());
+        let cwd = Path::new("/agent-link-test");
+        let refused = |builder: DirectLaunchBuilder, case: &str| {
+            let error = builder.build_for(true).expect_err(case);
+            assert!(matches!(error, Error::InvalidInput(_)), "{case}: {error}");
+            assert!(error.to_string().contains("cmd.exe"), "{case}: {error}");
+            assert!(!error.to_string().contains("s3cret"), "{case}: {error}");
+        };
+        let new = |profile| DirectLaunchBuilder::new(profile, cwd);
+        let model = || ModelChoice::new("s3cret&calc");
+
+        // The program that will run decides, whichever program the profile names.
+        refused(new(&by_name).with_model(model()), "own name");
+        let overridden = new(&by_exe).with_launcher_override("agent");
+        refused(overridden.with_model(model()), "name override");
+        let plan = new(&by_exe).with_model(model()).build_for(true).unwrap();
+        assert_eq!(plan.program, exe);
+        assert!(plan.args.contains(&"s3cret&calc".to_owned()));
+        let overridden = new(&by_name).with_launcher_override(exe);
+        let plan = overridden.with_model(model()).build_for(true).unwrap();
+        assert_eq!(plan.program, exe);
+
+        // Every kind of added text is checked, alone or after safe text.
+        refused(
+            new(&by_name).with_launcher_override("s3cret&agent"),
+            "program",
+        );
+        let extra = ["--safe", "s3cret&calc"];
+        refused(new(&by_name).with_extra_args(extra), "extra arguments");
+        let both = new(&by_name).with_model(ModelChoice::new("safe"));
+        refused(both.with_extra_args(extra), "extra arguments after a model");
+        let both = new(&by_name).with_model(model());
+        refused(both.with_extra_args(["--safe"]), "model before a safe one");
+        #[cfg(feature = "tools")]
+        {
+            let server = crate::tools::McpServer::http("app", "http://127.0.0.1/?s3cret=1&b=2");
+            let tools = crate::tools::AgentTools::new().with_mcp(server);
+            let builder = || new(&by_name).with_extra_args(["--safe"]);
+            refused(builder().with_tools(&tools), "tool options");
+            builder().with_tools(&tools).build_for(false).unwrap();
+        }
+
+        // The launch's own arguments aren't checked, and other platforms check nothing.
+        let custom = Permissions::Custom {
+            args: vec!["custom<".into()],
+            env: Vec::new(),
+        };
+        let added = new(&by_name).with_permissions(custom.clone());
+        let plan = added.with_extra_args(["--safe"]).build_for(true).unwrap();
+        assert_eq!(plan.args, ["custom<", "own&", "--safe", "--", "own|"]);
+        let unchanged = new(&by_name).with_permissions(custom);
+        let plan = unchanged.build_for(true).unwrap();
+        assert_eq!(plan.args, ["custom<", "own&", "--", "own|"]);
+        let elsewhere = new(&by_name).with_model(model()).with_extra_args(extra);
+        elsewhere.build_for(false).unwrap();
     }
 
     #[test]

@@ -92,7 +92,8 @@ existed would ignore them. `AgentTools::rpc_launch` uses the same check.
   refused, because tools or an adapter can still add options, such as Claude's resume ID.
   **After custom permission arguments, the first extra argument must be an option.** Some
   options take every bare word that follows. After `--allowedTools Read`, for example, an
-  extra `Bash` would allow another tool. This also applies to direct launches, even if a
+  extra `Bash` would allow another tool. A negative number such as `-1` doesn't count as an
+  option, because some parsers take it as a value. This also applies to direct launches, even if a
   model or session flag would come in between. There, `--` can also come first where it's
   allowed.
   An unlisted option at the end could still take the next argument as its value. **The

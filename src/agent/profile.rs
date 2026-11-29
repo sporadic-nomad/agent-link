@@ -298,7 +298,7 @@ pub struct RpcLaunchOptions {
     /// [`AgentProfile::check_user_args`]. `--` is refused, because adapters and tools can
     /// still add options after it, such as Claude's resume ID. If
     /// [`Permissions::Custom`] has arguments, the first one here must be an option, because
-    /// a bare word could become another value of the last custom option.
+    /// a bare word or negative number could become another value of the last custom option.
     pub extra_args: Vec<String>,
 }
 
@@ -511,8 +511,8 @@ impl RpcLaunch {
     ///   override that [`AgentProfile::rpc_overrides`] doesn't report. The profile can also
     ///   return it, for example for an effort it doesn't have.
     /// - [`Error::InvalidInput`], also without calling that method, for an invalid program,
-    ///   model or effort, a `--` in the extra arguments, a bare first one after custom
-    ///   permission arguments, or ones that [`AgentProfile::check_user_args`] refuses.
+    ///   model or effort, a `--` in the extra arguments, a first one that isn't an option
+    ///   after custom permission arguments, or ones that [`AgentProfile::check_user_args`] refuses.
     ///   Built-ins also return it for a model
     ///   that the permission arguments already set.
     /// - Any other error from the profile.
