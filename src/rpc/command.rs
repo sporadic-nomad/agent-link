@@ -74,8 +74,8 @@ fn program(spec: &RpcSpawnSpec, _env: &EnvPolicy) -> Result<Planned> {
 }
 
 /// Windows: the launcher is resolved to an absolute path WITH its extension first, against
-/// the `PATH` the child will get ([`EnvPolicy::effective_path`]) — the resolution an
-/// install probe does, so the two cannot disagree. It must happen here rather than being
+/// the `PATH` the child will get ([`EnvPolicy::effective_path`]; not used for an absolute
+/// launcher) — the resolution an install probe does, so the two cannot disagree. It must happen here rather than being
 /// left to `Command`: `Command::new("claude")` appends only `.exe` and ignores `PATHEXT`,
 /// so an npm `.cmd` shim would never resolve; and with the extension explicit, std escapes
 /// a `.cmd`'s arguments under cmd.exe rules (since Rust 1.77.2; the crate's MSRV is above

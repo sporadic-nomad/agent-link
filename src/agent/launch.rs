@@ -366,7 +366,7 @@ pub(crate) fn check_launcher(program: &str) -> Result<()> {
 }
 
 /// Checks what a direct launch adds on Windows. Windows runs `.cmd` and `.bat` files
-/// through `cmd.exe`, which would run the text after an `&`, and `portable-pty` doesn't
+/// through `cmd.exe`, which would run the text after an `&`, and `pty::conpty` doesn't
 /// escape arguments for it. Its program search can swap the extension, so a name or a
 /// missing `.exe` can start one too. **Only the full path of an existing `.exe` is exempt.**
 /// That doesn't cover an `.exe` that starts `cmd.exe` itself, or one that is moved after
@@ -374,7 +374,7 @@ pub(crate) fn check_launcher(program: &str) -> Result<()> {
 ///
 /// - A `)` can end the block around `%*`, as in pnpm's launcher, so that more text runs.
 ///   It's refused even in quotes, because unchecked earlier arguments can change them.
-/// - `portable-pty` writes `"` as `\"`, but `cmd.exe` ignores the backslash, so each `"`
+/// - `pty::conpty` writes `"` as `\"`, but `cmd.exe` ignores the backslash, so each `"`
 ///   starts or ends quoting. An odd number would do that to every later argument.
 fn check_windows_words<'a>(
     program: &str,
@@ -386,7 +386,7 @@ fn check_windows_words<'a>(
         && path.is_absolute()
         && path.is_file();
     for word in words {
-        // Otherwise, `portable-pty` would repeat the argument in its own error.
+        // `pty::conpty` refuses it too, but only when the plan is used.
         if word.contains('\0') {
             return Err(Error::InvalidInput(
                 "a direct launch cannot contain a NUL character".into(),
@@ -504,6 +504,17 @@ impl LaunchPlan {
             }
         }
         self
+    }
+
+    /// Adds `profile`'s own options before any operands in the permission arguments.
+    pub(super) fn add_options(
+        &mut self,
+        profile: &dyn AgentProfile,
+        options: impl IntoIterator<Item = String>,
+    ) {
+        let operands = split_operands(profile, &mut self.args);
+        self.args.extend(options);
+        self.args.extend(operands);
     }
 
     /// The program and args as one line for `shell`, each word quoted by
@@ -638,8 +649,8 @@ impl fmt::Debug for LaunchPlan {
 /// ```
 ///
 /// `Debug` hides the model and extra arguments. **The finished [`LaunchPlan`] shows all of
-/// its arguments, so don't log one whose extra arguments may be private.** On Windows, the
-/// error and log entry for a failed start show them too.
+/// its arguments, so don't log one whose extra arguments may be private.** If a terminal
+/// can't start it, the error and log entries don't include them.
 pub struct DirectLaunchBuilder<'a> {
     profile: &'a dyn AgentProfile,
     cwd: &'a Path,
@@ -959,7 +970,7 @@ mod tests {
             ] {
                 check(program, word).unwrap();
             }
-            // `portable-pty` would repeat this argument in its own error.
+            // Refused for every program, even an existing `.exe`.
             let error = check(program, "s3cret\0").unwrap_err();
             assert!(matches!(error, Error::InvalidInput(_)), "{program}");
             assert!(!error.to_string().contains("s3cret"), "{error}");
@@ -967,7 +978,7 @@ mod tests {
         }
     }
 
-    /// pnpm's launcher has `%*` inside `IF … ( … ) ELSE ( … )`. `portable-pty` writes `"`
+    /// pnpm's launcher has `%*` inside `IF … ( … ) ELSE ( … )`. `pty::conpty` writes `"`
     /// as `\"`, but `cmd.exe` ignores the backslash, so each `"` starts or ends quoting.
     #[test]
     fn batch_files_cannot_get_a_block_end_or_an_odd_number_of_quotes() {

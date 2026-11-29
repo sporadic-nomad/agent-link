@@ -12,7 +12,7 @@ use agent_link::agent::{
     RpcLaunch, RpcLaunchOptions, RpcOverrides, ShellKind, TrustPolicy,
 };
 
-use super::{CWD, IDS, Scripted, custom, kv, profile, trust};
+use super::{CWD, IDS, Scripted, custom, kv, plan, profile, trust};
 
 /// Stands for anything private in an argument. No error or `Debug` output may repeat it.
 const PRIVATE: &str = "s3cret";
@@ -463,6 +463,56 @@ fn every_option_goes_before_a_marker_in_the_launch_itself() {
             &safe_extra("claude"),
             &["--", "--model", "operand"],
         ])
+    );
+}
+
+/// The profile adds these after custom permission arguments, so without this they would
+/// become operands, and some CLIs would then refuse to start.
+#[test]
+fn a_profiles_own_flags_go_before_a_marker_in_custom_arguments() {
+    for (id, always, pre_trust) in [
+        (
+            "codex",
+            &["-c", "check_for_update_on_startup=false"][..],
+            &[
+                "-c",
+                r#"projects={"/agent-link-test/a b"={trust_level="trusted"}}"#,
+            ][..],
+        ),
+        ("pi", &[], &["--approve"]),
+        ("cursor", &[], &["--trust"]),
+    ] {
+        let tail = ["--", "--model", "operand"];
+        for (trusts, flags) in [(PreTrust::Off, &[][..]), (PreTrust::FlagsOnly, pre_trust)] {
+            let own = concat(&[&["--mine"], always, flags]);
+            let own: Vec<&str> = own.iter().map(String::as_str).collect();
+            let launch = plan(id, &with_operands(), trusts, ShellKind::Posix);
+            assert_eq!(launch.args, concat(&[&own, &tail]), "{id} {trusts:?}");
+
+            // Windows leaves out the Codex flag.
+            if cfg!(windows) && id == "codex" && trusts == PreTrust::FlagsOnly {
+                continue;
+            }
+            let extra = safe_extra(id);
+            let direct = direct(id, |b| {
+                b.with_permissions(with_operands())
+                    .with_trust(trust(trusts))
+                    .with_extra_args(extra)
+            });
+            assert_eq!(
+                direct.args,
+                concat(&[&own, &extra, &tail]),
+                "{id} {trusts:?}"
+            );
+        }
+    }
+
+    // Pi's `--append-system-prompt` takes the first `--`, so only the second is a marker.
+    let args = custom_args(&["--append-system-prompt", "--", "--", "operand"]);
+    let launch = plan("pi", &args, PreTrust::FlagsOnly, ShellKind::Posix);
+    assert_eq!(
+        launch.args,
+        ["--append-system-prompt", "--", "--approve", "--", "operand"]
     );
 }
 

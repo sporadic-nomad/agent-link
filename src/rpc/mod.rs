@@ -667,7 +667,8 @@ fn strip_line_ending(mut s: String) -> String {
 /// Returns [`Error::InvalidInput`] for invalid frame/queue limits, an empty launcher, a cwd
 /// that is not a directory, and on Unix an empty shell or a launcher/argument the POSIX
 /// quoting refuses (a control character). On Windows, also resolves the launcher on the
-/// child's effective `PATH`, returning [`Error::NotFound`] if it cannot be found.
+/// child's effective `PATH`, returning [`Error::NotFound`] if it cannot be found. An
+/// absolute launcher doesn't use `PATH`.
 ///
 /// On Unix, this does not check that the shell or launcher exists or can execute. The
 /// launcher is resolved by the login shell after it starts. A missing launcher can pass

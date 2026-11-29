@@ -612,11 +612,10 @@ impl AgentProfile for CodexProfile {
         let mut plan = LaunchPlan::new("codex")
             .with_permissions(perms, UNATTENDED_ARGS, &[])
             .for_shell(shell);
-        plan.args
-            .extend(NO_UPDATE_CHECK.iter().map(|a| a.to_string()));
+        plan.add_options(self, NO_UPDATE_CHECK.iter().map(|a| a.to_string()));
         if trust.pre_trust.wants_flags() && shell != ShellKind::Cmd {
             if let Some(value) = trust_override(cwd) {
-                plan.args.extend(["-c".to_string(), value]);
+                plan.add_options(self, ["-c".to_string(), value]);
             }
         }
         plan

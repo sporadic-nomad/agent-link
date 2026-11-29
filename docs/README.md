@@ -66,7 +66,7 @@ For development, use `{ path = "../agent-link" }` instead of the version.
 
 | Feature | Default | Implies | Extra dependencies | Purpose |
 | --- | --- | --- | --- | --- |
-| *(none)* | — | — | `portable-pty`, `crossbeam-channel`, `log`, `thiserror`, `libc` (Unix) / `windows-sys` (Windows) | Core PTY, environment, shell, identity, path resolution, process helpers |
+| *(none)* | — | — | `portable-pty`, `crossbeam-channel`, `log`, `thiserror`, `libc` (Unix) / `windows-sys`, `anyhow` (Windows) | Core PTY, environment, shell, identity, path resolution, process helpers |
 | `screen` | **yes** | — | `vt100`, `regex` | Headless terminal parser, normalized text, OSC/DEC signal tap |
 | `agent` | **yes** | `screen` | — | `AgentTerminal`, built-in CLI profiles, startup gate, verified delivery |
 | `questions` | no | `turns` | `serde_json/raw_value`, `httparse`, `base64`, `percent-encoding` | PTY questions, explicit answer tickets and session-bound OpenCode answers; best-effort ambient question sources |

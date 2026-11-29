@@ -116,6 +116,8 @@ for packaging and publication work.
 - **Privacy:** RPC payloads, command arguments and stderr require explicit trace opt-in
   before logging. Keep ordinary diagnostics useful without adding sensitive content.
   Agent diagnostic tracing uses `AGENT_LINK_TRACE`; document any configuration changes.
+  Windows direct spawns use `pty::conpty`, because portable-pty logs the whole command
+  line when a start fails. Don't move them back to it.
 
 ## Test coverage guidelines
 

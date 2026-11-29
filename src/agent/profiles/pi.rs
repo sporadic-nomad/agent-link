@@ -435,7 +435,7 @@ impl AgentProfile for PiProfile {
     ) -> LaunchPlan {
         let mut plan = LaunchPlan::new("pi").with_permissions(perms, &[], &[]);
         if trust.pre_trust.wants_flags() {
-            plan.args.push("--approve".into());
+            plan.add_options(self, ["--approve".into()]);
         }
         plan
     }

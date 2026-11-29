@@ -37,8 +37,9 @@
 //! Deliberately **std-only** (plus `libc` on unix), so the Windows branches can be
 //! type-checked for a Windows target from a non-Windows host. The exceptions are the
 //! crate-internal `job` module (Windows Job Object and process snapshots, `windows-sys`),
-//! which PTY sessions use, and the crate-internal liveness check `pid_alive` (`turns`),
-//! which the ambient transcript lookups use.
+//! which PTY sessions use, the crate-internal `capture` module (`windows-sys` on Windows),
+//! which probes and program lookups use, and the crate-internal liveness check `pid_alive`
+//! (`turns`), which the ambient transcript lookups use.
 
 // `program` starts a process only on Unix.
 #[cfg(any(all(unix, feature = "agent"), feature = "probe"))]
@@ -70,7 +71,7 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 /// children inherit *its* console, and nothing is allocated. Only the shipped build
 /// shows the bug.
 ///
-/// Not needed for PTY children: `portable_pty`'s ConPTY backend spawns with
+/// Not needed for PTY children: `portable_pty` and `pty::conpty` spawn them with
 /// `EXTENDED_STARTUPINFO_PRESENT` + the pseudoconsole thread attribute, so those
 /// attach to the pseudoconsole instead of allocating a console.
 ///

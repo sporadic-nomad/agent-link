@@ -106,14 +106,21 @@ sha2 = { version = "0.10.9", optional = true }
 close_fds = { version = "0.3.2", optional = true }
 
 [target.'cfg(windows)'.dependencies]
+# Only names the error type in portable-pty's traits, which direct spawns implement.
+# portable-pty already depends on it. MSRV 1.68.
+anyhow = "1"
 # Job Object tree kill (`Win32_Security`: CreateJobObjectW), Toolhelp snapshots (foreground), console raw mode,
-# and the owning process of a loopback TCP connection (`Win32_NetworkManagement_IpHelper`, ambient feed).
+# the owning process of a loopback TCP connection (`Win32_NetworkManagement_IpHelper`, ambient feed),
+# the pseudoconsole for direct spawns (`Win32_System_LibraryLoader`, `Win32_System_Pipes`),
+# and pipe reads that can't block (`Win32_System_Pipes`, probe output).
 windows-sys = { version = "0.59", features = [
     "Win32_Foundation",
     "Win32_NetworkManagement_IpHelper",
     "Win32_Security",
     "Win32_Storage_FileSystem",
     "Win32_System_JobObjects",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Pipes",
     "Win32_System_Threading",
     "Win32_System_Diagnostics_ToolHelp",
     "Win32_System_Console",

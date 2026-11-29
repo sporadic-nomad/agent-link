@@ -42,6 +42,8 @@
 
 mod bus;
 mod child;
+#[cfg(any(windows, test))]
+mod conpty;
 mod foreground;
 pub(crate) mod input;
 #[cfg(all(feature = "turns", target_os = "macos", target_arch = "aarch64"))]

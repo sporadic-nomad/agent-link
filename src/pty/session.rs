@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::JoinHandle;
 
 use crossbeam_channel::Receiver;
-use portable_pty::{CommandBuilder, MasterPty, native_pty_system};
+use portable_pty::{CommandBuilder, MasterPty, PtyPair, native_pty_system};
 
 #[cfg(feature = "agent")]
 use super::ForegroundOwner;
@@ -163,7 +163,8 @@ impl Terminal {
     /// invalid input limits, or a memory log cap of 0; [`Error::Io`] when the file log cannot
     /// be opened (`open session log <path>: …`, before anything starts) or emptied once the child started
     /// (`truncate session log <path>: …`); [`Error::Spawn`] when a step fails, its message
-    /// starting with the step (`openpty: …`, `spawn shell: …`, `spawn <program>: …`). A
+    /// starting with the step (`openpty: …`, `spawn shell: …`, `spawn <program>: …`). The
+    /// error and log entries never include a direct program's arguments. A
     /// child started before a later step failed is killed and reaped before the error
     /// returns. macOS: `openpty` called from several threads at the same moment now and then
     /// fails (`openpty: … Unknown error: -6`) — serialise concurrent spawns or retry it.
@@ -210,9 +211,7 @@ impl Terminal {
         // Minted before the child exists, so every log line of the spawn is tagged; a
         // failed spawn just skips an id.
         let id = SessionId::next();
-        let pair = native_pty_system()
-            .openpty(spec.size.to_portable())
-            .map_err(|e| Error::Spawn(format!("openpty: {e:#}")))?;
+        let pair = open_pty(&spec)?;
         let child = match admit {
             #[cfg(all(feature = "turns", target_os = "macos", target_arch = "aarch64"))]
             Some(admit) => {
@@ -769,6 +768,24 @@ fn check_size(size: PtySize) -> Result<()> {
         )));
     }
     Ok(())
+}
+
+/// A new PTY for `spec`. On Windows, a direct spawn uses the crate's own ([`conpty`]), so
+/// that a failed start can't log or return the program's arguments.
+///
+/// [`conpty`]: super::conpty
+fn open_pty(spec: &SpawnSpec) -> Result<PtyPair> {
+    let size = spec.size.to_portable();
+    #[cfg(windows)]
+    if let SpawnMode::Direct { .. } = spec.mode {
+        // `path_prepend` can also set `PATH`.
+        let names = spec.env.set.iter().map(|(name, _)| name.clone());
+        let names = names.chain(["PATH".into()]).collect();
+        return super::conpty::open(size, names).map_err(|e| Error::Spawn(format!("openpty: {e}")));
+    }
+    native_pty_system()
+        .openpty(size)
+        .map_err(|e| Error::Spawn(format!("openpty: {e:#}")))
 }
 
 /// The command for `spec`, its kind, and how spawn errors name it. Environment: the

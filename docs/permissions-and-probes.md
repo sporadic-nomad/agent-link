@@ -283,7 +283,8 @@ a launch runs.
   lookup. **A process that moved to another group or session isn't, even after a timeout.**
   For example, `set -m` in a Bash startup file gives each background job its own group. A
   process like that doesn't block the result. If it keeps the shell's output open, the
-  lookup waits up to half a second longer.
+  lookup waits up to half a second longer and then closes that output. If the process
+  writes to it after that, it gets `SIGPIPE`, or an error if it ignores that signal.
 - `/bin/sh` must have `test` and `printf` built in. Otherwise `PATH` values could appear in
   process arguments, or the lookup could fail. Every shell below has both.
 - Tested with Bash 3.2 and Zsh 5.9 as login shells on macOS. Fish isn't installed there, so

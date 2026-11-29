@@ -211,6 +211,24 @@ fn the_launch_runs_through_the_shell_as_one_exec_command() {
     }
 }
 
+/// `program::find_program` returns absolute programs, even for a cleared environment.
+#[cfg(windows)]
+#[test]
+fn an_absolute_launcher_needs_no_path() {
+    let dir = tempfile::tempdir().unwrap();
+    let exe = std::env::current_exe().unwrap();
+    let mut spec = RpcSpawnSpec::new(RpcLaunch::new(exe.to_str().unwrap(), &[]), dir.path());
+    spec.env.inherit = false;
+    assert!(spec.env.effective_path().is_empty());
+    preflight(&spec).unwrap();
+    let planned = command::plan(&spec).unwrap();
+    assert_eq!(planned.resolved, exe);
+    assert_eq!(planned.command.get_program(), exe.as_os_str());
+
+    spec.launch.launcher = dir.path().join("missing.exe").to_str().unwrap().into();
+    assert!(matches!(preflight(&spec), Err(Error::NotFound(_))));
+}
+
 // ---- env defaults -------------------------------------------------------------------------
 
 /// What `key` ends up as in `env`: the last `set` value unless removed.

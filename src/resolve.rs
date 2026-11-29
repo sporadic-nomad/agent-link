@@ -33,14 +33,16 @@ use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
 /// First of `bins` found as an executable on the process `PATH`. `bins` order is
-/// the priority, so `idea` beats `idea.sh` regardless of `PATH` order.
+/// the priority, so `idea` beats `idea.sh` regardless of `PATH` order. An absolute
+/// launcher doesn't use `PATH`, even if it's unset.
 pub fn find_on_path(bins: &[&str]) -> Option<PathBuf> {
-    let path = std::env::var_os("PATH")?;
+    let path = std::env::var_os("PATH").unwrap_or_default();
     find_in_path_os(&path, bins)
 }
 
 /// [`find_on_path`] against an EXPLICIT `PATH` value — the child's own, when it
-/// differs from ours (see the module note).
+/// differs from ours (see the module note). An absolute launcher doesn't use `PATH`,
+/// even an empty one.
 pub fn find_in_path_os(path: &OsStr, bins: &[&str]) -> Option<PathBuf> {
     let dirs: Vec<PathBuf> = std::env::split_paths(path)
         .filter(|d| !d.as_os_str().is_empty())
@@ -56,16 +58,25 @@ pub fn find_in_path_os(path: &OsStr, bins: &[&str]) -> Option<PathBuf> {
 /// scanned for each of several launchers, often in parallel.
 pub(crate) fn find_bin_in(dirs: &[PathBuf], bins: &[&str]) -> Option<PathBuf> {
     bins.iter()
-        .find_map(|bin| find_candidate(dirs, &candidate_names(bin), is_executable_file))
+        .find_map(|bin| find_candidate(dirs, bin, &candidate_names(bin), is_executable_file))
 }
 
-/// The first of `dir` → name that `usable` accepts. [`find_bin_in`] uses it for each
-/// `bin`, and `program` uses it with a stricter check.
+/// The first of `dir` → name that `usable` accepts. `names` are the file names to try for
+/// `bin`. If `bin` is absolute, `dirs` isn't used, so it's found even if that's empty.
+/// [`find_bin_in`] uses this for each `bin`, and `program` uses it with a stricter check.
 pub(crate) fn find_candidate(
     dirs: &[PathBuf],
+    bin: &str,
     names: &[String],
     usable: impl Fn(&Path) -> bool,
 ) -> Option<PathBuf> {
+    // Joining an absolute name to an empty path gives the name itself.
+    let no_dir = [PathBuf::new()];
+    let dirs = if Path::new(bin).is_absolute() {
+        &no_dir[..]
+    } else {
+        dirs
+    };
     dirs.iter()
         .flat_map(|dir| names.iter().map(move |name| dir.join(name)))
         .find(|candidate| usable(candidate))
@@ -308,6 +319,25 @@ mod tests {
         assert_eq!(find_in_path_os(&path, &["claude"]), None);
         // Empty entries are skipped rather than resolving against the cwd.
         assert!(find_in_path_os(OsStr::new(""), &["pi"]).is_none());
+    }
+
+    /// A cleared environment has no `PATH`, but an absolute launcher doesn't need one.
+    #[test]
+    fn an_absolute_launcher_does_not_depend_on_the_path() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let pi = write_exec(root.path(), &exe("pi"));
+        let other = root.path().join("other");
+        std::fs::create_dir(&other).expect("mkdir");
+        let absolute = pi.to_str().expect("UTF-8 path");
+        let missing = root.path().join(exe("missing"));
+        for path in [OsStr::new(""), other.as_os_str()] {
+            assert_eq!(find_in_path_os(path, &[absolute]), Some(pi.clone()));
+            let bins = [missing.to_str().expect("UTF-8 path"), absolute];
+            assert_eq!(find_in_path_os(path, &bins), Some(pi.clone()));
+            assert_eq!(find_in_path_os(path, &bins[..1]), None);
+        }
+        assert_eq!(find_bin_in(&[], &[absolute]), Some(pi));
+        assert_eq!(find_bin_in(&[], &["pi"]), None, "a name needs a directory");
     }
 
     /// The candidate list is `PATHEXT`, in `PATHEXT` order, and NEVER the bare

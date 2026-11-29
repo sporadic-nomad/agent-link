@@ -49,9 +49,8 @@ format. Versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
     `DirectLaunchBuilder` refuses control characters, `% ^ & | < > ! )` and an odd number
     of `"` in each argument it adds, and in the program override. The `.exe` exception
     doesn't cover what that program starts itself, and is checked only when the plan is
-    built. Direct commands that hosts build themselves aren't checked. If a direct launch
-    fails to start on Windows, its error and log entry show every argument. None of this
-    has been run on Windows.
+    built. Direct commands that hosts build themselves aren't checked. None of this has
+    been run on Windows.
   - Added options go before the `--` that ends the launch's own options. The new
     `AgentProfile::options_end` finds it. By default, it's the first standalone `--`.
     Claude, Pi and Antigravity skip one that is the value of an option they list.
@@ -73,7 +72,8 @@ format. Versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
     options can make a lookup fail, but not change the answer: the script removes functions
     that could replace its commands, and Rust confirms each result with a second search.
   - A process left running by a startup file doesn't block a lookup. It's killed when the
-    shell exits, unless it moved to another process group or session.
+    shell exits, unless it moved to another process group or session. If it did, it can't
+    write to the shell's output after the lookup: it gets `SIGPIPE` or an error.
   - On Windows, it uses `PATHEXT` as before, but skips relative entries. This hasn't been
     run on Windows.
   - Version-manager shims are returned as they are, and can still choose a version each time
@@ -96,6 +96,28 @@ format. Versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   in `tests/evidence_live.rs`, and each runs only when `AGENT_LINK_EVIDENCE_CHECK` names
   it. No library behaviour or compatibility metadata changed.
   [Results and limits](docs/agent-launch-validation.md)
+
+### Fixed
+
+- **On Windows, a direct launch that fails to start no longer logs or returns its
+  arguments.** portable-pty did both, without opt-in. Direct launches now use the crate's
+  own ConPTY code, with the same program search, quoting and environment. A NUL in the
+  command or environment is now refused, and an app's own `conpty.dll` is used only from
+  the app's folder or System32. Shell sessions, which have no arguments on Windows, still
+  use portable-pty. This adds `anyhow` as a direct dependency on Windows, where
+  portable-pty already needed it. **The new code has been compiled and linted for Windows,
+  but hasn't been run there.**
+- Probes no longer leave threads and open pipes behind when they time out because another
+  process keeps their output open. That process can't write to the output afterwards: on
+  Unix, it gets `SIGPIPE` or an error. Program lookups work the same way. The Windows
+  version hasn't been run.
+- `resolve::find_on_path` and `find_in_path_os` now find an absolute launcher even if
+  `PATH` is empty or unset. On Windows, `rpc::preflight` and `RpcChild::spawn` no longer
+  return `NotFound` for one, such as a result from `find_program`.
+- Codex, Pi and Cursor now add their own launch flags before a `--` in custom permission
+  arguments. These are Codex's update check and trust settings, Pi's `--approve` and
+  Cursor's `--trust`. Before, the CLI got them as operands, which could stop it from
+  starting. Launches without a `--` keep their exact arguments.
 
 ## [0.3.1] — 2026-11-23
 

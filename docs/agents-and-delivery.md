@@ -129,8 +129,9 @@ let (terminal, events) = AgentTerminal::spawn(spec, agent)?;
   Codex passes its MCP settings as arguments, so stdio servers in
   `C:\Program Files (x86)` are refused too. It always refuses NUL on Windows. It doesn't
   check the profile's own arguments, custom permission arguments or commands
-  that you build yourself. **These rules come from reading the portable-pty 0.9.0 source and
-  public npm and pnpm launcher templates, and haven't been run on Windows.** Test them there
+  that you build yourself. **The terminal finds and quotes programs the way portable-pty 0.9.0
+  does. These rules come from that and from public npm and pnpm launcher templates, and
+  haven't been run on Windows.** Test them there
   with both kinds of launcher before relying on them. Windows RPC launches use Rust's standard library, which
   escapes arguments for these files.
 - **The `.exe` exception covers only the program that Windows starts.** Some `.exe` files
@@ -139,9 +140,11 @@ let (terminal, events) = AgentTerminal::spawn(spec, agent)?;
   could start a `.cmd` file with the same name instead. **Build a new plan for each start
   and use it straight away.** That makes this less likely, but can't rule it out.
 - `Debug` for the builder hides the model and extra arguments. **The finished `LaunchPlan`
-  shows every argument. On Windows, so do the `Error::Spawn` and the log entry for a direct
-  launch that fails to start. Don't show or log any of these if an argument may be
-  private.**
+  shows every argument, so don't show or log it if one may be private.** If a direct
+  launch fails to start, the `Error::Spawn` and the log entries don't include its
+  arguments. On Windows, direct launches therefore use the crate's own ConPTY code,
+  because portable-pty logs them. **That code has been compiled and linted for Windows,
+  but hasn't been run there.**
 
 ## Agent State, `blocking`, and `Activity`
 
@@ -680,7 +683,7 @@ Implement `agent::AgentProfile` (`Send + Sync`) to support another CLI or custom
   - `login_check(&self) -> Option<LoginCheck>`
   - `rpc_launch_with_options(&self, options: &RpcLaunchOptions) -> Result<RpcLaunch>`
   - `rpc_overrides(&self) -> RpcOverrides` — reports separately whether RPC launches apply a program, model and extra arguments. The default is none, so `RpcLaunch::for_profile` refuses them. Report one only if `rpc_launch_with_options` applies it: the profile's own arguments first, then the model, then the extra arguments, all before any `--`. Build the value with `RpcOverrides::default().with_model(true)` and similar. Terminal launches don't use it.
-  - `options_end(&self, args: &[String]) -> usize` — the index of the `--` that ends the options in the launch's own arguments, or their number if there isn't one. The launch builders add options there. The default finds the first standalone `--`. Override it if an option can take `--` as its value.
+  - `options_end(&self, args: &[String]) -> usize` — the index of the `--` that ends the options in the launch's own arguments, or their number if there isn't one. The launch builders add options there, and so do built-in profiles that add their own flags after custom permission arguments. The default finds the first standalone `--`. Override it if an option can take `--` as its value.
   - `check_user_args(&self, args: &[String]) -> Result<()>` — refuses extra arguments that conflict with the launch. The default accepts everything.
   - `compatibility(&self) -> Compatibility`
 

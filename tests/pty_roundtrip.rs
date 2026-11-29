@@ -9,7 +9,7 @@ mod common;
 use std::time::{Duration, Instant};
 
 use agent_link::{
-    Confidence, Event, ForegroundOwner, PtySize, Replay, SessionLogConfig, SessionRegistry,
+    Confidence, Error, Event, ForegroundOwner, PtySize, Replay, SessionLogConfig, SessionRegistry,
     SpawnSpec, Terminal, TerminalIdentity, forward_to,
 };
 use common::{WAIT, deadline, output_until, recv_until, sh_spec, start, start_sh, wait_until};
@@ -231,6 +231,36 @@ fn direct_mode_runs_the_program_itself() {
     assert!(text.contains("hi"), "{text:?}");
     wait_until("try_wait to report the exit", || term.try_wait().is_some());
     assert_eq!(term.try_wait().unwrap().status, Some(0));
+}
+
+/// Arguments can hold secrets. These all fail before `exec`: portable-pty doesn't report
+/// a failed `exec` on Unix. `tests/pty_windows.rs` has the Windows version.
+#[test]
+fn a_direct_start_that_fails_never_shows_its_arguments() {
+    use std::os::unix::fs::PermissionsExt;
+
+    common::logger::install();
+    let dir = temp();
+    let file = |name: &str, mode| {
+        let path = dir.path().join(name);
+        std::fs::write(&path, "").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+        path
+    };
+    for (program, arg) in [
+        (dir.path().join("missing"), "s3cret-argument"),
+        (file("not-executable", 0o644), "s3cret-argument"),
+        (file("nul", 0o755), "s3cret-argument\0"),
+    ] {
+        let size = PtySize { rows: 24, cols: 80 };
+        let mut spec = SpawnSpec::direct(&program, ["--token", arg], dir.path(), size);
+        spec.env.set("AGENT_LINK_TEST", "s3cret-value");
+        let error = common::spawn(spec).map(|_| ()).unwrap_err();
+        assert!(matches!(error, Error::Spawn(_)), "{error:?}");
+        assert!(!format!("{error} {error:?}").contains("s3cret"), "{error}");
+    }
+    let lines = common::logger::lines();
+    assert!(!lines.iter().any(|l| l.contains("s3cret")), "{lines:#?}");
 }
 
 #[test]

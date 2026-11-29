@@ -296,7 +296,7 @@ impl AgentProfile for CursorProfile {
     ) -> LaunchPlan {
         let mut plan = LaunchPlan::new("agent").with_permissions(perms, UNATTENDED_ARGS, &[]);
         if trust.pre_trust.wants_flags() {
-            plan.args.push("--trust".into());
+            plan.add_options(self, ["--trust".into()]);
         }
         plan
     }

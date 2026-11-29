@@ -145,7 +145,8 @@ pub enum ProgramError {
 /// slow. When the shell exits, its process group is killed, whatever the result. **A
 /// process that moved to another group or session isn't**, such as a background job after
 /// `set -m` in Bash. It doesn't block the result, but if it keeps the shell's output open,
-/// the lookup waits up to half a second longer.
+/// the lookup waits up to half a second longer and then closes that output. If the process
+/// writes to it after that, it gets `SIGPIPE`, or an error if it ignores that signal.
 ///
 /// See the [module docs](self) for how it works and its limits.
 ///
@@ -198,13 +199,9 @@ fn first_match(
     let dirs: Vec<PathBuf> = std::env::split_paths(path)
         .filter(|dir| dir.is_absolute())
         .collect();
-    // Joining an absolute program to an empty path gives the program itself.
-    let no_dir = [PathBuf::new()];
-    programs.iter().find_map(|program| {
-        let is_absolute = Path::new(program).is_absolute();
-        let dirs = if is_absolute { &no_dir[..] } else { &dirs[..] };
-        find_candidate(dirs, &names(program), can_execute)
-    })
+    programs
+        .iter()
+        .find_map(|program| find_candidate(&dirs, program, &names(program), can_execute))
 }
 
 /// Like the script's `test -f` and `test -x`. The mode alone isn't enough: it can let only
