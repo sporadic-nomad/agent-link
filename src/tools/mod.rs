@@ -39,6 +39,7 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use crate::agent::launch::split_operands;
 use crate::agent::{
     AgentProfile, LaunchPlan, Permissions, RpcLaunch, RpcLaunchOptions, ShellKind, TrustPolicy,
 };
@@ -283,7 +284,9 @@ impl AgentTools {
         })
     }
 
-    /// Builds the profile's normal stdio launch and attaches tools. Use the returned
+    /// Builds the profile's stdio launch with [`RpcLaunch::for_profile`], so unsupported
+    /// options are refused first. Tool options go last, but before the launch's own `--`
+    /// ([`AgentProfile::options_end`]). Use the returned
     /// launch in RpcSpawnSpec and the matching native adapter, or implement its native
     /// protocol yourself. ACP definitions remain in `launch.tools` until sent by ACP.
     /// Performs bounded validation and optional temporary-file I/O; never spawns.
@@ -293,8 +296,12 @@ impl AgentTools {
         options: &RpcLaunchOptions,
     ) -> Result<RpcLaunch> {
         self.validate()?;
-        let launch = profile.rpc_launch_with_options(options)?;
-        self.configure_rpc_optional(profile.mcp_backend(ToolTransport::Rpc), launch)
+        let mut launch = RpcLaunch::for_profile(profile, options)?;
+        let operands = split_operands(profile, &mut launch.args);
+        let backend = profile.mcp_backend(ToolTransport::Rpc);
+        let mut launch = self.configure_rpc_optional(backend, launch)?;
+        launch.args.extend(operands);
+        Ok(launch)
     }
 
     /// Attaches tools to a raw/custom stdio launch using an explicit mapping.

@@ -15,6 +15,8 @@ use agent_link::{Error, KnownTerminal};
 
 #[path = "profiles_launch/facts.rs"]
 mod facts;
+#[path = "profiles_launch/overrides.rs"]
+mod overrides;
 
 const IDS: [&str; 6] = ["claude", "opencode", "pi", "codex", "cursor", "antigravity"];
 /// A cwd that does not exist, so it is used as given (an existing one is canonicalised).

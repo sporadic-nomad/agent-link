@@ -21,7 +21,8 @@ use crate::agent::detect::{
 };
 use crate::agent::{
     AgentProfile, Dialog, DialogKind, LaunchPlan, ModelChoice, Permissions, RpcLaunch,
-    RpcLaunchOptions, ShellKind, SignInCommand, SignalHints, TrustKey, TrustPolicy, Unlock,
+    RpcLaunchOptions, RpcOverrides, ShellKind, SignInCommand, SignalHints, TrustKey, TrustPolicy,
+    Unlock,
 };
 use crate::screen::{ScreenText, cached, normalize};
 
@@ -480,6 +481,10 @@ impl AgentProfile for PiProfile {
         Some(SignInCommand::WithProvider(&["auth", "login"]))
     }
 
+    fn options_end(&self, args: &[String]) -> usize {
+        ARG_RULES.options_end(args)
+    }
+
     fn check_user_args(&self, args: &[String]) -> crate::Result<()> {
         ARG_RULES.check(args)
     }
@@ -503,18 +508,28 @@ impl AgentProfile for PiProfile {
         }
     }
 
+    fn rpc_overrides(&self) -> RpcOverrides {
+        RpcOverrides {
+            launcher: true,
+            model: true,
+            extra_args: true,
+        }
+    }
+
     /// `resume` continues the last session; otherwise a `probe` runs with `--no-session`:
     /// it reads the user's normal config but adds no throwaway conversation to their
     /// session history. `resume` wins over `probe`.
     fn rpc_launch_with_options(&self, options: &RpcLaunchOptions) -> crate::Result<RpcLaunch> {
-        let mut launch =
-            RpcLaunch::new("pi", PI_RPC_FLAGS).with_permissions(&options.permissions, &[], &[]);
-        if options.resume {
-            launch.args.push("--continue".into());
-        } else if options.probe {
-            launch.args.push("--no-session".into());
-        }
-        Ok(launch)
+        let session_option = if options.resume {
+            Some("--continue")
+        } else {
+            options.probe.then_some("--no-session")
+        };
+        RpcLaunch::new("pi", PI_RPC_FLAGS)
+            .with_permissions(&options.permissions, &[], &[])
+            .with_options(self, options, session_option, |choice, base| {
+                self.model_args(choice, base)
+            })
     }
 }
 

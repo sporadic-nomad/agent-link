@@ -6,8 +6,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use agent_link::agent::{
-    AgentProfile, AgentSpec, AgentTerminal, Dialog, LaunchPlan, ModelChoice, Permissions,
-    RpcLaunch, ShellKind, TrustPolicy,
+    AgentProfile, AgentSpec, AgentTerminal, Dialog, DirectLaunchBuilder, LaunchPlan, ModelChoice,
+    Permissions, ProfileRegistry, RpcLaunch, RpcLaunchOptions, ShellKind, TrustPolicy,
 };
 use agent_link::env::EnvPolicy;
 use agent_link::rpc::{RpcChild, RpcEvent, RpcSpawnSpec};
@@ -409,6 +409,225 @@ fn tool_conflict_checks_see_the_model_hooks_arguments() {
         ),
         "{error}"
     );
+}
+
+#[test]
+fn a_direct_launch_combines_every_choice_and_its_plan_owns_the_tools() {
+    let home = tempfile::tempdir().unwrap();
+    let profile = Arc::new(ToolProfile::default());
+    let program = common::fake_agent_path();
+    let program = program.to_str().unwrap();
+    let plan = DirectLaunchBuilder::new(profile.as_ref(), home.path())
+        .with_launcher_override(program)
+        .with_model(ModelChoice::new("tool peer [1m]").with_effort("high"))
+        .with_extra_args(["--extra", "two words"])
+        .with_tools(&tools())
+        .build()
+        .unwrap();
+    let config = plan.args.last().unwrap().clone();
+    let expected = [
+        "--tool-launch-peer",
+        "--synthetic-permission-flag",
+        "--model",
+        "tool peer [1m]",
+        "--effort",
+        "high",
+        "--extra",
+        "two words",
+        "--mcp-config",
+        &config,
+    ];
+    assert_eq!(plan.program, program);
+    assert_eq!(plan.args, expected);
+    assert_eq!(profile.launches.load(Ordering::Relaxed), 1);
+    assert_eq!(profile.mappings.load(Ordering::Relaxed), 1);
+
+    let mut spec = SpawnSpec::direct(
+        &plan.program,
+        &plan.args,
+        home.path(),
+        PtySize {
+            rows: 24,
+            cols: 120,
+        },
+    );
+    spec.env = isolated(home.path());
+    spec.env.set("AGENT_LINK_TEST_TOOL_REPORT", "1");
+    plan.merge_env_into(&mut spec.env);
+    let mut agent = AgentSpec::new(profile);
+    agent.trace = Some(false);
+    let (terminal, _events) = {
+        let _guard = common::spawn_lock();
+        AgentTerminal::spawn(spec, agent).unwrap()
+    };
+    let report = read_pty_report(home.path());
+    check_report(&report);
+    assert_eq!(
+        report["args"].as_array().unwrap()[1..],
+        expected.map(Value::from)
+    );
+    drop(terminal);
+    let folder = Path::new(&config).parent().unwrap();
+    assert!(folder.exists(), "the plan still owns the tool files");
+    drop(plan);
+    assert!(!folder.exists());
+}
+
+/// The options before its own `--`, then an operand.
+struct OperandProfile;
+
+impl AgentProfile for OperandProfile {
+    fn id(&self) -> &str {
+        "operand-peer"
+    }
+    fn dialog(&self, _: &str) -> Option<Dialog> {
+        None
+    }
+    fn input_ready(&self, _: &str) -> bool {
+        false
+    }
+    fn mcp_backend(&self, _: ToolTransport) -> Option<McpBackend> {
+        Some(McpBackend::Claude)
+    }
+    fn launch(&self, _: &Permissions, _: &TrustPolicy, _: &Path, _: ShellKind) -> LaunchPlan {
+        let mut plan = LaunchPlan::new("operand-peer");
+        plan.args = ["--full-access", "--", "operand"].map(String::from).into();
+        plan
+    }
+}
+
+#[test]
+fn direct_tool_options_stay_before_a_marker_and_refuse_an_extra_one() {
+    let home = tempfile::tempdir().unwrap();
+    let tools = tools();
+    let direct = |profile| DirectLaunchBuilder::new(profile, home.path());
+    let plan = direct(&OperandProfile)
+        .with_extra_args(["--extra"])
+        .with_tools(&tools)
+        .build()
+        .unwrap();
+    let config = &plan.args[3];
+    assert_eq!(
+        plan.args,
+        [
+            "--full-access",
+            "--extra",
+            "--mcp-config",
+            config,
+            "--",
+            "operand"
+        ]
+    );
+
+    let claude = ProfileRegistry::builtin().get("claude").unwrap();
+    let extra = ["--", "first message"];
+    let refused = direct(claude.as_ref())
+        .with_extra_args(extra)
+        .with_tools(&tools)
+        .build();
+    assert!(
+        matches!(&refused, Err(Error::InvalidInput(message)) if message.contains("end-of-options")),
+        "{refused:?}"
+    );
+    // Command-line tools add no options, so nothing can be hidden.
+    let cli_only = AgentTools::new().with_cli(CliTool::new(common::fake_agent_path(), "help"));
+    let plan = direct(claude.as_ref())
+        .with_extra_args(extra)
+        .with_tools(&cli_only)
+        .build()
+        .unwrap();
+    assert_eq!(plan.args[2..], extra);
+    assert!(plan.tools.is_some());
+}
+
+#[test]
+fn rpc_tool_options_stay_before_the_launchs_own_marker() {
+    let options = RpcLaunchOptions::default()
+        .with_permissions(Permissions::Custom {
+            args: ["--mine", "--", "operand"].map(String::from).into(),
+            env: Vec::new(),
+        })
+        .with_extra_args(["--add-dir", "/extra"]);
+    let claude = ProfileRegistry::builtin().get("claude").unwrap();
+    let launch = tools().rpc_launch(claude.as_ref(), &options).unwrap();
+    let config = config_path(&launch);
+    assert_eq!(
+        launch.args[8..],
+        [
+            "--mine",
+            "--add-dir",
+            "/extra",
+            "--mcp-config",
+            config.to_str().unwrap(),
+            "--",
+            "operand"
+        ]
+    );
+    // A raw launch has no profile to say where its options end, so it's still refused.
+    let raw = RpcLaunch::new("claude", &["--mine", "--", "operand"]);
+    assert!(matches!(
+        tools().configure_rpc(McpBackend::Claude, raw),
+        Err(Error::InvalidInput(message)) if message.contains("end-of-options")
+    ));
+}
+
+#[test]
+fn rpc_tools_follow_every_override_and_use_the_checked_builder() {
+    let options = RpcLaunchOptions::default()
+        .with_launcher_override("renamed-claude")
+        .with_model(ModelChoice::new("opus").with_effort("low"))
+        .with_extra_args(["--add-dir", "/extra"]);
+    let registry = ProfileRegistry::builtin();
+    let claude = registry.get("claude").unwrap();
+    let launch = tools().rpc_launch(claude.as_ref(), &options).unwrap();
+    let config = config_path(&launch);
+    assert_eq!(launch.launcher, "renamed-claude");
+    assert_eq!(
+        launch.args[8..],
+        [
+            "--permission-mode",
+            "bypassPermissions",
+            "--model",
+            "opus",
+            "--effort",
+            "low",
+            "--add-dir",
+            "/extra",
+            "--mcp-config",
+            config.to_str().unwrap()
+        ]
+    );
+
+    /// Ignores every override, as a profile written before them would.
+    #[derive(Default)]
+    struct OldHost(AtomicUsize);
+    impl AgentProfile for OldHost {
+        fn id(&self) -> &str {
+            "old-host"
+        }
+        fn dialog(&self, _: &str) -> Option<Dialog> {
+            None
+        }
+        fn input_ready(&self, _: &str) -> bool {
+            false
+        }
+        fn mcp_backend(&self, _: ToolTransport) -> Option<McpBackend> {
+            self.0.fetch_add(1, Ordering::Relaxed);
+            Some(McpBackend::Claude)
+        }
+        fn rpc_launch_with_options(&self, _: &RpcLaunchOptions) -> agent_link::Result<RpcLaunch> {
+            self.0.fetch_add(1, Ordering::Relaxed);
+            Ok(RpcLaunch::new("old-host", &["--rpc"]))
+        }
+    }
+    let host = OldHost::default();
+    assert!(matches!(
+        tools().rpc_launch(&host, &options),
+        Err(Error::Unsupported(_))
+    ));
+    assert_eq!(host.0.load(Ordering::Relaxed), 0, "refused before any call");
+    let launch = tools().rpc_launch(&host, &RpcLaunchOptions::default());
+    assert_eq!(launch.unwrap().args[0], "--rpc");
 }
 
 #[cfg(feature = "codex")]

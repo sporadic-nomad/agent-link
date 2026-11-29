@@ -36,7 +36,7 @@ let launch = profile.rpc_launch_with_options(
 )?;
 ```
 
-> **Note:** `RpcLaunchOptions` is `#[non_exhaustive]`; build from `RpcLaunchOptions::default()` using `.with_resume(bool)`, `.with_probe(bool)`, and `.with_permissions(Permissions)`. Calling the older `profile.rpc_launch(resume, probe)` uses `Permissions::Unattended`.
+> **Note:** `RpcLaunchOptions` is `#[non_exhaustive]`; build from `RpcLaunchOptions::default()` using its `with_*` methods. To choose a program, model or extra arguments, see [RPC choices](rpc-and-native-adapters.md#choosing-the-program-model-and-extra-arguments). Calling the older `profile.rpc_launch(resume, probe)` uses `Permissions::Unattended`.
 
 ### Per-Profile Permission Mapping
 
@@ -150,7 +150,9 @@ variables. They choose a cloud account and don't move the agent's own login.
 ### Checking operator input
 
 Use these checks on settings that an operator adds. Don't pass the profile's own arguments:
-the checks would refuse those too.
+the checks would refuse those too. `RpcLaunch::for_profile`, `claude::launch_with_options`
+and `DirectLaunchBuilder` run `check_user_args` on extra arguments. No launch runs
+`check_user_env`, so the host must.
 
 - **`check_user_args(args)`** refuses options that change access or routing, and ones that
   replace something the host manages. That includes the model, effort, session, MCP

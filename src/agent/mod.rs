@@ -21,6 +21,8 @@
 //!   maps an optional [`ModelChoice`] onto that plan before [`LaunchPlan::command_line`]
 //!   quotes it for the PTY's [`ShellKind`]. The profile also supplies the reset command,
 //!   `PATH` launchers, [`SignalHints`], a [`LoginCheck`] and an [`RpcLaunch`].
+//! - To also choose the program or add an operator's arguments, use [`DirectLaunchBuilder`]
+//!   for a terminal without a shell, or [`RpcLaunch::for_profile`] for stdio.
 //! - For a host's settings, it gives the agent's name, variables, [`SignInCommand`] and
 //!   [`SeparationEvidence`], and checks the arguments and variables an operator adds
 //!   ([`AgentProfile::check_user_args`], [`AgentProfile::check_user_env`]).
@@ -98,12 +100,12 @@ pub use delivery::{
     AbortReason, DeliveryOutcome, Revalidate, SendOptions, ShellFallback, Ticket, TicketId,
     UnreadableComposer,
 };
-pub use launch::{LaunchPlan, ModelChoice, ShellKind};
+pub use launch::{DirectLaunchBuilder, LaunchPlan, ModelChoice, ShellKind};
 pub use limits::AgentLimits;
 pub use permissions::{ForegroundPolicy, Permissions, PreTrust, TrustPolicy};
 pub use profile::{
-    AgentProfile, Dialog, DialogKind, LoginCheck, RpcLaunch, RpcLaunchOptions, ScreenState,
-    SeparationEvidence, SignInCommand, SignalHints, TrustKey, Unlock,
+    AgentProfile, Dialog, DialogKind, LoginCheck, RpcLaunch, RpcLaunchOptions, RpcOverrides,
+    ScreenState, SeparationEvidence, SignInCommand, SignalHints, TrustKey, Unlock,
 };
 pub use profiles::ProfileRegistry;
 pub use terminal::{AgentSpec, AgentState, AgentTerminal};

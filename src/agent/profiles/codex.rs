@@ -24,7 +24,8 @@ use crate::agent::detect::{dialog_at_bottom, has_all, has_any, selected_option};
 use crate::agent::launch::toml_basic_string;
 use crate::agent::{
     AgentProfile, Dialog, DialogKind, LaunchPlan, LoginCheck, ModelChoice, Permissions, RpcLaunch,
-    RpcLaunchOptions, ShellKind, SignInCommand, SignalHints, TrustKey, TrustPolicy, Unlock,
+    RpcLaunchOptions, RpcOverrides, ShellKind, SignInCommand, SignalHints, TrustKey, TrustPolicy,
+    Unlock,
 };
 use crate::screen::{cached, normalize};
 
@@ -744,15 +745,39 @@ impl AgentProfile for CodexProfile {
         })
     }
 
+    fn rpc_overrides(&self) -> RpcOverrides {
+        RpcOverrides {
+            launcher: true,
+            model: true,
+            extra_args: true,
+        }
+    }
+
     /// No resume flag: codex resumes through its protocol (`thread/resume`), and an
     /// invented flag would make it exit at once. `probe` changes nothing either.
+    ///
+    /// The model and effort apply to new threads. **A resumed thread keeps its saved ones**
+    /// (0.172.0), so a host must send the choice in its thread parameters. That hasn't been
+    /// tested live.
     fn rpc_launch_with_options(&self, options: &RpcLaunchOptions) -> crate::Result<RpcLaunch> {
-        Ok(RpcLaunch::new("codex", CODEX_RPC_FLAGS).with_permissions(
-            &options.permissions,
-            UNATTENDED_RPC_ARGS,
-            &[],
-        ))
+        RpcLaunch::new("codex", CODEX_RPC_FLAGS)
+            .with_permissions(&options.permissions, UNATTENDED_RPC_ARGS, &[])
+            .with_options(self, options, None, |choice, base| {
+                // The same checks as the TUI. Its `-m` isn't an app-server option.
+                self.model_args(choice, base)?;
+                Ok(app_server_model_args(choice))
+            })
     }
+}
+
+/// TOML strings, because Codex parses each value as TOML and a model named `5.1` would
+/// otherwise become a number.
+fn app_server_model_args(choice: &ModelChoice) -> Vec<String> {
+    let effort = choice.effort.as_ref();
+    std::iter::once(("model", &choice.model))
+        .chain(effort.map(|effort| ("model_reasoning_effort", effort)))
+        .flat_map(|(key, value)| ["-c".into(), format!("{key}={}", toml_basic_string(value))])
+        .collect()
 }
 
 /// The `-c` value trusting `cwd` for one run. The key must be the directory codex sees: its

@@ -60,7 +60,7 @@ metadata and temporary files. The matching native adapter consumes it automatica
 raw `RpcChild` hosts still implement their vendor protocol themselves.
 
 For a custom launch use `tools.configure_rpc(McpBackend::Claude, launch)` (for example,
-on the result of `claude::launch`). This explicitly selects a mapping without guessing
+on the result of `claude::launch` or `claude::launch_with_options`). This explicitly selects a mapping without guessing
 from an executable name. Custom `AgentProfile` implementations may instead opt in with
 `mcp_backend(transport)`; its default is `None`. CLI-only profile attachments need no MCP
 mapping; use `tools.configure_rpc(None, launch)` for a raw CLI-only launch. Native
@@ -82,7 +82,10 @@ terminal.launch()?;
 Shell mode uses the normal profile launch with appended tool options. Direct mode
 appends tool options to the host's explicit executable/arguments; it does not add
 profile permission or trust flags, matching normal Direct behavior. Profile launch
-environment still applies. Tool-configured Direct argv must be UTF-8.
+environment still applies. Tool-configured Direct argv must be UTF-8. To include the
+profile's flags, use
+[`DirectLaunchBuilder::with_tools`](agents-and-delivery.md#direct-launches) and
+`AgentTerminal::spawn` instead.
 `tools.pty_launch(...)` is also available for hosts preparing their own launch plans;
 such hosts must retain the plan or its `tools` attachment until the child exits.
 

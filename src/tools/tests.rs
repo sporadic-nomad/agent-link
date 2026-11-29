@@ -1,5 +1,5 @@
 use super::*;
-use crate::agent::{Dialog, ProfileRegistry};
+use crate::agent::{Dialog, DirectLaunchBuilder, ModelChoice, ProfileRegistry};
 
 fn executable() -> PathBuf {
     std::env::current_exe().unwrap()
@@ -218,6 +218,53 @@ fn exclusive_configuration_is_explicit_and_preserves_permission_arguments() {
             Err(Error::Unsupported(_))
         ));
     }
+}
+
+/// Both builders must put each agent's tool options last, whatever they look like.
+#[test]
+fn every_mapping_puts_its_tool_options_after_the_model_and_extra_arguments() {
+    let registry = ProfileRegistry::builtin();
+    let tools = AgentTools::new().with_mcp(server());
+    let cwd = std::env::temp_dir();
+    for (id, extra, tool_option) in [
+        ("claude", ["--add-dir", "/extra"], "--mcp-config"),
+        ("codex", ["--add-dir", "/extra"], "-c"),
+        ("pi", ["--skill", "/extra"], "--extension"),
+    ] {
+        let profile = registry.get(id).unwrap();
+        let model = ModelChoice::new("chosen").with_effort("high");
+        let options = RpcLaunchOptions::default()
+            .with_model(model.clone())
+            .with_extra_args(extra);
+        let builder = DirectLaunchBuilder::new(profile.as_ref(), &cwd)
+            .with_model(model)
+            .with_extra_args(extra);
+        let rpc = RpcLaunch::for_profile(profile.as_ref(), &options).unwrap();
+        let direct = builder.build().unwrap();
+        let with_tools = tools.rpc_launch(profile.as_ref(), &options).unwrap();
+        check_tool_options(&rpc.args, &with_tools.args, &extra, tool_option);
+        let builder = DirectLaunchBuilder::new(profile.as_ref(), &cwd)
+            .with_model(ModelChoice::new("chosen").with_effort("high"))
+            .with_extra_args(extra)
+            .with_tools(&tools);
+        let with_tools = builder.build().unwrap();
+        check_tool_options(&direct.args, &with_tools.args, &extra, tool_option);
+    }
+
+    // ACP sends its servers in the session request, so no option is added.
+    let opencode = registry.get("opencode").unwrap();
+    let options = RpcLaunchOptions::default().with_extra_args(["--log-level", "DEBUG"]);
+    let launch = tools.rpc_launch(opencode.as_ref(), &options).unwrap();
+    assert_eq!(launch.args, ["acp", "--log-level", "DEBUG"]);
+    assert!(launch.tools.unwrap().acp_servers().is_some());
+    let direct = DirectLaunchBuilder::new(opencode.as_ref(), &cwd).with_tools(&tools);
+    assert!(matches!(direct.build(), Err(Error::Unsupported(_))));
+}
+
+fn check_tool_options(before: &[String], after: &[String], extra: &[&str], tool_option: &str) {
+    assert!(before.ends_with(&extra.iter().map(|s| s.to_string()).collect::<Vec<_>>()));
+    let added = after.strip_prefix(before).unwrap();
+    assert_eq!((added.len(), added[0].as_str()), (2, tool_option));
 }
 
 #[test]

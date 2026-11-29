@@ -23,7 +23,7 @@ use crate::agent::detect::{
 };
 use crate::agent::{
     AgentProfile, Dialog, DialogKind, LaunchPlan, LoginCheck, ModelChoice, Permissions, RpcLaunch,
-    RpcLaunchOptions, ShellKind, SignInCommand, SignalHints, TrustPolicy, Unlock,
+    RpcLaunchOptions, RpcOverrides, ShellKind, SignInCommand, SignalHints, TrustPolicy, Unlock,
 };
 use crate::screen::{cached, normalize};
 
@@ -837,6 +837,10 @@ impl AgentProfile for ClaudeProfile {
         Some(SignInCommand::Fixed(&["auth", "login"]))
     }
 
+    fn options_end(&self, args: &[String]) -> usize {
+        ARG_RULES.options_end(args)
+    }
+
     fn check_user_args(&self, args: &[String]) -> crate::Result<()> {
         ARG_RULES.check(args)
     }
@@ -845,17 +849,24 @@ impl AgentProfile for ClaudeProfile {
         check_env(self.id(), name, self.config_dir_env(), MANAGED_ENV)
     }
 
+    fn rpc_overrides(&self) -> RpcOverrides {
+        RpcOverrides {
+            launcher: true,
+            model: true,
+            extra_args: true,
+        }
+    }
+
     /// `probe` changes nothing: claude has no "no session" flag here.
     fn rpc_launch_with_options(&self, options: &RpcLaunchOptions) -> crate::Result<RpcLaunch> {
-        let mut launch = RpcLaunch::new("claude", CLAUDE_RPC_FLAGS).with_permissions(
-            &options.permissions,
-            BYPASS_ARGS,
-            &[],
-        );
-        if options.resume {
-            launch.args.push("--continue".into());
-        }
-        Ok(launch)
+        RpcLaunch::new("claude", CLAUDE_RPC_FLAGS)
+            .with_permissions(&options.permissions, BYPASS_ARGS, &[])
+            .with_options(
+                self,
+                options,
+                options.resume.then_some("--continue"),
+                |choice, base| self.model_args(choice, base),
+            )
     }
 }
 

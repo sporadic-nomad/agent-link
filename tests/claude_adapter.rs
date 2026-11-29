@@ -1,6 +1,7 @@
 //! Offline pinned synthetic protocol tests through the shared Rust fake-agent.
 mod common;
-use agent_link::agent::RpcLaunch;
+use agent_link::Error;
+use agent_link::agent::{ModelChoice, Permissions, RpcLaunch, RpcLaunchOptions};
 use agent_link::claude::*;
 use agent_link::portable::EventKind;
 use agent_link::rpc::RpcSpawnSpec;
@@ -8,25 +9,28 @@ use std::time::Instant;
 fn deadline() -> Instant {
     common::deadline()
 }
+fn isolated(launch: RpcLaunch, home: &std::path::Path) -> RpcSpawnSpec {
+    let mut spec = RpcSpawnSpec::new(launch, home);
+    spec.shell = Some("/bin/sh".into());
+    spec.env.inherit = false;
+    spec.env
+        .set("HOME", home)
+        .set("USERPROFILE", home)
+        .set("PATH", std::env::var_os("PATH").unwrap_or_default());
+    #[cfg(windows)]
+    if let Some(root) = std::env::var_os("SystemRoot") {
+        spec.env.set("SystemRoot", root);
+    }
+    spec
+}
 fn spawn(scene: &str, native_events: NativeEvents) -> (tempfile::TempDir, ClaudeSession, Events) {
     let temp = tempfile::tempdir().unwrap();
     let launch = RpcLaunch::new(
         common::fake_agent_path().to_str().unwrap(),
         &["--claude-peer", scene],
     );
-    let mut spec = RpcSpawnSpec::new(launch, temp.path());
-    spec.shell = Some("/bin/sh".into());
-    spec.env.inherit = false;
-    spec.env
-        .set("HOME", temp.path())
-        .set("USERPROFILE", temp.path())
-        .set("PATH", std::env::var_os("PATH").unwrap_or_default());
-    #[cfg(windows)]
-    if let Some(root) = std::env::var_os("SystemRoot") {
-        spec.env.set("SystemRoot", root);
-    }
     let (session, events) = ClaudeSession::spawn_with_options(
-        spec,
+        isolated(launch, temp.path()),
         Options {
             native_events,
             ..Options::default()
@@ -186,4 +190,137 @@ fn default_budgets_deliver_large_text_and_permission_envelopes() {
         assert!(session.failure().is_none());
         session.close();
     }
+}
+
+#[test]
+fn launch_options_change_nothing_until_set_and_never_add_a_resume_argument() {
+    let custom = Permissions::Custom {
+        args: vec!["--permission-mode".into(), "plan".into()],
+        env: vec![("MINE".into(), "1".into())],
+    };
+    for permissions in [Permissions::Unattended, Permissions::AgentDefault, custom] {
+        for stdio_approvals in [false, true] {
+            let expected = launch(&permissions, stdio_approvals);
+            let options = RpcLaunchOptions::default().with_permissions(permissions.clone());
+            for (resume, probe) in [(false, false), (true, false), (false, true), (true, true)] {
+                let options = options.clone().with_resume(resume).with_probe(probe);
+                let built = launch_with_options(&options, stdio_approvals).unwrap();
+                assert_eq!(built, expected, "resume={resume} probe={probe}");
+            }
+        }
+    }
+    assert_eq!(
+        launch(&Permissions::Unattended, true).args.join(" "),
+        "--output-format stream-json --input-format stream-json --verbose \
+         --permission-mode bypassPermissions --permission-prompt-tool stdio"
+    );
+}
+
+#[test]
+fn launch_options_refuse_what_claude_cannot_apply_or_could_hide() {
+    let options = RpcLaunchOptions::default();
+    let effort = ModelChoice::new("opus").with_effort("minimal");
+    assert!(matches!(
+        launch_with_options(&options.clone().with_model(effort), false),
+        Err(Error::Unsupported(_))
+    ));
+    let without_model = ModelChoice::new("").with_effort("high");
+    let repeated = Permissions::Custom {
+        args: vec!["--model=s3cret".into()],
+        env: Vec::new(),
+    };
+    // `ClaudeSession::spawn` adds `--resume=ID` last, where `--` would make it a prompt.
+    let marker = Permissions::Custom {
+        args: vec!["--".into(), "s3cret".into()],
+        env: Vec::new(),
+    };
+    let model = ModelChoice::new("opus");
+    for (options, conflict) in [
+        (options.clone().with_model(without_model), "model"),
+        (
+            options.clone().with_launcher_override("./s3cret"),
+            "program",
+        ),
+        (
+            options.clone().with_extra_args(["--resume=s3cret"]),
+            "--resume",
+        ),
+        (
+            options.clone().with_extra_args(["--model", "s3cret"]),
+            "--model",
+        ),
+        (options.clone().with_extra_args(["--", "s3cret"]), "--"),
+        (options.clone().with_permissions(marker), "--"),
+        (
+            options.with_permissions(repeated).with_model(model),
+            "--model",
+        ),
+    ] {
+        let error = match launch_with_options(&options, true) {
+            Err(Error::InvalidInput(message)) => message,
+            other => panic!("{conflict}: {other:?}"),
+        };
+        assert!(error.contains(conflict), "{conflict}: {error}");
+        assert!(!error.contains("s3cret"), "{error}");
+    }
+}
+
+#[test]
+fn launch_options_and_a_resume_id_reach_the_real_child_in_order() {
+    const EXTRA: &str = r#"it's "quoted" $HOME \ text"#;
+    let temp = tempfile::tempdir().unwrap();
+    let options = RpcLaunchOptions::default()
+        .with_launcher_override(common::fake_agent_path().to_str().unwrap())
+        .with_model(ModelChoice::new("claude opus [1m]").with_effort("high"))
+        .with_extra_args(["--append-system-prompt", EXTRA]);
+    let mut launch = launch_with_options(&options, true).unwrap();
+    // The fake agent chooses its peer from its first two words.
+    let scene = ["--claude-peer", "report-launch"].map(String::from);
+    launch.args.splice(0..0, scene);
+    let (session, events) = ClaudeSession::spawn(
+        isolated(launch, temp.path()),
+        Limits::default(),
+        Some("provider-session".into()),
+    )
+    .unwrap();
+    assert!(matches!(
+        &*session
+            .initialize(deadline())
+            .unwrap()
+            .wait_until(deadline())
+            .unwrap(),
+        Outcome::Response(_)
+    ));
+    events.recv_until(deadline()).unwrap();
+    // Sending is refused until Claude reports the expected session ID.
+    session.send("synthetic", Some("one"), deadline()).unwrap();
+    assert!(matches!(
+        events.recv_until(deadline()).unwrap().portable.kind,
+        EventKind::TurnCompleted { .. }
+    ));
+    let report = std::fs::read(temp.path().join("claude-launch.json")).unwrap();
+    let report: serde_json::Value = serde_json::from_slice(&report).unwrap();
+    assert_eq!(
+        report["args"],
+        serde_json::json!([
+            "--output-format",
+            "stream-json",
+            "--input-format",
+            "stream-json",
+            "--verbose",
+            "--permission-mode",
+            "bypassPermissions",
+            "--permission-prompt-tool",
+            "stdio",
+            "--model",
+            "claude opus [1m]",
+            "--effort",
+            "high",
+            "--append-system-prompt",
+            EXTRA,
+            "--resume=provider-session"
+        ])
+    );
+    assert_eq!(report["reads_session_state"], "1");
+    session.close();
 }

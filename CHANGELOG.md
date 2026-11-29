@@ -19,10 +19,36 @@ format. Versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   the arguments and variable names that an operator adds. Built-ins refuse ones that change
   access or something the host manages, and routing arguments. Errors never repeat a value.
   All of these methods have defaults, so existing profiles still build and accept all
-  input. No launch runs the checks, and launches haven't changed. The new types are
+  input. Launches check only the new extra arguments described below. The new types are
   `SignInCommand` and `SeparationEvidence`. **No profile has separation evidence yet, so
   separate logins are unproven for every agent.**
   [Sources, gaps and rules](docs/permissions-and-probes.md#profile-facts)
+- Launches can now choose a program, model, effort and extra arguments. Default launches
+  haven't changed, and unsupported choices return `Error::Unsupported` before anything
+  starts.
+  - `RpcLaunchOptions` has `launcher_override`, `model` and `extra_args`. Its `Debug`
+    output hides the model and extra arguments. **A finished launch's `Debug` output still
+    shows every argument.**
+  - `RpcLaunch::for_profile` builds an RPC launch and first refuses any choice that the new
+    `AgentProfile::rpc_overrides` (`RpcOverrides`) doesn't report. It reports none by
+    default, so an older host profile can't ignore one. `AgentTools::rpc_launch` now uses
+    it. **Calling `rpc_launch_with_options` directly skips this check.** Claude, Codex and
+    Pi accept all of these choices. OpenCode and Antigravity don't accept a model over RPC,
+    and Cursor has no RPC launch. Codex app sessions get the model and effort as TOML
+    strings, but a resumed thread keeps its saved ones.
+  - `claude::launch_with_options` adds these choices to the launch from `claude::launch`,
+    which hasn't changed. It never adds a resume argument.
+  - `DirectLaunchBuilder` builds the full command for a terminal that runs the agent
+    without a shell, including permissions, trust, tools and these choices.
+  - Extra arguments must pass `check_user_args`. An extra `--` is refused where it could
+    hide the launch's own arguments.
+  - Added options go before the `--` that ends the launch's own options. The new
+    `AgentProfile::options_end` finds it. By default, it's the first standalone `--`.
+    Claude, Pi and Antigravity skip one that is the value of an option they list.
+    `AgentTools::rpc_launch` now puts its options there too, instead of refusing the launch.
+    Launches that use none of these choices or tools keep their exact arguments.
+  [RPC launches](docs/rpc-and-native-adapters.md#choosing-the-program-model-and-extra-arguments) ·
+  [Direct launches](docs/agents-and-delivery.md#direct-launches)
 - Recorded how Claude 2.1.332, Codex 0.172.0, OpenCode 2.4.2, Pi 1.7.0 and Antigravity
   1.5.20 launch on macOS arm64. The model lookup samples are made up and show only each
   list's format. **The OpenCode profile's `OPENCODE_PERMISSION` value doesn't give the main

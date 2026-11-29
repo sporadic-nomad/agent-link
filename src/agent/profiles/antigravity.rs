@@ -5,8 +5,8 @@ use std::path::Path;
 
 use super::user_input::{ArgRules, NextWord, Syntax, check_env};
 use crate::agent::{
-    AgentProfile, Dialog, LaunchPlan, Permissions, RpcLaunch, RpcLaunchOptions, ShellKind,
-    SignInCommand, TrustPolicy,
+    AgentProfile, Dialog, LaunchPlan, Permissions, RpcLaunch, RpcLaunchOptions, RpcOverrides,
+    ShellKind, SignInCommand, TrustPolicy,
     compatibility::{Compatibility, Evidence, EvidenceKind, Support},
 };
 
@@ -212,6 +212,10 @@ impl AgentProfile for AntigravityProfile {
         Some(SignInCommand::Fixed(&["acp", "--login"]))
     }
 
+    fn options_end(&self, args: &[String]) -> usize {
+        ARG_RULES.options_end(args)
+    }
+
     fn check_user_args(&self, args: &[String]) -> crate::Result<()> {
         ARG_RULES.check(args)
     }
@@ -232,16 +236,20 @@ impl AgentProfile for AntigravityProfile {
         LaunchPlan::new("agy").with_permissions(perms, UNATTENDED_ARGS, &[])
     }
 
+    fn rpc_overrides(&self) -> RpcOverrides {
+        RpcOverrides {
+            launcher: true,
+            model: false,
+            extra_args: true,
+        }
+    }
+
     /// Builds `agy acp` with the selected permission policy. Launch-time `resume`
     /// and `probe` options add no arguments. After initialization, use `session_resume`
     /// or `session_load` on the ACP client with the exact native session ID.
     fn rpc_launch_with_options(&self, options: &RpcLaunchOptions) -> crate::Result<RpcLaunch> {
-        Ok(
-            RpcLaunch::new("agy", ANTIGRAVITY_RPC_FLAGS).with_permissions(
-                &options.permissions,
-                UNATTENDED_ARGS,
-                &[],
-            ),
-        )
+        RpcLaunch::new("agy", ANTIGRAVITY_RPC_FLAGS)
+            .with_permissions(&options.permissions, UNATTENDED_ARGS, &[])
+            .with_options(self, options, None, super::no_acp_model)
     }
 }

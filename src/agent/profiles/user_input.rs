@@ -149,6 +149,17 @@ impl ArgRules {
         Ok(None)
     }
 
+    /// [`AgentProfile::options_end`](crate::agent::AgentProfile::options_end) for a CLI
+    /// whose listed options take any next word as their value, even `--`.
+    pub(super) fn options_end(&self, args: &[String]) -> usize {
+        let mut at = 0;
+        while let Some(word) = args.get(at).filter(|word| *word != "--") {
+            let takes_next = self.next_word == NextWord::Any && self.needs_value(word).is_some();
+            at += if takes_next { 2 } else { 1 };
+        }
+        at.min(args.len())
+    }
+
     fn needs_value(&self, name: &str) -> Option<&'static str> {
         let config = self.config.map_or([&[][..]; 2], |c| [c.set, c.features]);
         let lists = self.value_options.iter().copied().chain(config);

@@ -195,9 +195,11 @@ extern crate self as agent_link;
 //   agent/timing.rs          Timing defaults
 //   agent/turn_gate.rs       opt-in reset wait while the agent's activity is Working
 //   agent/permissions.rs     Permissions, PreTrust, TrustPolicy, ForegroundPolicy
-//   agent/launch.rs          LaunchPlan, ModelChoice, ShellKind, one-shot login-shell command lines
+//   agent/launch.rs          LaunchPlan, DirectLaunchBuilder, ModelChoice, ShellKind,
+//                            one-shot login-shell command lines
 //   agent/profile.rs         AgentProfile, Dialog, DialogKind, TrustKey, ScreenState,
-//                            SignalHints, Unlock, LoginCheck, RpcLaunch, RpcLaunchOptions
+//                            SignalHints, Unlock, LoginCheck, RpcLaunch, RpcLaunchOptions,
+//                            RpcOverrides
 //   agent/detect.rs          shared screen-detection helpers
 //   agent/profiles/          ProfileRegistry + builtin profiles (claude, codex, pi,
 //                            opencode, cursor)

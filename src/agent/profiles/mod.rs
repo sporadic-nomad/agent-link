@@ -16,6 +16,8 @@
 //! | `sign_in_command()` | `auth login` | `login` | `auth login <provider>` | `auth login` | `login` |
 //! | `config_dir_env()` | `CLAUDE_CONFIG_DIR` | `CODEX_HOME` | `PI_CODING_AGENT_DIR` | `OPENCODE_CONFIG_DIR` | `CURSOR_CONFIG_DIR` |
 //! | `rpc_launch()` (unattended) | [`CLAUDE_RPC_FLAGS`](claude::CLAUDE_RPC_FLAGS) + bypass mode (+ `--continue`) | [`CODEX_RPC_FLAGS`](codex::CODEX_RPC_FLAGS) + `-c approval_policy="never" -c sandbox_mode="danger-full-access"` | [`PI_RPC_FLAGS`](pi::PI_RPC_FLAGS) (+ `--continue`, or `--no-session` for a probe) | [`OPENCODE_RPC_FLAGS`](opencode::OPENCODE_RPC_FLAGS) + unattended env default | — |
+//! | `rpc_overrides()` | all | all | all | program and extra arguments | none |
+//! | RPC model and optional effort | `--model`, `--effort` | `-c model="…"`, `-c model_reasoning_effort="…"` | `--model`, `--thinking` | unsupported | — |
 //! | title spinner | no (`✳`/`◐`) | Braille | not seen | not measured | not measured |
 //! | sync frames | VS Code identity only | always | always | once DECRQM 2026 is answered | not at cold launch |
 //! | PTY final replies (optional `turns`) | 2.1.296 on macOS arm64, direct launch with a host-enforced exclusive writer | — | — | — | — |
@@ -28,7 +30,8 @@
 //!
 //! OSC 9;4 progress was not seen on any agent (no real turn measured).
 //! RPC permissions are configurable through
-//! [`AgentProfile::rpc_launch_with_options`].
+//! [`AgentProfile::rpc_launch_with_options`]. To also choose a program, model or extra
+//! arguments, use [`RpcLaunch::for_profile`](crate::agent::RpcLaunch::for_profile).
 //! PTY model and effort flags come from Claude Code 2.1.327, Codex CLI 0.170.0
 //! and Pi 1.5.2. OpenCode's `-m` is listed by opencode 1.18.21's TUI help per prior
 //! measurement; not re-recorded here; opencode 2.x not covered. Its record is a
@@ -156,8 +159,13 @@ fn requested_effort(
         .iter()
         .copied()
         .find(|&level| level == request)
-        .ok_or_else(|| Error::Unsupported(format!("PTY reasoning effort for {profile}")))?;
+        .ok_or_else(|| Error::Unsupported(format!("reasoning effort for {profile}")))?;
     Ok(Some(level))
+}
+
+/// ACP launches have no tested way to choose a model. `rpc_overrides` says so too.
+fn no_acp_model(_: &ModelChoice, _: &[String]) -> Result<Vec<String>> {
+    Err(Error::Unsupported("model selection over ACP".into()))
 }
 
 /// Claude and Pi take separate model and effort words. A required operand can itself

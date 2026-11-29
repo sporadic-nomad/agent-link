@@ -30,7 +30,7 @@ term.launch()?; // Types the launch command into the shell and arms the startup 
 
 If `AgentSpec::profile` is `None` (`AgentSpec::default()`), `AgentTerminal` runs a bare shell with no launch, no startup gate, and no agent/activity events (`state()` remains `AgentState::ShellOnly` until `Exited`).
 
-For `SpawnMode::Direct` with a profile, the child itself *is* the agent: `spawn()` arms the startup gate immediately and `launch()` is a no-op. Note that `AgentSpec::permissions` does **not** rewrite host-supplied `Direct` arguments; build those arguments from `profile.launch(...)` if you want profile policy applied.
+For `SpawnMode::Direct` with a profile, the child itself *is* the agent: `spawn()` arms the startup gate immediately and `launch()` is a no-op. Note that `AgentSpec::permissions` does **not** rewrite host-supplied `Direct` arguments. To include the profile's policy, use [`DirectLaunchBuilder`](#direct-launches).
 
 To select a model, set `agent.model = Some(ModelChoice::new("provider/model:tag"))`
 before spawning a profile in a shell. Import `agent_link::agent::ModelChoice` and
@@ -46,7 +46,9 @@ The resolved shell executable selects the quoting rules. On Unix, a shell named
 `fish` uses fish quoting, which preserves literal backslashes and apostrophes.
 Other Unix shell names use POSIX quoting. Windows uses `cmd.exe` quoting.
 
-A choice on a bare shell or Direct child returns `Error::InvalidInput`. The same
+A choice in `AgentSpec::model` on a bare shell or Direct child returns
+`Error::InvalidInput`. For a Direct child, use
+[`DirectLaunchBuilder::with_model`](#direct-launches) instead. The same
 error covers blank, control-bearing or flag-leading identifiers, words the selected
 shell renderer cannot quote, an empty mapping, or a conflict with existing model
 options. A standalone `--` in the base arguments is reserved as the end of options.
@@ -72,6 +74,52 @@ still goes through normal PTY queue admission. Startup marker warnings for
 selected launches omit screen rows, which can contain the echoed command.
 
 ---
+
+### Direct launches
+
+`DirectLaunchBuilder` builds the full command for a terminal that runs the agent without a
+shell. It starts nothing. It begins with `profile.launch(...)`, and can add a program,
+model, effort, extra arguments and [tools](application-tools.md):
+
+```rust
+use agent_link::agent::{AgentSpec, AgentTerminal, DirectLaunchBuilder, ModelChoice, TrustPolicy};
+use agent_link::{PtySize, SpawnSpec};
+
+let trust = TrustPolicy::unattended(); // only for a folder you mean to trust
+let plan = DirectLaunchBuilder::new(profile.as_ref(), &cwd)
+    .with_trust(trust)
+    .with_launcher_override("/opt/claude/bin/claude")
+    .with_model(ModelChoice::new("opus").with_effort("high"))
+    .with_extra_args(["--add-dir", "/path/to/shared"])
+    .build()?;
+
+let mut spec = SpawnSpec::direct(&plan.program, &plan.args, &cwd, PtySize { rows: 40, cols: 120 });
+plan.merge_env_into(&mut spec.env);
+let mut agent = AgentSpec::new(profile);
+agent.trust = trust;
+let (terminal, events) = AgentTerminal::spawn(spec, agent)?;
+// Keep `plan` until the agent exits.
+```
+
+- **The plan owns any temporary tool files, so keep it until the agent exits.** Don't
+  attach the same tools again with `spawn_with_tools`.
+- With `AgentTerminal`, give `AgentSpec` the same profile, permissions and trust, and leave
+  its `model` unset. It applies the profile's variables again: `env` values replace tool
+  variables with the same names, but `env_defaults` don't. For Antigravity, use
+  `Terminal::spawn` instead.
+- The order and checks are the same as for
+  [RPC launches](rpc-and-native-adapters.md#choosing-the-program-model-and-extra-arguments),
+  but the model arguments are the terminal ones below, and any profile can take a program
+  and extra arguments. Cursor and Antigravity can't choose a model, and OpenCode can't
+  choose an effort.
+- An extra `--` is allowed only if nothing needs to follow it. It's refused if MCP tools
+  add options, or if a `--` already ends the launch's own options. A `--` that is the value
+  of one of the launch's own options doesn't end them, but adding a model or MCP tools
+  after it returns `Error::InvalidInput`.
+- No shell reads the arguments, so shell quoting rules and line limits don't apply, and
+  line breaks are kept.
+- `Debug` for the builder hides the model and extra arguments. **The finished `LaunchPlan`
+  shows every argument.**
 
 ## Agent State, `blocking`, and `Activity`
 
@@ -531,8 +579,9 @@ pasted message.
 
 Profiles also give each agent's name, home page, sign-in command, and config folder,
 key, routing and login storage variables. They can check the arguments and variables that
-an operator adds, too. `AgentTerminal` and the RPC launches don't run these checks; the
-host does. [Profile facts](permissions-and-probes.md#profile-facts)
+an operator adds, too. `RpcLaunch::for_profile`, `claude::launch_with_options` and
+`DirectLaunchBuilder` check extra arguments. Nothing checks variables or `AgentSpec`, so the
+host must do that. [Profile facts](permissions-and-probes.md#profile-facts)
 
 Replace a built-in or register your own profile using `ProfileRegistry::register(Arc::new(...))`:
 
@@ -554,7 +603,10 @@ registry.register(Arc::new(PiProfile::with_trust(PiTrust::SessionOnly)));
 | Codex | `-m <id>` | `-c model_reasoning_effort=<level>` | `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`, `ultra`, `persistent` |
 | Pi | `--model <id>` | `--thinking <level>` | `off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max` |
 | OpenCode | `-m <id>` | None: a requested effort returns `Error::Unsupported` | — |
-| Cursor | Explicit choices return `Error::Unsupported`. | — | — |
+| Cursor, Antigravity | Explicit choices return `Error::Unsupported`. | — | — |
+
+RPC launches use the same levels but can need different arguments.
+[RPC choices](rpc-and-native-adapters.md#choosing-the-program-model-and-extra-arguments)
 
 Claude Code 2.1.327 and Pi 1.5.2 list these flags and levels in `--help`.
 Pi treats `--model=…` and `--thinking=…` as extension flags. Either can appear
@@ -605,6 +657,9 @@ Implement `agent::AgentProfile` (`Send + Sync`) to support another CLI or custom
   - `signals(&self) -> SignalHints`
   - `login_check(&self) -> Option<LoginCheck>`
   - `rpc_launch_with_options(&self, options: &RpcLaunchOptions) -> Result<RpcLaunch>`
+  - `rpc_overrides(&self) -> RpcOverrides` — reports separately whether RPC launches apply a program, model and extra arguments. The default is none, so `RpcLaunch::for_profile` refuses them. Report one only if `rpc_launch_with_options` applies it: the profile's own arguments first, then the model, then the extra arguments, all before any `--`. Build the value with `RpcOverrides::default().with_model(true)` and similar. Terminal launches don't use it.
+  - `options_end(&self, args: &[String]) -> usize` — the index of the `--` that ends the options in the launch's own arguments, or their number if there isn't one. The launch builders add options there. The default finds the first standalone `--`. Override it if an option can take `--` as its value.
+  - `check_user_args(&self, args: &[String]) -> Result<()>` — refuses extra arguments that conflict with the launch. The default accepts everything.
   - `compatibility(&self) -> Compatibility`
 
 Use helpers in `agent::detect` (`has_all`, `has_any`, `from_last`, `selected_option`, `steer_two`, `pending_input_where`, `composer_holds`) and keep callbacks fast — they run outside the controller lock, and stale results (when screen/state revisions changed while running) are discarded automatically.

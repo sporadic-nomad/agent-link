@@ -13,6 +13,14 @@ pub(super) fn run(scene: &str) {
         "../../fixtures/claude-stream-json/events.json"
     ))
     .unwrap();
+    if scene == "report-launch" {
+        // Skips the program and the two words that select this scene.
+        let report = json!({
+            "args": std::env::args().skip(3).collect::<Vec<_>>(),
+            "reads_session_state": std::env::var("CLAUDE_CODE_SDK_READS_SESSION_STATE").ok(),
+        });
+        std::fs::write("claude-launch.json", report.to_string()).unwrap();
+    }
     for line in std::io::stdin().lock().lines() {
         let value: Value = serde_json::from_str(&line.unwrap()).unwrap();
         match value["type"].as_str() {

@@ -40,6 +40,67 @@ Preflight does not reserve resources or guarantee spawn or agent startup. In par
 an absent Unix launcher can pass both preflight and spawn, then emit `RpcEvent::Exit`.
 Inspect its stderr tail and use `RpcChild::try_wait` to observe the shell's exit status.
 
+### Choosing the program, model and extra arguments
+
+`RpcLaunch::for_profile` checks these options before it calls the profile, so an
+unsupported one never starts a process:
+
+```rust
+use agent_link::agent::{ModelChoice, RpcLaunch};
+
+let options = RpcLaunchOptions::default()
+    .with_launcher_override("/opt/codex/bin/codex")
+    .with_model(ModelChoice::new("gpt-5.1").with_effort("high"))
+    .with_extra_args(["-c", r#"history.persistence="none""#]);
+let profile = ProfileRegistry::builtin().get("codex").unwrap();
+let launch = RpcLaunch::for_profile(profile.as_ref(), &options)?;
+```
+
+**Use it instead of `profile.rpc_launch_with_options(...)` when any of these is set.**
+Built-ins check their options either way, but a host profile written before these options
+existed would ignore them. `AgentTools::rpc_launch` uses the same check.
+
+| Profile | Program | Model | Effort | Extra arguments |
+| --- | --- | --- | --- | --- |
+| Claude | Yes | `--model <id>` | `--effort <level>` | Yes |
+| Codex | Yes | `-c model="<id>"` | `-c model_reasoning_effort="<level>"` | Yes |
+| Pi | Yes | `--model <id>` | `--thinking <level>` | Yes |
+| OpenCode, Antigravity | Yes | No | No | Yes |
+| Cursor | No RPC launch | No | No | No |
+
+- **Order:** the profile's own arguments (including permissions and any session flag), the
+  model, the effort, the extra arguments, then the tool options that
+  `AgentTools::rpc_launch` adds. If the launch's own arguments contain `--`, all of these
+  options go before it. A `--` that is the value of a listed Claude, Pi or Antigravity option
+  doesn't count. A host profile can override `options_end` to do the same. Without a model
+  or extra arguments, the session flag stays after custom permission arguments, as before.
+  `AgentTools::configure_rpc` has no profile, so it still refuses a launch with `--` if it
+  has to add options, and so does `AgentTools::rpc_launch` if that `--` is an option's value.
+- **Program:** one executable name or an absolute path, without arguments. Relative paths
+  are refused, because they could run a program from the working folder.
+- **Model:** an effort needs a model. The levels are the same as for
+  [terminals](agents-and-delivery.md#pty-model-and-reasoning-effort). Codex gets TOML
+  strings, so a model named `5.1` stays text. **These apply only to new Codex threads. A
+  resumed thread keeps its saved model and effort (0.172.0).** To change them, the host
+  must send them in the `thread_resume` parameters, which hasn't been tested live.
+  [Evidence](agent-launch-validation.md#codex-threads)
+- **Extra arguments:** they must pass
+  [`check_user_args`](permissions-and-probes.md#checking-operator-input). `--` is always
+  refused, because tools or an adapter can still add options, such as Claude's resume ID.
+  An unlisted option at the end could still take the next argument as its value. **The
+  check finds conflicts. It doesn't show that the CLI accepts an option for this kind of
+  launch.** For example, `codex app-server` doesn't list `--add-dir` (0.172.0).
+- **Errors:** `Error::Unsupported` means the profile can't apply a choice.
+  `Error::InvalidInput` means a value is invalid or conflicts with the launch. It never
+  repeats an extra argument.
+
+`Debug` for `RpcLaunchOptions` shows how many extra arguments there are and whether a
+model is set, but not their values. **A finished `RpcLaunch` and `RpcSpawnSpec` show every
+argument, so don't log them if the extra arguments may be private.** On Unix, the spawn
+refuses arguments that contain control characters, including line breaks.
+
+### How the child is started
+
 - **Unix:** spawns via login shell (`<shell> -l -i -c 'exec ...'`, or `<shell> -c` for `sh`) in a new session (`setsid`).
 - **Windows:** resolves launcher directly on `env.effective_path()` with `CREATE_NO_WINDOW`.
 - **Threads per child:** `stderr`, `reader`, `writer`, plus an on-demand `deadlines` worker started on the first `send_line_tracked` call. All threads are detached on teardown.
@@ -208,6 +269,12 @@ Enable `claude` (implies `rpc`, adds `serde_json`). Implements Claude's persiste
 ### Launch & Lifecycle (`ClaudeSession`)
 
 1. Build launch flags with `claude::launch(&Permissions::Unattended, stdio_approvals)`:
+   - To choose a program, model, effort or extra arguments, use
+     `claude::launch_with_options(&options, stdio_approvals)`. It takes the
+     [RPC launch options](#choosing-the-program-model-and-extra-arguments). With none of
+     them set, it returns the same launch. **It never adds a resume argument**, so `resume`
+     and `probe` change nothing. It also refuses `--` in the permission arguments, because
+     the resume ID is added last and would become a prompt.
    - Adds `--output-format stream-json --input-format stream-json --verbose`, unattended `--permission-mode bypassPermissions`, and optionally `--permission-prompt-tool stdio`. (Note: bypass mode or CLI rules may still shadow tool ask prompts.)
 2. `ClaudeSession::spawn(spec, Limits::default(), resume)` or `spawn_with_options(spec, Options, resume)` -> `(session, events)`:
    - Rejects conflicting CLI resume flags (`--resume`, `--continue`, `-r`, `-c`, etc.) in `spec.launch.args`.

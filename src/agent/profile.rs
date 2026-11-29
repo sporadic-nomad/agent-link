@@ -8,7 +8,9 @@
 use std::fmt;
 use std::path::Path;
 
-use super::launch::{env_keys, merge_launch_env};
+use super::launch::{
+    check_overrides, env_keys, merge_launch_env, refuse_end_of_options, split_operands,
+};
 use super::{LaunchPlan, ModelChoice, Permissions, ShellKind, TrustPolicy, detect};
 use crate::env::EnvPolicy;
 use crate::identity::KnownTerminal;
@@ -249,7 +251,7 @@ impl SeparationEvidence {
     }
 }
 
-/// Options for [`AgentProfile::rpc_launch_with_options`].
+/// Options for [`RpcLaunch::for_profile`] and [`AgentProfile::rpc_launch_with_options`].
 ///
 /// Defaults to a fresh, non-probe launch with [`Permissions::Unattended`] (YOLO or
 /// the profile's equivalent), matching [`AgentSpec::new`](super::AgentSpec::new).
@@ -269,7 +271,11 @@ impl SeparationEvidence {
 ///     .with_permissions(Permissions::AgentDefault);
 /// assert!(options.resume && !options.probe);
 /// ```
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+///
+/// `Debug` shows how many extra arguments there are and whether a model is set, but not
+/// their values. **A finished [`RpcLaunch`] shows all of its arguments, so don't log one
+/// whose extra arguments may be private.**
+#[derive(Clone, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct RpcLaunchOptions {
     /// Continue the previous conversation where supported. Codex and OpenCode resume
@@ -281,6 +287,17 @@ pub struct RpcLaunchOptions {
     /// Approval posture. Defaults to [`Permissions::Unattended`]. Explicitly select
     /// [`Permissions::AgentDefault`] or [`Permissions::Custom`] to configure restrictions.
     pub permissions: Permissions,
+    /// The program to run instead of the profile's launcher: one executable name or an
+    /// absolute path, without arguments.
+    pub launcher_override: Option<String>,
+    /// The model and optional effort. `None` adds nothing, so the CLI chooses. An effort
+    /// always needs a model.
+    pub model: Option<ModelChoice>,
+    /// The operator's own arguments, unquoted and already split. They go after the
+    /// profile's arguments and the model, and before any tool options. They must pass
+    /// [`AgentProfile::check_user_args`]. `--` is refused, because adapters and tools can
+    /// still add options after it, such as Claude's resume ID.
+    pub extra_args: Vec<String>,
 }
 
 impl RpcLaunchOptions {
@@ -302,6 +319,105 @@ impl RpcLaunchOptions {
     #[must_use]
     pub fn with_permissions(mut self, permissions: Permissions) -> Self {
         self.permissions = permissions;
+        self
+    }
+
+    /// Sets [`launcher_override`](Self::launcher_override).
+    #[must_use]
+    pub fn with_launcher_override(mut self, program: impl Into<String>) -> Self {
+        self.launcher_override = Some(program.into());
+        self
+    }
+
+    /// Sets [`model`](Self::model).
+    #[must_use]
+    pub fn with_model(mut self, model: ModelChoice) -> Self {
+        self.model = Some(model);
+        self
+    }
+
+    /// Sets [`extra_args`](Self::extra_args), replacing any already set.
+    #[must_use]
+    pub fn with_extra_args(mut self, args: impl IntoIterator<Item = impl Into<String>>) -> Self {
+        self.extra_args = args.into_iter().map(Into::into).collect();
+        self
+    }
+
+    /// Refuses what `profile` doesn't support, then anything invalid.
+    fn check(&self, profile: &dyn AgentProfile) -> Result<()> {
+        let supported = profile.rpc_overrides();
+        for (requested, supported, name) in [
+            (
+                self.launcher_override.is_some(),
+                supported.launcher,
+                "a program override",
+            ),
+            (self.model.is_some(), supported.model, "a model choice"),
+            (
+                !self.extra_args.is_empty(),
+                supported.extra_args,
+                "extra arguments",
+            ),
+        ] {
+            if requested && !supported {
+                return Err(Error::Unsupported(format!(
+                    "{name} for RPC launches of profile {}",
+                    profile.id()
+                )));
+            }
+        }
+        let launcher = self.launcher_override.as_deref();
+        check_overrides(profile, launcher, self.model.as_ref(), &self.extra_args)?;
+        refuse_end_of_options(&self.extra_args)
+    }
+}
+
+impl fmt::Debug for RpcLaunchOptions {
+    // Extra arguments can hold tokens.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RpcLaunchOptions")
+            .field("resume", &self.resume)
+            .field("probe", &self.probe)
+            .field("permissions", &self.permissions)
+            .field("launcher_override", &self.launcher_override)
+            .field("has_model_choice", &self.model.is_some())
+            .field("extra_arg_count", &self.extra_args.len())
+            .finish()
+    }
+}
+
+/// Which [`RpcLaunchOptions`] overrides a profile's RPC launches apply. Defaults to none.
+/// Build it from [`default`](Default::default) with the `with_*` methods.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct RpcOverrides {
+    /// Applies [`RpcLaunchOptions::launcher_override`].
+    pub launcher: bool,
+    /// Applies [`RpcLaunchOptions::model`]. A particular effort can still be unsupported.
+    pub model: bool,
+    /// Applies [`RpcLaunchOptions::extra_args`].
+    pub extra_args: bool,
+}
+
+impl RpcOverrides {
+    /// Sets [`launcher`](Self::launcher).
+    #[must_use]
+    pub const fn with_launcher(mut self, supported: bool) -> Self {
+        self.launcher = supported;
+        self
+    }
+
+    /// Sets [`model`](Self::model).
+    #[must_use]
+    pub const fn with_model(mut self, supported: bool) -> Self {
+        self.model = supported;
+        self
+    }
+
+    /// Sets [`extra_args`](Self::extra_args).
+    #[must_use]
+    pub const fn with_extra_args(mut self, supported: bool) -> Self {
+        self.extra_args = supported;
         self
     }
 }
@@ -368,6 +484,61 @@ impl RpcLaunch {
             }
         }
         self
+    }
+
+    /// Builds `profile`'s RPC launch after checking `options`. **Use this instead of calling
+    /// [`AgentProfile::rpc_launch_with_options`] when a program, model or extra arguments
+    /// may be set.** It starts nothing. It only checks the options: a host profile still
+    /// has to apply the ones it reports, in the order given by
+    /// [`RpcLaunchOptions::extra_args`].
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::Unsupported`], without calling the profile's launch method, for an
+    ///   override that [`AgentProfile::rpc_overrides`] doesn't report. The profile can also
+    ///   return it, for example for an effort it doesn't have.
+    /// - [`Error::InvalidInput`], also without calling that method, for an invalid program,
+    ///   model or effort, a `--` in the extra arguments, or ones that
+    ///   [`AgentProfile::check_user_args`] refuses. Built-ins also return it for a model
+    ///   that the permission arguments already set.
+    /// - Any other error from the profile.
+    pub fn for_profile(
+        profile: &dyn AgentProfile,
+        options: &RpcLaunchOptions,
+    ) -> Result<RpcLaunch> {
+        options.check(profile)?;
+        profile.rpc_launch_with_options(options)
+    }
+
+    /// Checks and applies `options` to a built-in's launch. It adds `session_option`, the
+    /// model and the extra arguments, in that order. With a model or extra arguments, they
+    /// all go before any `--`. Otherwise, the arguments are the same as before overrides
+    /// existed. `model_args` maps the model for this transport, given the options so far.
+    pub(crate) fn with_options(
+        mut self,
+        profile: &dyn AgentProfile,
+        options: &RpcLaunchOptions,
+        session_option: Option<&str>,
+        model_args: impl FnOnce(&ModelChoice, &[String]) -> Result<Vec<String>>,
+    ) -> Result<Self> {
+        // Checked here too, for hosts that call a built-in directly.
+        options.check(profile)?;
+        let operands = if options.model.is_some() || !options.extra_args.is_empty() {
+            split_operands(profile, &mut self.args)
+        } else {
+            Vec::new()
+        };
+        self.args.extend(session_option.map(String::from));
+        if let Some(choice) = &options.model {
+            let words = model_args(choice, &self.args)?;
+            self.args.extend(words);
+        }
+        self.args.extend(options.extra_args.iter().cloned());
+        self.args.extend(operands);
+        if let Some(program) = &options.launcher_override {
+            self.launcher.clone_from(program);
+        }
+        Ok(self)
     }
 
     /// Add env defaults unless the host already sets the key, then explicit
@@ -602,9 +773,12 @@ pub trait AgentProfile: Send + Sync {
         LaunchPlan::new(program).with_permissions(perms, &[], &[])
     }
 
-    /// Maps the whole choice to additional, unquoted argv words for a PTY shell launch.
+    /// Maps the whole choice to additional, unquoted argv words for a terminal launch.
     /// Spawn validates the identifiers and calls this hook once after [`launch`](Self::launch),
     /// before tool attachment or child creation. The same line is used on every relaunch.
+    /// [`DirectLaunchBuilder`](super::DirectLaunchBuilder) does the same, but passes only
+    /// the arguments before [`options_end`](Self::options_end). RPC launches don't call this hook, though
+    /// built-ins that support RPC model choices reuse it.
     ///
     /// Inspect `base_args` for the profile's own model options, aliases and config
     /// overrides. Return [`Error::InvalidInput`] for a duplicate setting of a requested
@@ -617,6 +791,19 @@ pub trait AgentProfile: Send + Sync {
             "PTY model selection for profile {}",
             self.id()
         )))
+    }
+
+    /// Where the options in a launch's own `args` end: the index of the `--` that ends
+    /// them, or the number of arguments if there isn't one. The launch builders add their
+    /// options there. Default: the first standalone `--`.
+    ///
+    /// **Override this if an option can take `--` as its value.** Otherwise, options could
+    /// be added between the two, which changes the value and turns the arguments after it
+    /// into operands. Claude, Pi and Antigravity skip the values of the options they list.
+    fn options_end(&self, args: &[String]) -> usize {
+        args.iter()
+            .position(|arg| arg == "--")
+            .unwrap_or(args.len())
     }
 
     /// The command typed into the composer to start a fresh conversation (`/clear`,
@@ -695,7 +882,9 @@ pub trait AgentProfile: Send + Sync {
     /// config keys and features. Default: accepts everything.
     ///
     /// Pass only the operator's words, already split. Arguments from the profile itself
-    /// would be refused too.
+    /// would be refused too. [`RpcLaunch::for_profile`] and
+    /// [`DirectLaunchBuilder`](super::DirectLaunchBuilder) run this check on extra
+    /// arguments. No launch checks [`AgentSpec`](super::AgentSpec) or direct argv.
     fn check_user_args(&self, args: &[String]) -> Result<()> {
         let _ = args;
         Ok(())
@@ -712,6 +901,15 @@ pub trait AgentProfile: Send + Sync {
     fn check_user_env(&self, name: &str) -> Result<()> {
         let _ = name;
         Ok(())
+    }
+
+    /// Which [`RpcLaunchOptions`] overrides this profile's RPC launches apply.
+    /// [`RpcLaunch::for_profile`] refuses the others before it calls the profile, because
+    /// an older [`rpc_launch_with_options`](Self::rpc_launch_with_options) would ignore
+    /// them. Report one only if that method applies it. Terminal launches don't use this.
+    /// Default: none.
+    fn rpc_overrides(&self) -> RpcOverrides {
+        RpcOverrides::default()
     }
 
     /// Convenience launch with default unattended permissions (YOLO or equivalent).
@@ -743,6 +941,10 @@ pub trait AgentProfile: Send + Sync {
     /// Built-ins support unattended, native and custom launch settings. Cursor has no
     /// supported stdio preset and returns `Unsupported` for every policy. No profile
     /// method installs protocol approval callbacks; the RPC transport only carries lines.
+    ///
+    /// **Calling this directly skips the [`rpc_overrides`](Self::rpc_overrides) check.**
+    /// Built-ins still check and apply every option, but an older host profile ignores a
+    /// program, model or extra arguments. [`RpcLaunch::for_profile`] refuses them instead.
     fn rpc_launch_with_options(&self, options: &RpcLaunchOptions) -> Result<RpcLaunch> {
         let _ = options;
         Err(Error::Unsupported(format!(

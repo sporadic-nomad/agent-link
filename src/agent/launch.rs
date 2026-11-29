@@ -1,11 +1,13 @@
 //! [`LaunchPlan`]: the argv and env that start an agent, and [`ShellKind`]: how that argv
 //! is typed into the PTY's shell as one command line (quoting, line terminator).
+//! [`DirectLaunchBuilder`] builds a plan to run without a shell. The checks it shares with
+//! RPC launches are here too.
 
 use std::ffi::OsStr;
 use std::fmt;
-use std::path::Path;
+use std::path::{Component, Path};
 
-use super::Permissions;
+use super::{AgentProfile, Permissions, TrustPolicy};
 use crate::env::EnvPolicy;
 use crate::{Error, Result};
 
@@ -237,12 +239,14 @@ pub(crate) fn merge_launch_env(
     }
 }
 
-/// The model and optional reasoning effort requested for a profile-built PTY shell launch.
+/// The model and optional reasoning effort requested for a profile-built launch.
 /// Model IDs may contain spaces, brackets and provider-specific punctuation. The profile
 /// defines its effort labels. The CLI determines availability for the account at runtime.
-/// [`AgentTerminal::spawn`](super::AgentTerminal::spawn) validates both identifiers
-/// before calling the profile. Each must be nonblank, must not start with `-`, and
-/// must be representable by [`ShellKind::quote`].
+/// [`AgentTerminal::spawn`](super::AgentTerminal::spawn), [`DirectLaunchBuilder`] and
+/// [`RpcLaunch::for_profile`](super::RpcLaunch::for_profile) validate both identifiers
+/// before calling [`AgentProfile::model_args`] or the profile's RPC launch. Each must be
+/// nonblank, must not start with `-` and must not contain a control character. For a
+/// launch typed into a shell, [`ShellKind::quote`] must also accept it.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub struct ModelChoice {
@@ -269,18 +273,90 @@ impl ModelChoice {
         self
     }
 
+    fn ids(&self) -> impl Iterator<Item = &String> {
+        std::iter::once(&self.model).chain(&self.effort)
+    }
+
     pub(super) fn validate(&self, shell: ShellKind) -> Result<()> {
-        for id in std::iter::once(&self.model).chain(&self.effort) {
-            if id.trim().is_empty() || id.starts_with('-') {
-                return Err(Error::InvalidInput(
-                    "model and effort identifiers must be nonblank and cannot start with '-'"
-                        .into(),
-                ));
-            }
-            shell.validate_word(id)?;
+        self.validate_ids()?;
+        self.ids().try_for_each(|id| shell.validate_word(id))
+    }
+
+    /// The rules for every launch, typed into a shell or not.
+    fn validate_ids(&self) -> Result<()> {
+        let invalid = |id: &String| {
+            id.trim().is_empty() || id.starts_with('-') || id.chars().any(char::is_control)
+        };
+        if self.ids().any(invalid) {
+            return Err(Error::InvalidInput(
+                "model and effort identifiers must be nonblank, and cannot start with '-' or \
+                 contain a control character"
+                    .into(),
+            ));
         }
         Ok(())
     }
+}
+
+/// Checks that RPC and direct launches share, before the profile builds anything.
+pub(super) fn check_overrides(
+    profile: &dyn AgentProfile,
+    launcher: Option<&str>,
+    model: Option<&ModelChoice>,
+    extra_args: &[String],
+) -> Result<()> {
+    launcher.map_or(Ok(()), check_launcher)?;
+    model.map_or(Ok(()), ModelChoice::validate_ids)?;
+    if extra_args.is_empty() {
+        return Ok(());
+    }
+    profile.check_user_args(extra_args)
+}
+
+/// A relative path could run a program from the agent's working folder. The login shell's
+/// `exec` would read a leading dash as its own option.
+fn check_launcher(program: &str) -> Result<()> {
+    let path = Path::new(program);
+    let mut parts = path.components();
+    let is_name = matches!(
+        (parts.next(), parts.next()),
+        (Some(Component::Normal(name)), None) if name == program
+    );
+    if !(is_name || path.is_absolute())
+        || program.trim().is_empty()
+        || program.starts_with('-')
+        || program.chars().any(char::is_control)
+    {
+        return Err(Error::InvalidInput(
+            "the program must be one executable name or an absolute path".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// Whether `args` contain a standalone `--`, even as an option's value. This only refuses
+/// arguments. Use [`split_operands`] to add options.
+pub(crate) fn has_end_of_options(args: &[String]) -> bool {
+    args.iter().any(|arg| arg == "--")
+}
+
+/// Removes and returns everything from [`AgentProfile::options_end`] in the launch's own
+/// `args`, so that options can be added before it.
+pub(crate) fn split_operands(profile: &dyn AgentProfile, args: &mut Vec<String>) -> Vec<String> {
+    // A host profile's index could be past the end, where `split_off` would panic.
+    let end = profile.options_end(args).min(args.len());
+    args.split_off(end)
+}
+
+/// Refuses an extra `--` where the launch's own options or operands can follow it.
+pub(super) fn refuse_end_of_options(extra_args: &[String]) -> Result<()> {
+    if has_end_of_options(extra_args) {
+        return Err(Error::InvalidInput(
+            "extra arguments cannot contain -- here: it could hide the launch's own arguments"
+                .into(),
+        ));
+    }
+    Ok(())
 }
 
 /// How to start an agent: program, args and env. Built by
@@ -382,7 +458,7 @@ impl LaunchPlan {
     }
 
     pub(super) fn append_model_args(&mut self, args: Vec<String>) -> Result<()> {
-        if self.args.iter().any(|arg| arg == "--") {
+        if has_end_of_options(&self.args) {
             return Err(Error::InvalidInput(
                 "cannot append model arguments after an end-of-options marker".into(),
             ));
@@ -445,6 +521,184 @@ impl fmt::Debug for LaunchPlan {
     }
 }
 
+/// Builds an agent's full command for a terminal that runs it directly, without a shell
+/// ([`SpawnMode::Direct`](crate::SpawnMode::Direct)). It starts nothing.
+///
+/// It starts from [`AgentProfile::launch`], so permissions and trust flags are included.
+/// Arguments go in this order: the profile's own, the model, the extra arguments, then
+/// tool options. If the profile adds `--`, they all go before it
+/// ([`AgentProfile::options_end`]).
+///
+/// **Spawn with the returned plan's program, arguments and environment, and keep the plan
+/// until the agent exits: it owns any temporary tool files.** With
+/// [`AgentTerminal`](super::AgentTerminal), use the same profile, permissions and trust in
+/// [`AgentSpec`](super::AgentSpec), leave its `model` unset, and don't attach the tools
+/// again.
+///
+/// ```no_run
+/// use std::path::Path;
+///
+/// use agent_link::agent::{
+///     AgentSpec, AgentTerminal, DirectLaunchBuilder, ModelChoice, ProfileRegistry,
+/// };
+/// use agent_link::{PtySize, SpawnSpec};
+///
+/// let profile = ProfileRegistry::builtin().get("claude").expect("a built-in profile");
+/// let cwd = Path::new("/path/to/project");
+/// let plan = DirectLaunchBuilder::new(profile.as_ref(), cwd)
+///     .with_launcher_override("/opt/claude/bin/claude")
+///     .with_model(ModelChoice::new("opus").with_effort("high"))
+///     .with_extra_args(["--add-dir", "/path/to/shared"])
+///     .build()?;
+/// let size = PtySize { rows: 40, cols: 120 };
+/// let mut spec = SpawnSpec::direct(&plan.program, &plan.args, cwd, size);
+/// plan.merge_env_into(&mut spec.env);
+/// let (agent, events) = AgentTerminal::spawn(spec, AgentSpec::new(profile))?;
+/// # drop((agent, events, plan));
+/// # Ok::<(), agent_link::Error>(())
+/// ```
+///
+/// `Debug` hides the model and extra arguments. **The finished [`LaunchPlan`] shows all of
+/// its arguments, so don't log one whose extra arguments may be private.**
+pub struct DirectLaunchBuilder<'a> {
+    profile: &'a dyn AgentProfile,
+    cwd: &'a Path,
+    permissions: Permissions,
+    trust: TrustPolicy,
+    launcher_override: Option<String>,
+    model: Option<ModelChoice>,
+    extra_args: Vec<String>,
+    #[cfg(feature = "tools")]
+    tools: Option<&'a crate::tools::AgentTools>,
+}
+
+impl<'a> DirectLaunchBuilder<'a> {
+    /// `profile`'s launch in `cwd`, with [`Permissions::Unattended`] and
+    /// [`TrustPolicy::default`], like [`AgentSpec::new`](super::AgentSpec::new).
+    pub fn new(profile: &'a dyn AgentProfile, cwd: &'a Path) -> Self {
+        Self {
+            profile,
+            cwd,
+            permissions: Permissions::default(),
+            trust: TrustPolicy::default(),
+            launcher_override: None,
+            model: None,
+            extra_args: Vec::new(),
+            #[cfg(feature = "tools")]
+            tools: None,
+        }
+    }
+
+    /// Sets the approval posture.
+    #[must_use]
+    pub fn with_permissions(mut self, permissions: Permissions) -> Self {
+        self.permissions = permissions;
+        self
+    }
+
+    /// Sets the folder-trust policy. Only its flags matter here: give
+    /// [`AgentSpec`](super::AgentSpec) the same policy so that it also answers dialogs.
+    #[must_use]
+    pub fn with_trust(mut self, trust: TrustPolicy) -> Self {
+        self.trust = trust;
+        self
+    }
+
+    /// Sets the program to run instead of the profile's: one executable name or an
+    /// absolute path, without arguments.
+    #[must_use]
+    pub fn with_launcher_override(mut self, program: impl Into<String>) -> Self {
+        self.launcher_override = Some(program.into());
+        self
+    }
+
+    /// Sets the model and optional effort, mapped by [`AgentProfile::model_args`].
+    #[must_use]
+    pub fn with_model(mut self, model: ModelChoice) -> Self {
+        self.model = Some(model);
+        self
+    }
+
+    /// Sets the operator's own arguments, unquoted and already split, replacing any
+    /// already set. They must pass [`AgentProfile::check_user_args`].
+    #[must_use]
+    pub fn with_extra_args(mut self, args: impl IntoIterator<Item = impl Into<String>>) -> Self {
+        self.extra_args = args.into_iter().map(Into::into).collect();
+        self
+    }
+
+    /// Attaches tools. [`build`](Self::build) can then write private temporary files,
+    /// which the returned plan owns.
+    #[cfg(feature = "tools")]
+    #[must_use]
+    pub fn with_tools(mut self, tools: &'a crate::tools::AgentTools) -> Self {
+        self.tools = Some(tools);
+        self
+    }
+
+    /// The final program, arguments and environment. With nothing added, this is the
+    /// profile's own launch for [`ShellKind::native`], which only decides which flags the
+    /// profile can use.
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::Unsupported`] if the profile can't apply the model, effort or tools.
+    /// - [`Error::InvalidInput`] for an invalid program, model or effort, extra arguments
+    ///   that [`AgentProfile::check_user_args`] refuses, or a model or tool setting that
+    ///   the launch already has. An extra `--` is refused if tool options or the
+    ///   profile's own `--` would follow it.
+    /// - [`Error::Io`] if the tool files can't be written.
+    pub fn build(self) -> Result<LaunchPlan> {
+        let launcher = self.launcher_override.as_deref();
+        check_overrides(
+            self.profile,
+            launcher,
+            self.model.as_ref(),
+            &self.extra_args,
+        )?;
+        let shell = ShellKind::native();
+        let mut plan = self
+            .profile
+            .launch(&self.permissions, &self.trust, self.cwd, shell);
+        let operands = split_operands(self.profile, &mut plan.args);
+        if !operands.is_empty() {
+            refuse_end_of_options(&self.extra_args)?;
+        }
+        if let Some(choice) = &self.model {
+            let args = self.profile.model_args(choice, &plan.args)?;
+            plan.append_model_args(args)?;
+        }
+        plan.args.extend(self.extra_args);
+        // This refuses an earlier `--` if it has to add options.
+        #[cfg(feature = "tools")]
+        if let Some(tools) = self.tools {
+            plan = tools.configure_pty(self.profile, plan)?;
+        }
+        plan.args.extend(operands);
+        if let Some(program) = self.launcher_override {
+            plan.program = program;
+        }
+        Ok(plan)
+    }
+}
+
+impl fmt::Debug for DirectLaunchBuilder<'_> {
+    // Extra arguments can hold tokens.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut out = f.debug_struct("DirectLaunchBuilder");
+        out.field("profile", &self.profile.id())
+            .field("cwd", &self.cwd)
+            .field("permissions", &self.permissions)
+            .field("trust", &self.trust)
+            .field("launcher_override", &self.launcher_override)
+            .field("has_model_choice", &self.model.is_some())
+            .field("extra_arg_count", &self.extra_args.len());
+        #[cfg(feature = "tools")]
+        out.field("tools", &self.tools);
+        out.finish()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::ffi::OsString;
@@ -490,6 +744,71 @@ mod tests {
                 choice.validate(ShellKind::Cmd),
                 Err(Error::InvalidInput(_))
             ));
+        }
+    }
+
+    #[test]
+    fn identifiers_for_launches_without_a_shell_only_need_to_be_safe_words() {
+        for id in ["%PATH%", "a&b", "it's \"quoted\" [1m]"] {
+            let choice = ModelChoice::new(id).with_effort(id);
+            choice.validate_ids().unwrap();
+        }
+        for id in ["", " \u{2003}", "-m", "a\0b", "a\nb", "a\u{9b}b"] {
+            for choice in [
+                ModelChoice::new(id),
+                ModelChoice::new("model").with_effort(id),
+            ] {
+                let error = choice.validate_ids().unwrap_err();
+                assert!(matches!(error, Error::InvalidInput(_)), "{id:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn override_programs_are_one_name_or_an_absolute_path() {
+        let absolute = std::env::current_exe().unwrap();
+        for program in [
+            "claude",
+            "my agent",
+            "agent.exe",
+            absolute.to_str().unwrap(),
+        ] {
+            check_launcher(program).unwrap();
+        }
+        let refused = [
+            "", " ", "\u{2003}", "-l", "--login", ".", "..", "./a", "../a", "a/b", "a/", "a/.",
+            "a\nb", "a\0",
+        ];
+        let on_windows = [r"C:agent", r"\agent", r".\agent", r"bin\agent"];
+        let on_windows = on_windows.iter().take(if cfg!(windows) { 4 } else { 0 });
+        for program in refused.iter().chain(on_windows) {
+            let error = check_launcher(program).unwrap_err();
+            assert!(matches!(error, Error::InvalidInput(_)), "{program:?}");
+        }
+    }
+
+    #[test]
+    fn operands_start_at_the_first_marker_and_option_values_do_not_count() {
+        for (args, options, operands) in [
+            (&[][..], &[][..], &[][..]),
+            (&["--a", "b"], &["--a", "b"], &[]),
+            (
+                &["--a", "--", "b", "--", "c"],
+                &["--a"],
+                &["--", "b", "--", "c"],
+            ),
+            (&["--"], &[], &["--"]),
+            (&["--a=--", "---", "-- "], &["--a=--", "---", "-- "], &[]),
+        ] {
+            let mut plan = plan("agent", args);
+            assert_eq!(has_end_of_options(&plan.args), !operands.is_empty());
+            assert_eq!(
+                refuse_end_of_options(&plan.args).is_ok(),
+                operands.is_empty()
+            );
+            let profile = crate::agent::profiles::CursorProfile;
+            assert_eq!(split_operands(&profile, &mut plan.args), operands);
+            assert_eq!(plan.args, options);
         }
     }
 

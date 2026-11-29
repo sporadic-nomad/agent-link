@@ -15,6 +15,9 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
+use crate::agent::launch::has_end_of_options;
+use crate::agent::profiles::ClaudeProfile;
+use crate::agent::{AgentProfile, RpcLaunch, RpcLaunchOptions};
 use crate::portable::{CompletionStatus, EventContext, EventKind, EventV1, Provider};
 use crate::protocol::{Completion, Queue, lock};
 use crate::rpc::{
@@ -54,6 +57,33 @@ pub fn launch(
         .env
         .push(("CLAUDE_CODE_SDK_READS_SESSION_STATE".into(), "1".into()));
     launch
+}
+
+/// [`launch`] with the program, model, effort and extra arguments from `options`. With
+/// none of them set, the result is the same.
+///
+/// **It never adds a resume argument.** `resume` and `probe` change nothing: give the
+/// session ID to [`ClaudeSession::spawn`], which adds it last.
+///
+/// Returns [`Error::Unsupported`] for an effort Claude doesn't have, and
+/// [`Error::InvalidInput`] for anything else that
+/// [`RpcLaunch::for_profile`](crate::agent::RpcLaunch::for_profile) refuses for Claude.
+/// `--` is also refused in the permission arguments, because the resume ID would become
+/// a prompt after it.
+pub fn launch_with_options(
+    options: &RpcLaunchOptions,
+    stdio_approvals: bool,
+) -> crate::Result<RpcLaunch> {
+    let base = launch(&options.permissions, stdio_approvals);
+    if has_end_of_options(&base.args) {
+        return Err(Error::InvalidInput(
+            "Claude permission arguments cannot contain --: it could hide the resume ID".into(),
+        ));
+    }
+    let profile = ClaudeProfile::new();
+    base.with_options(&profile, options, None, |choice, base| {
+        profile.model_args(choice, base)
+    })
 }
 
 /// SDK source revision used by synthetic offline fixtures; not negotiated capability.

@@ -25,7 +25,7 @@ use super::user_input::{ArgRules, NextWord, Syntax, check_env, with_aws_keys, wi
 use crate::agent::detect::{dialog_at_bottom, has_any};
 use crate::agent::{
     AgentProfile, Dialog, LaunchPlan, ModelChoice, Permissions, RpcLaunch, RpcLaunchOptions,
-    ShellKind, SignInCommand, SignalHints, TrustPolicy, Unlock,
+    RpcOverrides, ShellKind, SignInCommand, SignalHints, TrustPolicy, Unlock,
 };
 use crate::screen::normalize;
 
@@ -455,16 +455,24 @@ impl AgentProfile for OpencodeProfile {
     // No `login_check`: `opencode auth list` is a credential listing that exits 0 whether or
     // not the provider the project uses has credentials, so it cannot answer the question.
 
+    fn rpc_overrides(&self) -> RpcOverrides {
+        RpcOverrides {
+            launcher: true,
+            model: false,
+            extra_args: true,
+        }
+    }
+
     /// No resume flag: ACP resumes with `session/load` (the `initialize` reply advertises
     /// `loadSession`), and `acp` takes no `--continue`. `probe` changes nothing.
     fn rpc_launch_with_options(&self, options: &RpcLaunchOptions) -> crate::Result<RpcLaunch> {
-        Ok(
-            RpcLaunch::new("opencode", OPENCODE_RPC_FLAGS).with_permissions(
+        RpcLaunch::new("opencode", OPENCODE_RPC_FLAGS)
+            .with_permissions(
                 &options.permissions,
                 &[],
                 &[(OPENCODE_PERMISSION_ENV, OPENCODE_PERMISSION_DEFAULT)],
-            ),
-        )
+            )
+            .with_options(self, options, None, super::no_acp_model)
     }
 }
 
