@@ -3,6 +3,8 @@ mod common;
 #[cfg(all(unix, feature = "probe-models"))]
 #[path = "claude_adapter/models.rs"]
 mod models;
+#[path = "claude_adapter/resume.rs"]
+mod resume;
 use agent_link::Error;
 use agent_link::agent::{ModelChoice, Permissions, RpcLaunch, RpcLaunchOptions};
 use agent_link::claude::*;

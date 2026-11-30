@@ -166,6 +166,35 @@ pub struct Options {
     /// Only event envelopes are affected.
     pub native_events: NativeEvents,
 }
+/// When a resumed session's ID is checked, for [`ClaudeSession::spawn_resumed`]. **Every
+/// check fails the session with [`Failure::Protocol`] if Claude reports another ID,
+/// whenever it arrives.**
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ResumeCheck {
+    /// Strict (default): no message or interrupt is accepted until Claude reports the
+    /// expected ID. Some sessions never report it before their first message, so they
+    /// can't be used this way.
+    #[default]
+    BeforeInput,
+    /// Accepts one message before Claude reports an ID. Until the expected ID arrives, every
+    /// other message and all interrupts are refused. An ID that arrives before the message
+    /// is checked too, and then everything works as usual.
+    ///
+    /// The session fails, without reporting a completed turn:
+    /// - with [`Failure::Protocol`], if a result arrives before the expected ID. A result
+    ///   can carry the ID itself.
+    /// - with [`Failure::Deadline`], if the ID doesn't arrive by the message's deadline.
+    ///   **So that deadline must also leave time for Claude to report its ID,** even
+    ///   though the ticket can be [`Outcome::Written`] earlier.
+    /// - with any other failure, such as [`Failure::Eof`], if the session ends first.
+    ///
+    /// **If it fails, the message may already have been sent, even to the wrong session.**
+    /// Treat it as sent, unless its ticket has `may_have_been_written: false`. `agent-link`
+    /// never resends it, and neither should the host. Until the ID is checked, events
+    /// without an ID can still arrive, and approval requests work as usual.
+    AfterFirstInput,
+}
 /// Sticky metadata-only terminal failure. It never includes prompts or stderr.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum Failure {
@@ -175,10 +204,10 @@ pub enum Failure {
     /// Transport ended; this is independent of a preceding result.
     #[error("Claude transport ended")]
     Eof,
-    /// Invalid envelope, duplicate request or mismatched resume identity.
+    /// Invalid envelope, duplicate request, or mismatched or missing resume identity.
     #[error("Claude protocol violation")]
     Protocol,
-    /// An operation or approval exceeded its absolute deadline.
+    /// An operation, approval or check of a resumed ID exceeded its absolute deadline.
     #[error("Claude operation deadline exceeded")]
     Deadline,
     /// A configured queue or approval bound was exceeded.
@@ -283,6 +312,9 @@ struct State {
     next: u64,
     initializing: bool,
     draining: bool,
+    // Deadline of the only message accepted before the resumed ID is checked, until the ID
+    // matches. Set where that message is queued, under the same lock.
+    unchecked_until: Option<Instant>,
     pending: VecDeque<Pending>,
     approvals: HashMap<String, Permission>,
     tasks: HashMap<String, ()>,
@@ -291,6 +323,7 @@ struct Shared {
     generation: SessionId,
     limits: Limits,
     expected_resume: Option<String>,
+    resume_check: ResumeCheck,
     native_events: NativeEvents,
     state: Mutex<State>,
     events: Arc<Queue<Event>>,
@@ -299,6 +332,12 @@ struct Shared {
     dispatcher_finished: AtomicBool,
 }
 impl Shared {
+    /// Whether this is a resumed session whose expected ID hasn't arrived yet.
+    fn awaits_resume_id(&self, state: &State) -> bool {
+        self.expected_resume
+            .as_ref()
+            .is_some_and(|id| state.snapshot.session_id.as_ref() != Some(id))
+    }
     fn stop(&self, failure: Failure) {
         let completions = {
             let mut state = lock(&self.state);
@@ -346,21 +385,22 @@ impl Shared {
         if state.snapshot.failure.is_some() || state.draining {
             return Err(Error::Closed);
         }
+        let unchecked = action != Action::Initialize && self.awaits_resume_id(&state);
         if action == Action::Initialize {
             if state.snapshot.initialized || state.initializing {
                 return Err(Error::InvalidInput(
                     "Claude already initialized or initializing".into(),
                 ));
             }
-        } else if !state.snapshot.initialized
-            || self
-                .expected_resume
-                .as_ref()
-                .is_some_and(|id| state.snapshot.session_id.as_ref() != Some(id))
-        {
-            return Err(Error::InvalidInput(
-                "Claude initialization/resume identity not established".into(),
-            ));
+        } else {
+            let first_message = self.resume_check == ResumeCheck::AfterFirstInput
+                && action == Action::Write
+                && state.unchecked_until.is_none();
+            if !state.snapshot.initialized || (unchecked && !first_message) {
+                return Err(Error::InvalidInput(
+                    "Claude initialization/resume identity not established".into(),
+                ));
+            }
         }
         prune(&mut state);
         let count = state
@@ -411,6 +451,9 @@ impl Shared {
         if action == Action::Initialize {
             state.initializing = true;
         }
+        if unchecked {
+            state.unchecked_until = Some(deadline);
+        }
         let ticket = Completion::new();
         state.pending.push_back(Pending {
             id,
@@ -436,7 +479,8 @@ pub struct ClaudeSession {
 impl ClaudeSession {
     /// Spawn explicit owned stdio from an [`RpcSpawnSpec`](crate::rpc::RpcSpawnSpec), or
     /// an [`RpcSpawn`] with a final environment step. For resume, supply an exact nonempty provider ID;
-    /// appends `--resume=ID` and rejects conflicting resume/continue/session flags.
+    /// appends `--resume=ID` and rejects conflicting resume/continue/session flags. Its ID
+    /// is checked with [`ResumeCheck::BeforeInput`]; [`Self::spawn_resumed`] has a choice.
     /// Forces strict UTF-8 and bounded frame/write limits. Does not initialize yet.
     /// The supplied launch controls permissions; built-in profiles default unattended.
     pub fn spawn(
@@ -460,12 +504,23 @@ impl ClaudeSession {
         options: Options,
         resume: Option<String>,
     ) -> crate::Result<(Self, Events)> {
-        Self::start(spawn.into(), options, resume)
+        Self::start(spawn.into(), options, resume, ResumeCheck::default())
+    }
+    /// [`Self::spawn_with_options`] for the session `resume`, with a choice of when its ID
+    /// is checked. [`ResumeCheck::BeforeInput`] gives the same session as that function.
+    pub fn spawn_resumed(
+        spawn: impl Into<RpcSpawn>,
+        options: Options,
+        resume: String,
+        check: ResumeCheck,
+    ) -> crate::Result<(Self, Events)> {
+        Self::start(spawn.into(), options, Some(resume), check)
     }
     fn start(
         mut spawn: RpcSpawn,
         options: Options,
         resume: Option<String>,
+        resume_check: ResumeCheck,
     ) -> crate::Result<(Self, Events)> {
         let spec = &mut spawn.spec;
         let limits = options.limits;
@@ -539,6 +594,7 @@ impl ClaudeSession {
             generation: child.id(),
             limits,
             expected_resume: resume,
+            resume_check,
             native_events: options.native_events,
             state: Mutex::new(State::default()),
             events: Queue::new(limits.events, limits.event_bytes),
@@ -593,6 +649,8 @@ impl ClaudeSession {
     /// Send a user message after initialization. Optional UUID is caller supplied,
     /// preserved exactly, and is never treated as a generated turn identity.
     /// Written means flushed only; results may attribute multiple user messages.
+    /// After a resume, [`ResumeCheck`] decides what is accepted before Claude reports its
+    /// ID, and whether the first message's deadline also covers that ID.
     pub fn send(&self, text: &str, uuid: Option<&str>, deadline: Instant) -> crate::Result<Ticket> {
         if text.len().saturating_add(uuid.map_or(0, str::len)) >= self.shared.limits.frame_bytes {
             return Err(Error::InvalidInput("Claude message exceeds limit".into()));
@@ -604,6 +662,7 @@ impl ClaudeSession {
         self.shared.enqueue(Action::Write, message, deadline, false)
     }
     /// Reserved control admission. A successful response is not turn completion.
+    /// After a resume, it's refused until Claude reports the expected ID.
     pub fn interrupt(&self, deadline: Instant) -> crate::Result<Ticket> {
         self.shared.enqueue(
             Action::Control,
@@ -762,7 +821,9 @@ fn run_loop(
             let mut failure = state
                 .approvals
                 .values()
-                .any(|p| p.deadline <= now)
+                .map(|p| p.deadline)
+                .chain(state.unchecked_until)
+                .any(|deadline| deadline <= now)
                 .then_some(Failure::Deadline);
             let mut complete = Vec::new();
             for p in &mut state.pending {
@@ -986,7 +1047,21 @@ fn route(shared: &Arc<Shared>, seq: u64, line: &str) -> Result<(), Failure> {
             {
                 return Err(Failure::Protocol);
             }
+            if state
+                .unchecked_until
+                .take()
+                .is_some_and(|deadline| deadline <= Instant::now())
+            {
+                return Err(Failure::Deadline);
+            }
             state.snapshot.session_id = Some(id.clone());
+        }
+        // Before anything is recorded, so that this never looks like a completed turn.
+        if kind == "result"
+            && shared.resume_check == ResumeCheck::AfterFirstInput
+            && shared.awaits_resume_id(&state)
+        {
+            return Err(Failure::Protocol);
         }
         match kind {
             "result" => {

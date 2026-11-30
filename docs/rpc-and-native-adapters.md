@@ -338,11 +338,47 @@ Enable `claude` (implies `rpc`, adds `serde_json`). Implements Claude's persiste
    - Adds `--output-format stream-json --input-format stream-json --verbose`, unattended `--permission-mode bypassPermissions`, and optionally `--permission-prompt-tool stdio`. (Note: bypass mode or CLI rules may still shadow tool ask prompts.)
 2. `ClaudeSession::spawn(spec, Limits::default(), resume)` or `spawn_with_options(spec, Options, resume)` -> `(session, events)`:
    - Rejects conflicting CLI resume flags (`--resume`, `--continue`, `-r`, `-c`, etc.) in `spec.launch.args`.
-   - When `resume: Some(id)` is passed, appends `--resume=<id>` and blocks `send`/`interrupt` until `initialize` succeeds and matching `session_id` is observed (fail-closed; some CLI versions emit `session_id` only after first input, making pre-input strict resume unavailable).
+   - When `resume: Some(id)` is passed, appends `--resume=<id>` and blocks `send`/`interrupt` until `initialize` succeeds and matching `session_id` is observed. If Claude reports its ID only after the first message, this strict check never lets one through. [The other check](#checking-a-resumed-sessions-id-resumecheck) does.
 3. `session.initialize(deadline)`, `session.send(text, uuid, deadline)`, `session.interrupt(deadline)`.
    - Turn `result` envelopes never close stdin (`Snapshot::last_result` commits before event publication).
    - `Limits` defaults: `frame_bytes` 8 MiB, `pending` 16 / 32 MiB, `control_pending` 4 / 32 MiB, `approvals` 8 / 16 MiB, `events` 64 / 32 MiB, `tasks` 16 / 1 MiB, **`approval_timeout` 60 s**.
    - `Approval::respond(updated_input, denial)`: supply either a JSON object `Some(&obj)` for `updated_input` OR `Some(message)` for `denial` (`None, None` sends a host denial).
+
+### Checking a Resumed Session's ID (`ResumeCheck`)
+
+`ClaudeSession::spawn_resumed(spec, options, id, check)` resumes a session like
+`spawn_with_options`, with a choice of when its ID is checked. With both checks, a
+different ID ends the session with `Failure::Protocol`, whenever it arrives.
+
+- **`ResumeCheck::BeforeInput` (strict):** the default, and what `spawn` and
+  `spawn_with_options` always use. Nothing is sent before the expected ID arrives. It has no
+  time limit, so the host must set its own.
+- **`ResumeCheck::AfterFirstInput`:** accepts one message before the ID arrives. Until the
+  expected ID arrives, a second message or an interrupt returns `Error::InvalidInput`. A
+  message that is refused for another reason, such as its size, doesn't count. If the ID
+  arrives before any message, it's checked then, and everything works as usual.
+
+With `AfterFirstInput`, the session also ends in these cases:
+
+| What happens before the expected ID arrives | Failure |
+| --- | --- |
+| A result arrives. It can carry the ID itself. Otherwise, it's never reported as a completed turn, and `Snapshot::last_result` isn't set. | `Failure::Protocol` |
+| The first message's deadline passes. **Allow time for Claude to report its ID, not just for the write.** | `Failure::Deadline` |
+| Claude exits. | `Failure::Eof` |
+
+**If the session fails, the first message may already have been sent, even to the wrong
+session.** Its ticket can be `Outcome::Written` before the ID is checked, so check
+`failure()` too. Treat the message as sent, unless its ticket has
+`may_have_been_written: false`. `agent-link` never resends it, and hosts shouldn't either.
+Until the ID is checked, events without an ID can still arrive, and approval requests work
+as usual.
+
+**Which to use:** with `--safe-mode`, Claude 2.1.332 reported its ID only after the first
+message. In the same test with normal settings, a hook reported it before any message. The
+order depends on settings, so don't rely on either one. `AfterFirstInput` accepts both.
+[Evidence](agent-launch-validation.md#claude-sessions)
+
+### Claude Results
 
 `Outcome::Written` confirms the input write. To report a successful turn, consume
 its native result and require a successful terminal status. Timeout or disconnection
@@ -360,7 +396,7 @@ The native adapters have pinned synthetic protocol and offline pipe coverage. Th
 | --- | --- | --- |
 | Codex | [Provenance](../tests/fixtures/codex-app-server/provenance.json) and [v2 projections](../tests/fixtures/codex-app-server/v2.json), revision `b1573f102413e96a6481087922bf425231222dee` | Authored protocol projections and fake-peer lifecycle tests; no complete upstream schema or live-turn claim. `model/list` uses the [made-up 0.172.0 sample](../tests/fixtures/model-lookup/README.md) instead, whose format comes from a live lookup. |
 | ACP | [Stable-v1 projections](../tests/fixtures/acp/stable-v1.json), schema crate 1.17.0 and Rust SDK 5.2.0 | Supported methods, routing, modes and config options, permissions, and failure paths against an offline peer. |
-| Claude | [Fixture provenance](../tests/fixtures/claude-stream-json/README.md), Python SDK 0.2.182 / bundled CLI pin 2.1.325 | Synthetic control envelopes and persistent fake-peer sessions; pre-input resume identity ordering remains unverified against a live CLI. |
+| Claude | [Fixture provenance](../tests/fixtures/claude-stream-json/README.md), Python SDK 0.2.182 / bundled CLI pin 2.1.325 | Synthetic control envelopes and persistent fake-peer sessions. The order of a resumed session's ID was [checked live](agent-launch-validation.md#claude-sessions) with 2.1.332, but `ResumeCheck::AfterFirstInput` has only been tested with a fake peer that follows it. |
 
 Profile screen captures and the [permission launch checks](permission-validation.md) provide separate operation-scoped evidence. A successful launch or probe does not certify native turn handling.
 

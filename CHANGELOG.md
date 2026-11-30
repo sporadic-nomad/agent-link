@@ -211,6 +211,21 @@ format. Versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   changed. According to the 0.172.0 source, the setting that they already use also avoids
   the background server, which has its own updater.
   [Details and limits](docs/permissions-and-probes.md#automatic-updates)
+- `ClaudeSession::spawn_resumed` lets hosts choose when a resumed session's ID is checked,
+  with the new `claude::ResumeCheck`. **The strict check is still the default, and sends
+  nothing before the expected ID arrives.**
+  - `ResumeCheck::AfterFirstInput` is for sessions where Claude reports its ID only after
+    the first message, as 2.1.332 does with `--safe-mode`. It accepts one message, then
+    refuses other messages and interrupts until the expected ID arrives. An ID that arrives
+    before the message is checked too.
+  - A different ID, or a result without the expected one, ends the session with
+    `Failure::Protocol`, and is never reported as a completed turn. If the ID doesn't
+    arrive by the message's deadline, the failure is `Failure::Deadline`. **So that deadline
+    must also leave time for the ID.**
+  - **If the session fails, the message may already have been sent, even to the wrong
+    session.** It's never resent.
+  - `AfterFirstInput` has only been tested with a fake peer.
+  [Both checks](docs/rpc-and-native-adapters.md#checking-a-resumed-sessions-id-resumecheck)
 - Recorded how Claude 2.1.332, Codex 0.172.0, OpenCode 2.4.2, Pi 1.7.0 and Antigravity
   1.5.20 launch on macOS arm64. The model lookup samples are made up and show only each
   list's format. **The OpenCode profile's `OPENCODE_PERMISSION` value doesn't give the main
@@ -225,7 +240,8 @@ format. Versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   With `modelProvider: "gemini"` in a temporary home, Antigravity started a session with a
   dummy `GEMINI_API_KEY` but not without one. No real key was tested. The opt-in tests are
   in `tests/evidence_live.rs`, and each runs only when `AGENT_LINK_EVIDENCE_CHECK` names
-  it. No library behaviour or compatibility metadata changed.
+  it. Only Claude's resume order with `--safe-mode` is also in a profile's compatibility
+  metadata.
   [Results and limits](docs/agent-launch-validation.md)
 
 ### Fixed

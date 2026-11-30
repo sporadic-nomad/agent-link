@@ -190,6 +190,48 @@ fn claude_writer_binding_and_final_reply_evidence_match_the_paired_capture() {
     }
 }
 
+/// The order is proven only in safe mode: with other settings, a hook can report the ID
+/// before any input. So the record must name the option, and there must be no other.
+#[test]
+fn claude_resume_evidence_names_the_recorded_version_order_and_option() {
+    let profile = ProfileRegistry::builtin().get("claude").unwrap();
+    let metadata = profile.compatibility();
+    let resume: Vec<_> = metadata
+        .evidence
+        .iter()
+        .filter(|e| e.operation.contains("resume"))
+        .collect();
+    let [record] = resume[..] else {
+        panic!("expected one resume record: {resume:?}");
+    };
+    assert_eq!(record.kind, EvidenceKind::LiveCheck);
+    assert_eq!(record.cli_version, Some("2.1.332"));
+    assert_eq!(record.platform, Some("macos-aarch64"));
+    assert!(record.operation.contains("after-first-input"));
+    assert!(record.operation.contains("--safe-mode"));
+    assert_eq!(record.source, "docs/agent-launch-validation.md");
+
+    // The report has the same version, platform, option and order, in one row.
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(record.source);
+    let report = std::fs::read_to_string(path).unwrap();
+    let rows: Vec<_> = report
+        .lines()
+        .filter(|line| line.contains("`raw-session-id: "))
+        .collect();
+    let [row] = rows[..] else {
+        panic!("expected one row: {rows:?}");
+    };
+    for part in [
+        "| Claude 2.1.332 | macos-aarch64 |",
+        "`--safe-mode`",
+        "`raw-session-id: after-first-input`",
+        "`raw-id-match: matched`",
+        "`raw-turn: completed`",
+    ] {
+        assert!(row.contains(part), "{part}: {row}");
+    }
+}
+
 /// Each built-in CLI source's best-effort ambient evidence: the captures its parser
 /// replays, each recording the version declared, and the offline lookup tests. Nothing
 /// claims a live check of the ambient tier.

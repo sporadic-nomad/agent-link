@@ -663,6 +663,14 @@ impl AgentProfile for ClaudeProfile {
                     cli_version: Some("2.1.327"),
                     ..super::MODEL_ARGV_EVIDENCE
                 },
+                // Not a general order: with other settings, a hook can report the ID first.
+                Evidence {
+                    operation: "stream-json resume session ID order with --safe-mode: after-first-input",
+                    kind: EvidenceKind::LiveCheck,
+                    cli_version: Some("2.1.332"),
+                    platform: Some("macos-aarch64"),
+                    source: "docs/agent-launch-validation.md",
+                },
                 WRITER_CAPTURE,
                 Evidence {
                     operation: "direct PTY final reply parsing",

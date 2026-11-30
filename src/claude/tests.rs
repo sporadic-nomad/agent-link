@@ -7,6 +7,7 @@ fn shared(limits: Limits, resume: Option<&str>) -> Arc<Shared> {
         generation: SessionId::next(),
         limits,
         expected_resume: resume.map(str::to_owned),
+        resume_check: ResumeCheck::default(),
         native_events: NativeEvents::Retain,
         state: Mutex::new(State::default()),
         events: Queue::new(limits.events, limits.event_bytes),
@@ -450,4 +451,239 @@ fn explicit_text_deltas_do_not_invent_item_or_turn_identity() {
     assert!(
         matches!(event.portable.kind, EventKind::Text { ref text, update: crate::portable::TextUpdate::Delta, phase: crate::portable::TextPhase::Unknown } if text == "fragment")
     );
+}
+
+/// An initialized session that checks the ID after the first message.
+fn checked_after_input(limits: Limits) -> Arc<Shared> {
+    let mut shared = shared(limits, Some("wanted"));
+    Arc::get_mut(&mut shared).unwrap().resume_check = ResumeCheck::AfterFirstInput;
+    lock(&shared.state).snapshot.initialized = true;
+    shared
+}
+fn message(shared: &Shared) -> crate::Result<Ticket> {
+    let user = json!({"type":"user"});
+    shared.enqueue(Action::Write, user, deadline(), false)
+}
+fn interrupt(shared: &Shared) -> crate::Result<Ticket> {
+    let interrupt = json!({"subtype":"interrupt"});
+    shared.enqueue(Action::Control, interrupt, deadline(), true)
+}
+
+#[test]
+fn only_one_message_passes_before_the_id_is_checked() {
+    let shared = checked_after_input(Limits::default());
+    lock(&shared.state).snapshot.initialized = false;
+    assert!(matches!(message(&shared), Err(Error::InvalidInput(_))));
+    lock(&shared.state).snapshot.initialized = true;
+    assert!(matches!(interrupt(&shared), Err(Error::InvalidInput(_))));
+    message(&shared).unwrap();
+    for line in [
+        r#"{"type":"system","subtype":"status"}"#,
+        r#"{"type":"assistant","session_id":null,"message":{"content":[]}}"#,
+        r#"{"type":"system","subtype":"session_state_changed","state":"idle"}"#,
+    ] {
+        route(&shared, 0, line).unwrap();
+        assert!(matches!(message(&shared), Err(Error::InvalidInput(_))));
+        assert!(matches!(interrupt(&shared), Err(Error::InvalidInput(_))));
+    }
+    assert_eq!(lock(&shared.state).pending.len(), 1);
+    route(&shared, 1, r#"{"type":"system","session_id":"wanted"}"#).unwrap();
+    message(&shared).unwrap();
+    interrupt(&shared).unwrap();
+    assert_eq!(lock(&shared.state).pending.len(), 3);
+    // A later ID is still checked.
+    assert_eq!(
+        route(&shared, 2, r#"{"type":"system","session_id":"other"}"#),
+        Err(Failure::Protocol)
+    );
+}
+
+#[test]
+fn approvals_still_work_but_admit_nothing_before_the_id_is_checked() {
+    let shared = checked_after_input(Limits::default());
+    message(&shared).unwrap();
+    route(
+        &shared,
+        0,
+        r#"{"type":"control_request","request_id":"tool","request":{"subtype":"can_use_tool"}}"#,
+    )
+    .unwrap();
+    let event = shared.events.recv_until(deadline()).unwrap();
+    event.approval.unwrap().respond(None, None).unwrap();
+    assert_eq!(lock(&shared.state).pending.len(), 2);
+    assert!(matches!(message(&shared), Err(Error::InvalidInput(_))));
+    assert!(matches!(interrupt(&shared), Err(Error::InvalidInput(_))));
+}
+
+#[test]
+fn simultaneous_first_messages_admit_exactly_one() {
+    for _ in 0..50 {
+        let shared = checked_after_input(Limits::default());
+        let start = std::sync::Barrier::new(8);
+        let admitted = std::thread::scope(|scope| {
+            let send = || {
+                start.wait();
+                message(&shared).is_ok()
+            };
+            let threads: Vec<_> = (0..8).map(|_| scope.spawn(send)).collect();
+            let results = threads.into_iter().map(|t| t.join().unwrap());
+            results.filter(|admitted| *admitted).count()
+        });
+        assert_eq!(admitted, 1);
+        assert_eq!(lock(&shared.state).pending.len(), 1);
+    }
+}
+
+#[test]
+fn a_refused_first_message_can_be_corrected() {
+    let shared = checked_after_input(Limits {
+        frame_bytes: 256,
+        ..Limits::default()
+    });
+    let send = |text: &str, by| {
+        let user = json!({"type":"user","text":text});
+        shared.enqueue(Action::Write, user, by, false)
+    };
+    assert!(send(&"x".repeat(256), deadline()).is_err());
+    assert!(send("expired", Instant::now()).is_err());
+    assert!(lock(&shared.state).pending.is_empty());
+    send("corrected", deadline()).unwrap();
+    assert!(matches!(message(&shared), Err(Error::InvalidInput(_))));
+}
+
+#[test]
+fn a_result_needs_the_expected_id_only_when_checked_after_input() {
+    let result = |id: Value| {
+        json!({"type":"result","subtype":"success","is_error":false,"session_id":id}).to_string()
+    };
+    for (id, expected) in [
+        (json!("wanted"), Ok(())),
+        (json!("other"), Err(Failure::Protocol)),
+        (json!(""), Err(Failure::Protocol)),
+        (json!(7), Err(Failure::Protocol)),
+        (Value::Null, Err(Failure::Protocol)),
+    ] {
+        // With or without a message, because a result must never look like a turn.
+        for send in [false, true] {
+            let shared = checked_after_input(Limits::default());
+            if send {
+                message(&shared).unwrap();
+            }
+            assert_eq!(route(&shared, 0, &result(id.clone())), expected, "{id}");
+            let completed = lock(&shared.state).snapshot.last_result.is_some();
+            assert_eq!(completed, expected.is_ok(), "{id}");
+            shared.stop(Failure::Closed);
+            let event = shared.events.recv_until(deadline());
+            assert_eq!(event.is_some(), expected.is_ok(), "{id}");
+        }
+    }
+    // Once the ID matches, results don't need to repeat it. Strict sessions and new ones
+    // treat results as before.
+    let checked = checked_after_input(Limits::default());
+    message(&checked).unwrap();
+    route(&checked, 0, r#"{"type":"system","session_id":"wanted"}"#).unwrap();
+    let strict = shared(Limits::default(), Some("wanted"));
+    let new = shared(Limits::default(), None);
+    for shared in [checked, strict, new] {
+        route(&shared, 1, &result(Value::Null)).unwrap();
+        assert!(lock(&shared.state).snapshot.last_result.is_some());
+    }
+}
+
+#[test]
+fn an_id_after_the_first_messages_deadline_is_too_late() {
+    let send_then_expire = || {
+        let shared = checked_after_input(Limits::default());
+        message(&shared).unwrap();
+        let mut state = lock(&shared.state);
+        assert!(state.unchecked_until.is_some());
+        state.unchecked_until = Some(Instant::now());
+        // Written, so its own deadline no longer applies.
+        state.pending.clear();
+        drop(state);
+        shared
+    };
+    let late = send_then_expire();
+    assert_eq!(
+        route(&late, 0, r#"{"type":"system","session_id":"wanted"}"#),
+        Err(Failure::Deadline)
+    );
+    assert!(lock(&late.state).snapshot.session_id.is_none());
+    let wrong = send_then_expire();
+    assert_eq!(
+        route(&wrong, 0, r#"{"type":"system","session_id":"other"}"#),
+        Err(Failure::Protocol)
+    );
+
+    // Silence ends the session too, even after stdin fails.
+    for stdin_failed in [false, true] {
+        let silent = send_then_expire();
+        let soon = Instant::now() + Duration::from_millis(100);
+        lock(&silent.state).unchecked_until = Some(soon);
+        let (tx, rx) = crossbeam_channel::bounded(1);
+        if stdin_failed {
+            tx.send(RpcEvent::StdinError {
+                id: silent.generation,
+                kind: std::io::ErrorKind::BrokenPipe,
+            })
+            .unwrap();
+        }
+        std::thread::scope(|scope| {
+            scope.spawn(|| run_loop(Arc::clone(&silent), rx, |_, _| Err(Error::Closed)));
+            let event = silent.events.recv_until(deadline());
+            let (failure, draining) = {
+                let state = lock(&silent.state);
+                (state.snapshot.failure, state.draining)
+            };
+            // Ends the loop if the deadline didn't, so that this test can't hang.
+            silent.stop(Failure::Closed);
+            assert!(event.is_none());
+            assert_eq!(failure, Some(Failure::Deadline));
+            assert_eq!(draining, stdin_failed);
+        });
+        drop(tx);
+    }
+
+    // An ID in time ends the limit.
+    let checked = checked_after_input(Limits::default());
+    message(&checked).unwrap();
+    route(&checked, 0, r#"{"type":"system","session_id":"wanted"}"#).unwrap();
+    assert!(lock(&checked.state).unchecked_until.is_none());
+}
+
+#[test]
+fn a_wrong_id_reports_whether_the_first_message_was_possibly_sent() {
+    for dispatched in [false, true] {
+        let shared = checked_after_input(Limits::default());
+        let ticket = message(&shared).unwrap();
+        let (tx, rx) = crossbeam_channel::bounded(1);
+        let wrong = RpcEvent::Line {
+            id: shared.generation,
+            seq: 0,
+            line: r#"{"type":"system","session_id":"other"}"#.into(),
+        };
+        let mut writes = 0;
+        if dispatched {
+            tx.send(wrong).unwrap();
+            run_loop(Arc::clone(&shared), rx, |_, _| {
+                writes += 1;
+                Ok(RpcWriteReceipt::finished_for_test(
+                    RpcWriteOutcome::PossiblyWritten(crate::rpc::RpcWriteFailure::Io(
+                        std::io::ErrorKind::BrokenPipe,
+                    )),
+                ))
+            });
+        } else {
+            let failure = route(&shared, 0, r#"{"type":"system","session_id":"other"}"#);
+            shared.stop(failure.unwrap_err());
+        }
+        assert_eq!(writes, usize::from(dispatched));
+        assert!(matches!(
+            &*ticket.outcome().unwrap(),
+            Outcome::Failed { failure: Failure::Protocol, may_have_been_written }
+                if *may_have_been_written == dispatched
+        ));
+        assert!(lock(&shared.state).pending.is_empty());
+        assert!(matches!(message(&shared), Err(Error::Closed)));
+    }
 }

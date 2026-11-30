@@ -3,8 +3,8 @@
 This page records how five installed, signed-in agent CLIs behave when launched without
 a terminal. The tests ran on **November 29, 2026, on macOS 26.3.1 arm64**
 (`macos-aarch64`), except for the sixth round, which ran on November 30. **These results apply only to the versions listed here.** Other
-versions and platforms haven't been tested. This page doesn't change any profile's
-compatibility metadata.
+versions and platforms haven't been tested. Only one result is also in a profile's
+compatibility metadata: Claude's resume order with `--safe-mode`.
 
 The ignored tests in `tests/evidence_live.rs` produced these results. They now print only
 fixed result labels, the platform, numeric versions, and what the sandboxed key tests
@@ -128,6 +128,8 @@ kinds of frame left out: `control-response`, `system-session-state`, `system-ini
 mode turns off hooks and other customisations, so this order is shown only for safe mode.
 A `SessionStart` hook event can report the ID before any input, so hosts must accept both
 orders. They must check the first ID Claude reports in either case.
+[`ResumeCheck::AfterFirstInput`](rpc-and-native-adapters.md#checking-a-resumed-sessions-id-resumecheck)
+does both. It was added after these tests.
 
 ### Codex threads
 
@@ -352,6 +354,8 @@ The tests use real accounts and delete only their own temporary folders. The CLI
   and `--no-session` take effect
 - Claude's resume order with hooks off but other customisations on. Safe mode turns off
   both.
+- `ResumeCheck::AfterFirstInput` with a real Claude. The test that sent a message used the
+  raw transport.
 - Changing a resumed Codex thread's model or effort with thread parameters
 - `OPENCODE_CONFIG_CONTENT` with any other action (such as edits, shell commands, web
   access or MCP), another agent or a nested subagent, together with other settings,
