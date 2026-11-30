@@ -10,7 +10,8 @@ format. Versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 - `agent-link-config::resolve` resolves layered launch settings, account decisions and
   conversation bindings without accessing a CLI or a secret store. Extra-argument edits
-  and launches share quoting and conflict checks. Registered profiles can report a
+  and launches share quoting and conflict checks. `resolve_pinned` replays the original
+  selections on follow-up turns. Premerged overrides can carry effort provenance. Registered profiles can report a
   displayable conflict using `Error::ManagedArgument`.
   [Launch resolution](docs/workspace-crates.md#launch-resolution)
 

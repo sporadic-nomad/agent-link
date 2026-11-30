@@ -26,7 +26,6 @@ serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["float_roundtrip"] }
 thiserror = "2"
 # Already used in the workspace. Split words without invoking a shell.
-shell-words = "1"
 sha2 = "0.10.9"
 
 [target.'cfg(unix)'.dependencies]

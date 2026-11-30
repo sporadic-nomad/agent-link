@@ -48,6 +48,8 @@ pub struct TestProfile {
     pub private_arg_error: Option<&'static str>,
     /// Like `private_arg_error`, but only while building the RPC command.
     pub private_rpc_error: Option<&'static str>,
+    /// A pair of options that may be used separately but never together.
+    pub incompatible_args: Option<(&'static str, &'static str)>,
     /// Variables that its RPC launches always set.
     pub rpc_env: &'static [&'static str],
     /// Variables that its terminal launches always set.
@@ -172,6 +174,11 @@ impl AgentProfile for TestProfile {
     }
 
     fn check_user_args(&self, args: &[String]) -> Result<()> {
+        if let Some((a, b)) = self.incompatible_args {
+            if [a, b].iter().all(|word| args.iter().any(|arg| arg == word)) {
+                return Err(Error::InvalidInput(args.join(" ")));
+            }
+        }
         for arg in args {
             if let Some(name) = self.refused.iter().find(|name| **name == arg) {
                 return Err(Error::ManagedArgument(name));

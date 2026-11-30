@@ -22,10 +22,11 @@ settings and their versioned secrets, and resolves launch settings.** It starts 
   an explicitly configured private directory. Call `start_secret_recovery()` at startup
   to reclaim versions left by interrupted saves. Removing a secret can commit while the
   worker is busy. An unsupported backend leaves retired references journaled for later cleanup.
-- **`resolve`** takes loaded settings, a role or pinned instance, a transport, ordered
+- **`resolve`** takes loaded settings, a role or explicit instance, a transport, ordered
   overrides and known status by instance. Its result exposes a redacted command preview,
   a persistable launch record, a conversation binding and a launch fingerprint. It needs
-  no secret store, filesystem or running CLI.
+  no secret store, filesystem or running CLI. Use `resolve_pinned` with the original target
+  and overrides to continue a conversation after role reassignment.
 - **`account_decision`** decides which CLI versions allow extra accounts, using the
   profile's test results. It never affects main accounts.
 

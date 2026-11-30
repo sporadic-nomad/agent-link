@@ -66,7 +66,7 @@ pub(super) fn account(
         .filter_map(|field| {
             Some((
                 &field.key,
-                Identity::from(instance.driver_fields.get(&field.key)?),
+                Identity::from(active_field(instance, &field.key)?),
             ))
         })
         .collect::<BTreeMap<_, _>>();

@@ -124,6 +124,7 @@ pub use repository::{
 pub use resolve::{
     ArgumentProblem, ArgvChip, ChipRemoval, ConversationBinding, LaunchOverrides, LaunchPatch,
     LaunchPreview, LaunchRecord, LaunchStatus, LaunchTarget, ResolveError, ResolvedLaunch, resolve,
+    resolve_pinned,
 };
 pub use settings::{AgentSettings, McpServerConfig, McpTransport, SCHEMA_VERSION};
 pub use store::{

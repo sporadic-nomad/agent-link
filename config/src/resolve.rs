@@ -1,4 +1,5 @@
 //! Pure launch resolution. Runtime checks and secret reads happen after this boundary.
+mod arguments;
 mod keys;
 mod layers;
 mod preview;
@@ -77,67 +78,7 @@ pub enum ArgumentProblem {
     Conflict(String),
 }
 
-pub(crate) fn extra_args(
-    driver: &DriverDescriptor,
-    profile: &dyn AgentProfile,
-    text: Option<&str>,
-    requested: Option<Transport>,
-) -> Result<Vec<String>, ArgumentProblem> {
-    let words =
-        shell_words::split(text.unwrap_or_default()).map_err(|_| ArgumentProblem::Quoting)?;
-    if words.is_empty() {
-        return Ok(words);
-    }
-    for field in &driver.fields {
-        if let FieldTarget::Argument { option } = &field.target {
-            if words
-                .iter()
-                .any(|word| word.split('=').next() == Some(option))
-            {
-                return Err(ArgumentProblem::Reserved(option.clone()));
-            }
-        }
-    }
-    profile.check_user_args(&words).map_err(|error| {
-        let detail = match error {
-            agent_link::Error::ManagedArgument(name) => {
-                return ArgumentProblem::Reserved(name.into());
-            }
-            agent_link::Error::InvalidInput(message) if driver.builtin => message,
-            _ => "the registered agent refuses these arguments".into(),
-        };
-        ArgumentProblem::Conflict(detail)
-    })?;
-    let mut available = driver
-        .transports
-        .iter()
-        .filter(|(transport, support)| {
-            support.extra_args && requested.is_none_or(|t| t == **transport)
-        })
-        .peekable();
-    if available.peek().is_none() {
-        return Err(ArgumentProblem::Unsupported);
-    }
-    // RPC and terminals with trailing operands must still be able to append options.
-    // On a save there is no chosen transport, so at least one must accept the line.
-    if words.iter().any(|word| word == "--")
-        && !available.any(|(transport, _)| {
-            if *transport != Transport::Terminal {
-                return false;
-            }
-            let plan = profile.launch(
-                &Default::default(),
-                &Default::default(),
-                std::path::Path::new("."),
-                agent_link::agent::ShellKind::native(),
-            );
-            profile.options_end(&plan.args) >= plan.args.len()
-        })
-    {
-        return Err(ArgumentProblem::Reserved("--".into()));
-    }
-    Ok(words)
-}
+pub(crate) use arguments::extra_args;
 
 /// Local admission failures. Only the requested instance is examined.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -149,6 +90,9 @@ pub enum ResolveError {
     /// No such saved instance.
     #[error("missing instance {0}")]
     MissingInstance(InstanceId),
+    /// Replaying the original changes selected an explicit instance other than the pinned one.
+    #[error("the instance selected by the launch changes differs from the pinned instance")]
+    PinnedInstanceMismatch,
     /// Saved instance's driver isn't registered.
     #[error("the instance's driver is unavailable")]
     Unavailable,
@@ -291,7 +235,8 @@ impl ResolvedLaunch {
     }
 }
 
-/// Resolve a role or pinned instance against loaded, structurally checked settings.
+/// Resolve a role or explicit instance against loaded, structurally checked settings.
+/// For a conversation follow-up, use [`resolve_pinned`].
 /// Supply saved changes in application order and current facts keyed by instance.
 /// Missing facts start no lookup. This function reads no files, environment or secrets,
 /// and starts no processes. Registered profiles must keep their launch mappings pure.
@@ -306,14 +251,53 @@ pub fn resolve(
     changes: LaunchOverrides<'_>,
     status: &BTreeMap<InstanceId, LaunchStatus>,
 ) -> Result<ResolvedLaunch, ResolveError> {
+    resolve_for(host, settings, target, None, transport, changes, status)
+}
+
+/// Resolve a follow-up against its bound instance with the original target and changes.
+/// The role's current assignment is never consulted. A surviving explicit selection
+/// must match the pin. Compare the returned binding to the original before resuming.
+pub fn resolve_pinned(
+    host: &Host,
+    settings: &AgentSettings,
+    original_target: LaunchTarget,
+    pinned: &InstanceId,
+    transport: Transport,
+    changes: LaunchOverrides<'_>,
+    status: &BTreeMap<InstanceId, LaunchStatus>,
+) -> Result<ResolvedLaunch, ResolveError> {
+    resolve_for(
+        host,
+        settings,
+        original_target,
+        Some(pinned),
+        transport,
+        changes,
+        status,
+    )
+}
+
+fn resolve_for(
+    host: &Host,
+    settings: &AgentSettings,
+    target: LaunchTarget,
+    pinned: Option<&InstanceId>,
+    transport: Transport,
+    changes: LaunchOverrides<'_>,
+    status: &BTreeMap<InstanceId, LaunchStatus>,
+) -> Result<ResolvedLaunch, ResolveError> {
     let needs_app = matches!(target, LaunchTarget::Role(_))
         || !changes.saved.is_empty()
         || changes.once.is_some()
         || transport == Transport::AppSession;
     let (selected, layers) = layers::select(target, changes);
-    let id = match &selected {
-        LaunchTarget::Instance(id) => id,
-        LaunchTarget::Role(role) => settings
+    let id = match (&selected, pinned) {
+        (LaunchTarget::Instance(id), Some(pin)) if id != pin => {
+            return Err(ResolveError::PinnedInstanceMismatch);
+        }
+        (LaunchTarget::Instance(id), _) => id,
+        (LaunchTarget::Role(_), Some(pin)) => pin,
+        (LaunchTarget::Role(role), None) => settings
             .instance_for(role, host)
             .ok_or_else(|| ResolveError::MissingRole(role.clone()))?,
     };
@@ -342,7 +326,14 @@ pub fn resolve(
     if status.installed == Some(false) {
         return Err(ResolveError::MissingProgram);
     }
-    let choices = layers::choices(instance, &layers, status, support)?;
+    let choices = layers::choices(
+        instance,
+        &layers,
+        status,
+        driver,
+        support,
+        changes.effort_inherited,
+    )?;
     let args = extra_args(
         driver,
         profile.as_ref(),
@@ -377,6 +368,11 @@ pub fn resolve(
             .insert(var.name.clone(), var.value.clone());
     }
     apply_fields(&mut inputs, instance, driver, profile.as_ref())?;
+    if !inputs.field_args.is_empty() {
+        let mut words = inputs.field_args.clone();
+        words.extend_from_slice(&inputs.extra_args);
+        arguments::check_profile(driver, profile.as_ref(), &words)?;
+    }
     let mut env_keys: BTreeSet<_> = inputs.environment.keys().cloned().collect();
     if instance.config_dir.is_some() {
         env_keys.extend(driver.config_dir_env.clone());
@@ -424,6 +420,14 @@ pub fn resolve(
     })
 }
 
+/// An off switch has the same launch and routing identity as an unset switch.
+fn active_field<'a>(instance: &'a AgentInstanceConfig, key: &str) -> Option<&'a StoredValue> {
+    instance
+        .driver_fields
+        .get(key)
+        .filter(|v| !matches!(v, StoredValue::Plain { value } if value.as_bool() == Some(false)))
+}
+
 /// Unknown saved fields are preserved by storage and never applied. Validate the actual
 /// option/value pair: registration only tried a sample with this profile.
 fn apply_fields(
@@ -433,16 +437,13 @@ fn apply_fields(
     profile: &dyn AgentProfile,
 ) -> Result<(), ResolveError> {
     for field in &driver.fields {
-        let Some(value) = instance.driver_fields.get(&field.key) else {
+        let Some(value) = active_field(instance, &field.key) else {
             continue;
         };
-        if matches!(value,StoredValue::Plain{value} if value.as_bool()==Some(false)) {
+        if !field.transports.contains(&inputs.transport) {
             continue;
         }
         let refused = || ResolveError::Field(field.key.clone());
-        if !field.transports.contains(&inputs.transport) {
-            return Err(refused());
-        }
         match &field.target {
             FieldTarget::Environment { name } => {
                 let value = match value {

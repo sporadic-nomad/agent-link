@@ -382,7 +382,7 @@ impl<'a> Change<'a> {
             let known = model.as_ref().and_then(|it| context.model_efforts.get(it));
             // Effort is the only option.
             instance.model_options.retain(|_, effort| {
-                offers_effort(driver, effort) && known.is_some_and(|it| it.contains(effort))
+                driver.offers_effort(effort) && known.is_some_and(|it| it.contains(effort))
             });
             instance.model = model;
         }
@@ -409,7 +409,7 @@ impl<'a> Change<'a> {
         };
         let model = instance.model.as_ref();
         let known = model.and_then(|it| context.model_efforts.get(it));
-        if !offers_effort(driver, &effort) || known.is_some_and(|it| !it.contains(&effort)) {
+        if !driver.offers_effort(&effort) || known.is_some_and(|it| !it.contains(&effort)) {
             return Err(rejected(id, field, ChangeProblem::UnsupportedEffort));
         }
         instance.model_options.insert(option, effort);
@@ -543,15 +543,9 @@ fn new_value(
 
 /// Models are only for agents that can use one in at least one kind of launch.
 fn check_model_choice(driver: &DriverDescriptor, id: &InstanceId, field: &'static str) -> Result {
-    if driver.transports.values().any(|launch| launch.model) {
+    if driver.offers_model() {
         Ok(())
     } else {
         Err(rejected(id, field, ChangeProblem::NoModelChoice))
     }
-}
-
-/// Whether at least one kind of launch can use this effort.
-fn offers_effort(driver: &DriverDescriptor, effort: &String) -> bool {
-    let mut launches = driver.transports.values();
-    launches.any(|launch| launch.efforts.contains(effort))
 }

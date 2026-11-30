@@ -31,6 +31,9 @@ pub struct LaunchOverrides<'a> {
     pub saved: &'a [LaunchPatch],
     /// Optional final changes for this invocation.
     pub once: Option<&'a LaunchPatch>,
+    /// A premerged `once` patch carried its effort from before its final model choice.
+    /// Ordered, unmerged layers already retain this information and use `false`.
+    pub effort_inherited: bool,
 }
 
 /// A selection change discards even invalid earlier overrides. Only the surviving
@@ -74,7 +77,9 @@ pub(super) fn choices(
     instance: &AgentInstanceConfig,
     layers: &[(&LaunchPatch, bool)],
     status: &LaunchStatus,
+    driver: &DriverDescriptor,
     support: &TransportSupport,
+    effort_inherited: bool,
 ) -> Result<Choices, ResolveError> {
     let base_model = instance.model.as_ref();
     let base_effort = instance.model_options.get(crate::check::EFFORT);
@@ -101,7 +106,7 @@ pub(super) fn choices(
         }
         if let Some(previous) = effort {
             let known = model.and_then(|m| status.model_efforts.get(m));
-            if effort_model != model
+            if (effort_model != model || (once && effort_inherited))
                 && !(support.efforts.contains(previous)
                     && known.is_some_and(|v| v.contains(previous)))
             {
@@ -115,6 +120,16 @@ pub(super) fn choices(
     // Attachment support is off on every transport until the MCP admission checks exist.
     if servers.is_some_and(|ids| !ids.is_empty()) {
         return Err(ResolveError::UnsupportedMcp);
+    }
+    // Instance defaults may also serve a different transport. An explicit overlay
+    // still has to work on the transport the caller actually requested.
+    if instance_model && !support.model && driver.offers_model() {
+        model = None;
+    }
+    if instance_effort
+        && effort.is_some_and(|e| !support.efforts.contains(e) && driver.offers_effort(e))
+    {
+        effort = None;
     }
     let known = model.and_then(|m| status.model_efforts.get(m));
     if let Some(e) = effort {

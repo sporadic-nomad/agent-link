@@ -121,6 +121,18 @@ pub struct DriverDescriptor {
 }
 
 impl DriverDescriptor {
+    /// Whether a model can be saved for at least one transport.
+    pub(crate) fn offers_model(&self) -> bool {
+        self.transports.values().any(|launch| launch.model)
+    }
+
+    /// Whether an effort can be saved for at least one transport.
+    pub(crate) fn offers_effort(&self, effort: &str) -> bool {
+        self.transports
+            .values()
+            .any(|launch| launch.efforts.iter().any(|e| e == effort))
+    }
+
     /// What `transport` supports, or `None` if it isn't available.
     pub fn transport(&self, transport: Transport) -> Option<&TransportSupport> {
         self.transports.get(&transport)

@@ -51,6 +51,7 @@ impl Fixture {
             routing: &["ENDPOINT"],
             login_storage: &["LOGIN"],
             refused: &["--owned"],
+            incompatible_args: Some(("--detail", "--alternate")),
             private_arg_error: Some("--opaque="),
             private_rpc_error: Some("--terminal-only="),
             evidence: EVIDENCE,
@@ -73,7 +74,44 @@ impl Fixture {
                         "detail",
                         "Detail",
                         FieldTarget::argument("--detail"),
-                    )),
+                    ))
+                    .with_field(FieldDescriptor::text(
+                        "number",
+                        "Number",
+                        FieldTarget::argument("-n"),
+                    ))
+                    .with_field(
+                        FieldDescriptor::switch(
+                            "flag",
+                            "Flag",
+                            FieldTarget::argument("--flag-route"),
+                        )
+                        .routing(),
+                    )
+                    .with_field(
+                        FieldDescriptor::switch(
+                            "env_flag",
+                            "Env flag",
+                            FieldTarget::environment("ROUTE_FLAG"),
+                        )
+                        .routing(),
+                    ),
+            )
+            .unwrap();
+        // The RPC transport has neither model nor extra-argument overrides.
+        registry
+            .register(
+                TestProfile {
+                    overrides: agent_link::agent::RpcOverrides::default().with_launcher(true),
+                    listed_efforts: &["deep"],
+                    ..TestProfile::full("asymmetric")
+                }
+                .driver()
+                .with_field(FieldDescriptor::switch(
+                    "local",
+                    "Local",
+                    FieldTarget::argument("--local"),
+                )),
             )
             .unwrap();
         for (name, allows_args) in [("rpc_only", true), ("no_args", false)] {
@@ -122,7 +160,11 @@ impl Fixture {
             &self.settings,
             target,
             transport,
-            LaunchOverrides { saved, once },
+            LaunchOverrides {
+                saved,
+                once,
+                ..Default::default()
+            },
             &self.status,
         )
     }
@@ -422,6 +464,9 @@ fn argument_conflicts_reject_both_the_launch_and_the_edit_without_writing() {
     let mut f = Fixture::new();
     for (agent, args, name) in [
         ("claude", "'private-marker", "quot"),
+        ("claude", "--verbose #'private-marker", "quot"),
+        ("claude", "#archive --model=private-marker", "--model"),
+        ("robot", "-n5", "-n"),
         ("robot", "\"private-marker", "quot"),
         ("claude", "--model=private-marker", "--model"),
         (
@@ -879,6 +924,7 @@ fn an_argument_edit_needs_a_transport_that_can_use_it() {
     for (agent, args, name) in [
         ("no_args", "--some=private-marker", "extra arguments"),
         ("rpc_only", "--", "--"),
+        ("claude", "-- hello", "--"),
     ] {
         f.edit(agent).extra_args = Some(args.into());
         let err = f.get(direct(agent), AppSession, &[], None).unwrap_err();
@@ -899,6 +945,279 @@ fn an_argument_edit_needs_a_transport_that_can_use_it() {
         assert!(!format!("{err:?}{err}").contains(PRIVATE));
         assert_eq!(repo.row(), before);
     }
+}
+
+#[test]
+fn literal_hash_survives_an_edit_and_both_launch_transports() {
+    let f = Fixture::new();
+    let repo = MemoryRepository::with_row(9, serde_json::to_string(&f.settings).unwrap());
+    let store = SettingsStore::new(f.host.clone(), repo);
+    let args = r#"--add-dir /shared #archive --verbose '#a' \#b "c\#d""#;
+    let change = MutationRequest::from_json(json!({"expected_revision":9,"mutation":{
+        "type":"set_instance_extra_args","instance_id":"claude","value":args}}))
+    .unwrap();
+    let saved = store
+        .mutate(
+            change,
+            &MutationContext::new(f.host.drivers(), None, |_| None),
+        )
+        .unwrap();
+    for transport in [AppSession, Terminal] {
+        let r = resolve(
+            &f.host,
+            &saved.settings,
+            direct("claude"),
+            transport,
+            Default::default(),
+            &f.status,
+        )
+        .unwrap();
+        assert_eq!(
+            r.extra_args(),
+            [
+                "--add-dir",
+                "/shared",
+                "#archive",
+                "--verbose",
+                "#a",
+                "#b",
+                r"c\#d"
+            ]
+        );
+    }
+}
+
+#[test]
+fn merged_patch_keeps_inherited_effort_only_with_evidence_for_the_final_model() {
+    let mut f = Fixture::new();
+    f.edit("robot").model = Some("base".into());
+    f.status.entry(id("robot")).or_default().model_efforts = BTreeMap::from([
+        ("verified".into(), vec!["deep".into()]),
+        ("limited".into(), vec!["brisk".into()]),
+    ]);
+    for (model, expected) in [
+        (Some("verified"), Some("deep")),
+        (Some("limited"), None),
+        (Some("unknown"), None),
+        (None, None),
+    ] {
+        let merged = LaunchPatch {
+            model: Some(model.map(String::from)),
+            ..patch(None, Some("deep"))
+        };
+        let r = resolve(
+            &f.host,
+            &f.settings,
+            direct("robot"),
+            AppSession,
+            LaunchOverrides {
+                once: Some(&merged),
+                effort_inherited: true,
+                ..Default::default()
+            },
+            &f.status,
+        )
+        .unwrap();
+        assert_eq!(r.record().model.as_deref(), model.or(Some("base")));
+        assert_eq!(r.record().effort.as_deref(), expected);
+        let original = [patch(Some("earlier"), Some("deep"))];
+        let last = LaunchPatch {
+            model: merged.model.clone(),
+            ..Default::default()
+        };
+        let layered = f
+            .get(direct("robot"), AppSession, &original, Some(&last))
+            .unwrap();
+        assert_eq!(r.launch_key(), layered.launch_key());
+    }
+}
+
+#[test]
+fn pinned_follow_ups_replay_original_selections_after_role_reassignment() {
+    for reset in [false, true] {
+        let mut f = Fixture::new();
+        f.edit("robot").model = Some("base".into());
+        f.edit("robot")
+            .model_options
+            .insert("effort".into(), "brisk".into());
+        let target = LaunchTarget::Role(role());
+        let explicit = LaunchPatch {
+            instance_id: Some(Some(id("robot"))),
+            ..Default::default()
+        };
+        let back = LaunchPatch {
+            instance_id: Some(None),
+            ..Default::default()
+        };
+        let saved = if reset {
+            vec![LaunchPatch {
+                instance_id: explicit.instance_id,
+                ..patch(Some("other"), Some("deep"))
+            }]
+        } else {
+            vec![patch(Some("other"), Some("deep")), explicit]
+        };
+        let changes = LaunchOverrides {
+            saved: &saved,
+            once: reset.then_some(&back),
+            ..Default::default()
+        };
+        let first = resolve(
+            &f.host,
+            &f.settings,
+            target.clone(),
+            AppSession,
+            changes,
+            &f.status,
+        )
+        .unwrap();
+        assert_eq!(first.record().model.as_deref(), Some("base"));
+        assert_eq!(first.record().effort.as_deref(), Some("brisk"));
+        f.settings.roles.insert(role(), id("claude"));
+        let again = resolve_pinned(
+            &f.host,
+            &f.settings,
+            target.clone(),
+            &first.record().instance_id,
+            AppSession,
+            changes,
+            &f.status,
+        )
+        .unwrap();
+        assert_eq!(first.record(), again.record());
+        assert_eq!(first.binding(), again.binding());
+        assert_eq!(first.launch_key(), again.launch_key());
+        if !reset {
+            assert!(matches!(
+                resolve_pinned(
+                    &f.host,
+                    &f.settings,
+                    target,
+                    &id("claude"),
+                    AppSession,
+                    changes,
+                    &f.status
+                ),
+                Err(ResolveError::PinnedInstanceMismatch)
+            ));
+        }
+    }
+}
+
+#[test]
+fn only_active_routing_switches_affect_the_command_and_keys() {
+    for key in ["flag", "env_flag"] {
+        let mut f = Fixture::new();
+        let blank = f.keys("robot");
+        for on in [true, false] {
+            f.edit("robot")
+                .driver_fields
+                .insert(key.into(), StoredValue::plain(on));
+            let r = f.launch("robot");
+            assert_eq!(r.binding().account_key != blank.0, on);
+            assert_eq!(r.launch_key() != blank.1, on);
+            assert_eq!(
+                r.field_args().contains(&"--flag-route".into()),
+                on && key == "flag"
+            );
+            assert_eq!(
+                r.environment().get("ROUTE_FLAG"),
+                (on && key == "env_flag")
+                    .then(|| StoredValue::plain("1"))
+                    .as_ref()
+            );
+        }
+    }
+}
+
+#[test]
+fn combined_field_and_operator_args_obey_the_profile_on_both_transports() {
+    let mut f = Fixture::new();
+    f.edit("robot")
+        .driver_fields
+        .insert("detail".into(), StoredValue::plain(PRIVATE));
+    f.edit("robot").extra_args = Some("--alternate".into());
+    for transport in [Terminal, AppSession] {
+        let err = f.get(direct("robot"), transport, &[], None).unwrap_err();
+        assert!(matches!(
+            err,
+            ResolveError::Arguments(ArgumentProblem::Conflict(_))
+        ));
+        assert!(!format!("{err:?}{err}").contains(PRIVATE));
+    }
+}
+
+#[test]
+fn transport_specific_instance_defaults_apply_only_where_supported() {
+    let mut f = Fixture::new();
+    let i = f.edit("asymmetric");
+    i.model = Some("chosen".into());
+    i.model_options.insert("effort".into(), "deep".into());
+    i.driver_fields
+        .insert("local".into(), StoredValue::plain(true));
+    let terminal = f.get(direct("asymmetric"), Terminal, &[], None).unwrap();
+    assert_eq!(terminal.record().model.as_deref(), Some("chosen"));
+    assert_eq!(terminal.record().effort.as_deref(), Some("deep"));
+    assert_eq!(terminal.field_args(), ["--local"]);
+    let app = f.launch("asymmetric");
+    assert_eq!(app.record().model, None);
+    assert_eq!(app.record().effort, None);
+    assert!(app.field_args().is_empty());
+    assert!(app.preview().chips.is_empty());
+    for (layer, error) in [
+        (patch(Some("chosen"), None), ResolveError::UnsupportedModel),
+        (patch(None, Some("deep")), ResolveError::UnsupportedEffort),
+    ] {
+        assert_eq!(
+            f.get(direct("asymmetric"), AppSession, &[layer], None)
+                .unwrap_err(),
+            error
+        );
+    }
+    f.edit("asymmetric")
+        .model_options
+        .insert("effort".into(), "unavailable".into());
+    for transport in [AppSession, Terminal] {
+        assert_eq!(
+            f.get(direct("asymmetric"), transport, &[], None)
+                .unwrap_err(),
+            ResolveError::UnsupportedEffort
+        );
+    }
+}
+
+#[test]
+fn null_saved_selection_effort_and_servers_inherit() {
+    let f = Fixture::new();
+    let mut chosen = LaunchPatch {
+        instance_id: Some(Some(id("robot"))),
+        mcp_servers: Some(Some(vec![])),
+        ..patch(Some("chosen"), Some("deep"))
+    };
+    let nulls = LaunchPatch {
+        instance_id: Some(None),
+        model: Some(None),
+        effort: Some(None),
+        mcp_servers: Some(None),
+    };
+    let r = f
+        .get(
+            direct("claude"),
+            AppSession,
+            &[chosen.clone(), nulls.clone()],
+            None,
+        )
+        .unwrap();
+    assert_eq!(r.record().instance_id, id("robot"));
+    assert_eq!(r.record().model.as_deref(), Some("chosen"));
+    assert_eq!(r.record().effort.as_deref(), Some("deep"));
+    assert!(r.record().mcp_server_ids.is_empty());
+    chosen.mcp_servers = Some(Some(vec![McpServerId::new("one").unwrap()]));
+    assert_eq!(
+        f.get(direct("claude"), AppSession, &[chosen, nulls], None)
+            .unwrap_err(),
+        ResolveError::UnsupportedMcp
+    );
 }
 
 #[test]
