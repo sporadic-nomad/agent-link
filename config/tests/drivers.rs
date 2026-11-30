@@ -391,6 +391,76 @@ fn a_host_can_turn_off_an_untested_terminal_model() {
 }
 
 #[test]
+fn a_host_can_choose_the_model_that_is_tried() {
+    let driver = || {
+        let profile = TestProfile {
+            needs_provider: true,
+            ..TestProfile::full("robot")
+        };
+        profile.driver().with_efforts(["deep"])
+    };
+    for (driver, works) in [
+        (driver(), false),
+        (driver().with_sample_model("provider/model"), true),
+    ] {
+        let driver = register(driver).unwrap();
+        for transport in BOTH {
+            let support = driver.transport(transport).unwrap();
+            assert_eq!(support.model, works, "{transport:?}");
+            assert_eq!(support.efforts.len(), usize::from(works), "{transport:?}");
+        }
+    }
+}
+
+#[test]
+fn efforts_need_a_model_that_can_be_chosen_alone() {
+    let profile = TestProfile {
+        needs_effort: true,
+        ..TestProfile::full("robot")
+    };
+    let driver = register(profile.driver().with_efforts(["deep"])).unwrap();
+    for transport in BOTH {
+        let support = driver.transport(transport).unwrap();
+        assert!(
+            !support.model && support.efforts.is_empty(),
+            "{transport:?}"
+        );
+    }
+}
+
+#[test]
+fn a_host_can_turn_off_terminals() {
+    let driver = TestProfile::full("robot").driver().without_terminal();
+    let driver = register(driver.with_field(text("key", arg("--key")))).unwrap();
+    assert_eq!(driver.transport(Transport::Terminal), None);
+    assert!(driver.transport(Transport::AppSession).is_some());
+    let transports = driver.fields[0].transports.iter().copied();
+    assert!(transports.eq([Transport::AppSession]));
+}
+
+#[test]
+fn fields_need_a_transport_that_can_apply_them() {
+    let no_transports = || TestProfile::new("robot").driver().without_terminal();
+    assert!(register(no_transports()).unwrap().transports.is_empty());
+    for target in [arg("--key"), env("ROBOT_KEY")] {
+        let result = register(no_transports().with_field(text("key", target)));
+        assert_problem(result, 1, FieldProblem::NoTransport);
+    }
+    // App sessions without extra arguments can still set a variable.
+    let app_only = || {
+        let profile = TestProfile {
+            overrides: RpcOverrides::default().with_launcher(true),
+            ..TestProfile::full("robot")
+        };
+        let driver = profile.driver().without_terminal();
+        driver.with_field(text("name", env("ROBOT_NAME")))
+    };
+    assert!(register(app_only()).is_ok());
+    let result = register(app_only().with_field(text("key", arg("--key"))));
+    assert_problem(result, 2, FieldProblem::NoTransport);
+}
+
+#[test]
 fn host_sign_in_support_comes_from_the_profile() {
     for (command, expected) in [
         (SignInCommand::Fixed(&["login"]), SignInSupport::Command),
@@ -843,24 +913,101 @@ fn a_failed_registration_changes_nothing() {
 }
 
 #[test]
+fn reserved_variables_follow_the_secret_and_routing_rules() {
+    let profile = || TestProfile {
+        keys: &["ROBOT_KEY"],
+        routing: &["ROBOT_URL"],
+        ..TestProfile::full("robot")
+    };
+    // The field changes the same setting as the variables it reserves, so a plain value
+    // could be a key.
+    for name in ["ROBOT_KEY", "robot_key"] {
+        for target in [arg("--token"), env("ROBOT_TOKEN")] {
+            let field = text("token", target).reserving_env([name]);
+            let result = register_fields(profile(), vec![field]);
+            assert_problem(result, 1, FieldProblem::InvalidSecret);
+        }
+        let field = text("token", env("ROBOT_TOKEN")).reserving_env([name]);
+        assert!(register_fields(profile(), vec![field.secret()]).is_ok());
+    }
+    for name in ["ROBOT_URL", "robot_url"] {
+        for target in [arg("--endpoint"), env("ROBOT_ENDPOINT")] {
+            let field = text("endpoint", target).reserving_env(["ROBOT_OTHER", name]);
+            let driver = register_fields(profile(), vec![field]).unwrap();
+            assert!(driver.fields[0].routing, "{name}");
+        }
+    }
+}
+
+#[test]
+fn fields_cannot_move_home_or_be_replaced_by_the_launch() {
+    let profile = || TestProfile {
+        rpc_env: &["ROBOT_RPC"],
+        terminal_env: &["ROBOT_TERMINAL"],
+        terminal_env_defaults: &["ROBOT_DEFAULT"],
+        ..TestProfile::full("robot")
+    };
+    for name in [
+        "HOME",
+        "Home",
+        "USERPROFILE",
+        "APPDATA",
+        "LOCALAPPDATA",
+        "ROBOT_RPC",
+        "ROBOT_TERMINAL",
+        "robot_terminal",
+    ] {
+        let result = register_fields(profile(), vec![text("key", env(name))]);
+        assert_problem(result, 1, FieldProblem::ManagedTarget);
+    }
+    // A configured value wins over a default.
+    assert!(register_fields(profile(), vec![text("key", env("ROBOT_DEFAULT"))]).is_ok());
+}
+
+#[test]
+fn a_blank_switch_counts_as_off() {
+    let driver = with_fields(vec![
+        FieldDescriptor::switch("beta", "Beta", arg("--beta")),
+        text("old", env("ROBOT_OLD")).visible_when("beta", [false]),
+    ])
+    .unwrap();
+    let fields = serde_json::to_value(&driver.fields).unwrap();
+    assert_eq!(fields[0]["default"], json!(false));
+    // Other controls don't get one.
+    assert_eq!(fields[1]["default"], Value::Null);
+}
+
+#[test]
 fn errors_never_repeat_what_the_host_supplied() {
     let private = "private-text";
-    let field = |target| {
-        FieldDescriptor::text(private, private, target)
-            .with_description(private)
-            .with_default(format!("{private}\0"))
-            .visible_when(private, [private])
-    };
-    let errors = [
-        register(TestProfile::new("Private-Text").driver()).unwrap_err(),
-        with_fields(vec![field(env("ROBOT_A"))]).unwrap_err(),
-        with_fields(vec![field(arg(private))]).unwrap_err(),
-        with_fields(vec![field(env(private))]).unwrap_err(),
-    ];
-    for error in errors {
+    let field = |target| FieldDescriptor::text("key", "Label", target);
+    let secret_key = FieldDescriptor::text("Private-Text", "Label", env("ROBOT_A"));
+    // Each field has one thing wrong with it, so each error is a different one.
+    for (field, problem) in [
+        (secret_key, FieldProblem::InvalidKey),
+        (
+            field(env("ROBOT_A")).with_default(format!("{private}\0")),
+            FieldProblem::InvalidDefault,
+        ),
+        (field(arg(private)), FieldProblem::InvalidTarget),
+        (field(env(private)), FieldProblem::InvalidTarget),
+        (
+            field(env("ROBOT_A")).visible_when(private, [private]),
+            FieldProblem::InvalidVisibility,
+        ),
+    ] {
+        let error = with_fields(vec![field]).unwrap_err();
         let shown = format!("{error} {error:?}").to_lowercase();
         assert!(!shown.contains(private), "{shown}");
+        assert_problem(Err(error), 1, problem);
     }
+    let error = register(TestProfile::new("Private-Text").driver()).unwrap_err();
+    assert_eq!(error, DriverError::InvalidId);
+    assert!(
+        !format!("{error} {error:?}")
+            .to_lowercase()
+            .contains(private)
+    );
     let shown = format!("{:?}", DriverRegistry::builtin());
     assert!(shown.contains("claude"), "{shown}");
 }

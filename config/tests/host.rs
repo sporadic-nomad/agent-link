@@ -199,6 +199,29 @@ fn folders_must_be_absolute_and_the_service_named() {
 }
 
 #[test]
+fn folders_must_be_usable_as_saved_text() {
+    let start = |root: PathBuf, secrets| {
+        let config = HostConfig::new(vec![], root, secrets);
+        Host::new(config, DriverRegistry::builtin()).map(|_| ())
+    };
+    let file = |folder| SecretBackendConfig::PlaintextFile { folder };
+    let nul = || folder("a\0b");
+    assert_eq!(start(nul(), keychain()), Err(HostError::AccountsRoot));
+    let result = start(folder("accounts"), file(nul()));
+    assert_eq!(result, Err(HostError::SecretBackend));
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStringExt;
+        let name = std::ffi::OsString::from_vec(vec![b'a', 0xff]);
+        let not_utf8 = || std::env::temp_dir().join(&name);
+        // Account paths are saved as text, but the secrets folder never is.
+        assert_eq!(start(not_utf8(), keychain()), Err(HostError::AccountsRoot));
+        assert_eq!(start(folder("accounts"), file(not_utf8())), Ok(()));
+    }
+}
+
+#[test]
 fn ids_are_checked_when_made_and_when_read() {
     let longest = "a".repeat(64);
     for good in ["a", "writer", "my-role_2", longest.as_str()] {

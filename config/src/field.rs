@@ -102,7 +102,7 @@ impl FieldTarget {
 }
 
 /// Shows a field only while another one has one of these values. A blank field counts as
-/// having its default, if there is one.
+/// having its default, if there is one, so a blank switch counts as off.
 ///
 /// **This only affects the form.** Saved values are always used, so a field that has one
 /// must stay visible, and then it can be cleared.
@@ -135,20 +135,23 @@ pub struct FieldDescriptor {
     /// Where its value goes.
     pub target: FieldTarget,
     /// What the agent itself does while the field is blank. **It's only shown, never used
-    /// in a launch.** A secret can't have one, and a switch can only have `false`.
+    /// in a launch.** A secret can't have one. A switch's is always `false`, and
+    /// registration sets it if it's missing.
     pub default: Option<Value>,
     /// When to show it. `None` means always.
     pub visible_when: Option<VisibilityRule>,
     /// Whether its value is kept in the secret store and never returned.
     pub secret: bool,
     /// Whether it chooses where requests go, or as whom, so changing it needs a new
-    /// conversation. Registration also sets this if the profile lists the variable in
-    /// [`routing_env`](AgentProfile::routing_env).
+    /// conversation. Registration also sets this if the profile lists the target or a
+    /// reserved variable in [`routing_env`](AgentProfile::routing_env).
     pub routing: bool,
-    /// Other variables that change the same setting.
+    /// Other variables that change the same setting. If one of them can hold a key
+    /// ([`api_key_env`](AgentProfile::api_key_env)), the field must be a secret.
     pub reserved_env: Vec<String>,
-    /// The launches that can apply it. Registration sets this: an argument needs a
-    /// transport with [extra arguments](TransportSupport::extra_args).
+    /// The launches that can apply it. Registration sets this, and refuses a field that
+    /// none can apply. An argument needs a transport with
+    /// [extra arguments](TransportSupport::extra_args).
     pub transports: BTreeSet<Transport>,
 }
 
@@ -301,7 +304,11 @@ impl FieldDescriptor {
     }
 
     /// Checks everything that doesn't depend on the other fields.
-    fn check(&self, profile: &dyn AgentProfile) -> Result<(), FieldProblem> {
+    fn check(
+        &self,
+        profile: &dyn AgentProfile,
+        launch_env: &BTreeSet<String>,
+    ) -> Result<(), FieldProblem> {
         if !is_id(&self.key) {
             return Err(FieldProblem::InvalidKey);
         }
@@ -321,7 +328,7 @@ impl FieldDescriptor {
         if !valid_default {
             return Err(FieldProblem::InvalidDefault);
         }
-        self.check_target(profile)
+        self.check_target(profile, launch_env)
     }
 
     fn has_valid_control(&self) -> bool {
@@ -343,18 +350,24 @@ impl FieldDescriptor {
     }
 
     fn has_valid_secrecy(&self, profile: &dyn AgentProfile) -> bool {
+        // A field changes the same setting as the variables it reserves.
+        let sets_a_key = |name| lists(profile.api_key_env(), name);
+        if !self.secret && self.env_names().any(sets_a_key) {
+            return false;
+        }
         match (&self.control, &self.target) {
             (FieldControl::Password, _) if !self.secret => false,
             (FieldControl::Select { .. } | FieldControl::Switch, _) if self.secret => false,
             (_, FieldTarget::Argument { .. }) => !self.secret,
-            (_, FieldTarget::Environment { name }) if !self.secret => {
-                !lists(profile.api_key_env(), name)
-            }
-            (_, FieldTarget::Environment { .. }) => self.default.is_none(),
+            (_, FieldTarget::Environment { .. }) => !self.secret || self.default.is_none(),
         }
     }
 
-    fn check_target(&self, profile: &dyn AgentProfile) -> Result<(), FieldProblem> {
+    fn check_target(
+        &self,
+        profile: &dyn AgentProfile,
+        launch_env: &BTreeSet<String>,
+    ) -> Result<(), FieldProblem> {
         if self.env_names().any(|name| check_name(name).is_err()) {
             return Err(FieldProblem::InvalidTarget);
         }
@@ -382,7 +395,10 @@ impl FieldDescriptor {
                 }
             }
             FieldTarget::Environment { name } => {
-                !name.eq_ignore_ascii_case("PATH")
+                // A launch's own variables replace the host's, so the value would be lost.
+                let launch_env: Vec<_> = launch_env.iter().map(String::as_str).collect();
+                !lists(MANAGED_ENV, name)
+                    && !lists(&launch_env, name)
                     && !lists(profile.config_dir_env().as_slice(), name)
                     && !lists(profile.login_storage_env(), name)
                     && profile.check_user_env(name).is_ok()
@@ -432,8 +448,8 @@ pub enum FieldProblem {
     /// The option isn't valid, or a shell can't keep one of the variables.
     #[error("its argument or one of its variables isn't valid")]
     InvalidTarget,
-    /// The profile refuses the target, or the app manages it, such as `PATH`, the config
-    /// folder and where logins are kept.
+    /// The profile refuses the target, the launch always sets it, or the app manages it,
+    /// such as `PATH`, the home folder, the config folder and where logins are kept.
     #[error("the app manages its argument or variable")]
     ManagedTarget,
     /// An earlier field has this key.
@@ -443,6 +459,9 @@ pub enum FieldProblem {
     /// doesn't matter in variable names, because Windows ignores it.
     #[error("its argument or one of its variables is already used")]
     DuplicateTarget,
+    /// No available transport can apply it.
+    #[error("no available transport can apply it")]
+    NoTransport,
     /// The other field is missing, has no fixed values or can't have one of these. Or there
     /// are no values, one is repeated, or the rules form a loop.
     #[error("its visibility rule isn't valid")]
@@ -450,17 +469,19 @@ pub enum FieldProblem {
 }
 
 /// Checks a driver's fields, then sets what its profile and transports decide. An error
-/// comes with the field's index.
+/// comes with the field's index. `launch_env` has the variables that launches always set.
 pub(crate) fn prepare(
     profile: &dyn AgentProfile,
     transports: &BTreeMap<Transport, TransportSupport>,
+    launch_env: &BTreeSet<String>,
     fields: &mut [FieldDescriptor],
 ) -> Result<(), (usize, FieldProblem)> {
     let mut keys = BTreeSet::new();
     let mut options = BTreeSet::new();
     let mut names = BTreeSet::new();
     for (at, field) in fields.iter().enumerate() {
-        field.check(profile).map_err(|problem| (at, problem))?;
+        let checked = field.check(profile, launch_env);
+        checked.map_err(|problem| (at, problem))?;
         if !keys.insert(&field.key) {
             return Err((at, FieldProblem::DuplicateKey));
         }
@@ -476,22 +497,29 @@ pub(crate) fn prepare(
     if let Some(at) = (0..fields.len()).find(|at| !has_valid_visibility(fields, *at)) {
         return Err((at, FieldProblem::InvalidVisibility));
     }
-    for field in fields {
-        let is_argument = match &field.target {
-            FieldTarget::Argument { .. } => true,
-            FieldTarget::Environment { name } => {
-                field.routing |= lists(profile.routing_env(), name);
-                false
-            }
-        };
+    for (at, field) in fields.iter_mut().enumerate() {
+        let sets_routing = |name| lists(profile.routing_env(), name);
+        let is_routing = field.env_names().any(sets_routing);
+        field.routing |= is_routing;
+        if field.control == FieldControl::Switch {
+            field.default = Some(Value::Bool(false));
+        }
+        let is_argument = matches!(field.target, FieldTarget::Argument { .. });
         field.transports = transports
             .iter()
             .filter(|(_, support)| support.extra_args || !is_argument)
             .map(|(transport, _)| *transport)
             .collect();
+        if field.transports.is_empty() {
+            return Err((at, FieldProblem::NoTransport));
+        }
     }
     Ok(())
 }
+
+/// Variables that no field can set. Every launch uses one exact `PATH`, and moving the home
+/// or app data folders can move logins. Built-in profiles refuse those folders too.
+const MANAGED_ENV: &[&str] = &["PATH", "HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA"];
 
 /// Checks one field's rule, and that following the rules from there reaches an end.
 fn has_valid_visibility(fields: &[FieldDescriptor], at: usize) -> bool {

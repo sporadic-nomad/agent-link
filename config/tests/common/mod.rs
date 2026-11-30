@@ -1,11 +1,12 @@
 //! A host profile whose facts each test chooses. Nothing here starts a process.
 #![allow(dead_code, reason = "each test target uses only some of these helpers")]
 
+use std::path::Path;
 use std::sync::Arc;
 
 use agent_link::agent::{
-    AgentProfile, Dialog, ModelChoice, RpcLaunch, RpcLaunchOptions, RpcOverrides,
-    SeparationEvidence, SignInCommand,
+    AgentProfile, Dialog, LaunchPlan, ModelChoice, Permissions, RpcLaunch, RpcLaunchOptions,
+    RpcOverrides, SeparationEvidence, ShellKind, SignInCommand, TrustPolicy,
 };
 use agent_link::{Error, Result};
 use agent_link_config::Driver;
@@ -19,6 +20,10 @@ pub struct TestProfile {
     pub overrides: RpcOverrides,
     /// Whether terminal launches can choose a model.
     pub terminal_model: bool,
+    /// Whether both kinds of launch refuse a model without a `/`.
+    pub needs_provider: bool,
+    /// Whether both kinds of launch refuse a model without an effort.
+    pub needs_effort: bool,
     /// The efforts that both kinds of launch accept.
     pub efforts: &'static [&'static str],
     pub config_dir: Option<&'static str>,
@@ -29,6 +34,12 @@ pub struct TestProfile {
     pub evidence: &'static [SeparationEvidence],
     /// Refused by `check_user_args` and `check_user_env`.
     pub refused: &'static [&'static str],
+    /// Variables that its RPC launches always set.
+    pub rpc_env: &'static [&'static str],
+    /// Variables that its terminal launches always set.
+    pub terminal_env: &'static [&'static str],
+    /// Variables that its terminal launches set only if the host doesn't.
+    pub terminal_env_defaults: &'static [&'static str],
 }
 
 impl TestProfile {
@@ -57,7 +68,13 @@ impl TestProfile {
         Driver::new(Arc::new(self))
     }
 
-    fn check_effort(&self, choice: &ModelChoice) -> Result<()> {
+    fn check_choice(&self, choice: &ModelChoice) -> Result<()> {
+        if self.needs_provider && !choice.model.contains('/') {
+            return Err(Error::InvalidInput("the model needs a provider".into()));
+        }
+        if self.needs_effort && choice.effort.is_none() {
+            return Err(Error::InvalidInput("the model needs an effort".into()));
+        }
         match &choice.effort {
             Some(effort) if !self.efforts.contains(&effort.as_str()) => {
                 Err(Error::Unsupported("that effort".into()))
@@ -87,11 +104,18 @@ impl AgentProfile for TestProfile {
         false
     }
 
+    fn launch(&self, _: &Permissions, _: &TrustPolicy, _: &Path, _: ShellKind) -> LaunchPlan {
+        let mut plan = LaunchPlan::new(self.id.as_str());
+        plan.env = pairs(self.terminal_env);
+        plan.env_defaults = pairs(self.terminal_env_defaults);
+        plan
+    }
+
     fn model_args(&self, choice: &ModelChoice, _: &[String]) -> Result<Vec<String>> {
         if !self.terminal_model {
             return Err(Error::Unsupported("a terminal model".into()));
         }
-        self.check_effort(choice)?;
+        self.check_choice(choice)?;
         Ok(vec!["--model".into(), choice.model.clone()])
     }
 
@@ -136,8 +160,17 @@ impl AgentProfile for TestProfile {
             return Err(Error::Unsupported("RPC launches".into()));
         }
         if let Some(choice) = &options.model {
-            self.check_effort(choice)?;
+            self.check_choice(choice)?;
         }
-        Ok(RpcLaunch::new(&self.id, &["--rpc"]))
+        let mut launch = RpcLaunch::new(&self.id, &["--rpc"]);
+        launch.env = pairs(self.rpc_env);
+        Ok(launch)
     }
+}
+
+fn pairs(names: &[&str]) -> Vec<(String, String)> {
+    names
+        .iter()
+        .map(|name| (name.to_string(), "value".into()))
+        .collect()
 }

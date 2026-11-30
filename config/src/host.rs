@@ -65,7 +65,7 @@ pub enum SecretBackendConfig {
     },
     /// Unencrypted files that only this user can read.
     PlaintextFile {
-        /// Their folder, as an absolute path.
+        /// Their folder, as an absolute path without NUL characters.
         folder: PathBuf,
     },
 }
@@ -76,7 +76,9 @@ impl SecretBackendConfig {
             Self::OsKeychain { service } => {
                 !service.trim().is_empty() && !service.chars().any(char::is_control)
             }
-            Self::PlaintextFile { folder } => folder.is_absolute(),
+            Self::PlaintextFile { folder } => {
+                folder.is_absolute() && !folder.as_os_str().as_encoded_bytes().contains(&0)
+            }
         }
     }
 }
@@ -98,8 +100,9 @@ impl fmt::Debug for SecretBackendConfig {
 pub struct HostConfig {
     /// The roles, in the order to show them.
     pub roles: Vec<RoleDescriptor>,
-    /// The folder for extra accounts' own folders, as an absolute path. A relative one
-    /// would depend on where the app was started, so an account could lose its login.
+    /// The folder for extra accounts' own folders, as an absolute path in UTF-8 without NUL
+    /// characters. Account paths are saved as exact text. A relative one would depend on
+    /// where the app was started, so an account could lose its login.
     pub accounts_root: PathBuf,
     /// Where secrets are kept.
     pub secret_backend: SecretBackendConfig,
@@ -144,7 +147,9 @@ impl Host {
     /// Checks `config` against `drivers`. Register the host's own drivers first. This
     /// reads and creates no files.
     pub fn new(config: HostConfig, drivers: DriverRegistry) -> Result<Self, HostError> {
-        if !config.accounts_root.is_absolute() {
+        let root = &config.accounts_root;
+        let is_text = root.to_str().is_some_and(|text| !text.contains('\0'));
+        if !root.is_absolute() || !is_text {
             return Err(HostError::AccountsRoot);
         }
         if !config.secret_backend.is_valid() {
@@ -266,10 +271,14 @@ pub enum HostError {
         /// The instance.
         instance: InstanceId,
     },
-    /// The accounts folder isn't an absolute path.
-    #[error("the accounts folder must be an absolute path")]
+    /// The accounts folder isn't an absolute path in UTF-8, or contains NUL.
+    #[error("the accounts folder must be an absolute path in UTF-8, without NUL")]
     AccountsRoot,
-    /// The keychain service name isn't valid, or the secrets folder isn't an absolute path.
-    #[error("the secret store needs a valid service name, or a folder with an absolute path")]
+    /// The keychain service name isn't valid, or the secrets folder isn't an absolute path
+    /// without NUL.
+    #[error(
+        "the secret store needs a valid service name, or a folder with an absolute path \
+         without NUL"
+    )]
     SecretBackend,
 }

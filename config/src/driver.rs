@@ -1,7 +1,7 @@
 //! What each agent supports. Everything that a profile knows comes from the profile, and
 //! [`Driver`] adds only what it can't say.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::path::Path;
 use std::sync::Arc;
@@ -63,6 +63,11 @@ pub enum Transport {
 
 /// What launches on one transport can apply. **Offer nothing else there**, even if a model
 /// lookup lists it. Hosts can always choose the program.
+///
+/// **Accepting a choice may not be enough.** For example, the model and effort in a Codex
+/// app session launch apply only to new threads. A resumed thread keeps its saved ones
+/// (0.172.0), so the host must also send them in its thread parameters, which hasn't been
+/// tested live.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[non_exhaustive]
 pub struct TransportSupport {
@@ -71,7 +76,10 @@ pub struct TransportSupport {
     /// The efforts that can be chosen with a model, in the order they were listed. The
     /// model itself may support fewer.
     pub efforts: Vec<String>,
-    /// Whether the operator's extra arguments can be added.
+    /// Whether the operator's extra arguments can be added. Terminals always allow them.
+    /// App sessions need
+    /// [`RpcOverrides::extra_args`](agent_link::agent::RpcOverrides::extra_args).
+    /// Registration tries no extra arguments, so check the real ones before each launch.
     pub extra_args: bool,
     /// Whether MCP servers can be attached. Always `false` for now.
     pub mcp: bool,
@@ -125,12 +133,15 @@ impl DriverDescriptor {
 }
 
 /// An agent to [register](DriverRegistry::register): its profile, and what the profile
-/// can't say. By default, it has no fields, offers no efforts and is marked as tested.
+/// can't say. By default, it has no fields, offers no efforts, has a terminal and is marked
+/// as tested.
 #[derive(Clone)]
 pub struct Driver {
     profile: Arc<dyn AgentProfile>,
     fields: Vec<FieldDescriptor>,
     efforts: Vec<String>,
+    sample_model: String,
+    terminal: bool,
     terminal_model: bool,
     untested: bool,
 }
@@ -142,6 +153,8 @@ impl Driver {
             profile,
             fields: Vec::new(),
             efforts: Vec::new(),
+            sample_model: "model".into(),
+            terminal: true,
             terminal_model: true,
             untested: false,
         }
@@ -165,6 +178,23 @@ impl Driver {
                 self.efforts.push(effort);
             }
         }
+        self
+    }
+
+    /// Sets the model name that registration tries, to find out whether launches accept a
+    /// model and each effort. Use this if the profile refuses the default, `model`, for
+    /// example because it needs `provider/model`. Nothing is started.
+    #[must_use]
+    pub fn with_sample_model(mut self, model: impl Into<String>) -> Self {
+        self.sample_model = model.into();
+        self
+    }
+
+    /// Doesn't offer terminals, for an agent that only runs over stdio. A profile's default
+    /// [`launch`](AgentProfile::launch) always works, so it can't say this itself.
+    #[must_use]
+    pub fn without_terminal(mut self) -> Self {
+        self.terminal = false;
         self
     }
 
@@ -210,60 +240,69 @@ impl Driver {
                 )
                 .with_description("Leave blank to use Cursor's own sign-in."),
             ),
-            // `-m` is only declared, from 1.18.21's help. Nothing covers 2.x.
+            // The profile's `-m` comes from 1.18.21's help. In 2.4.2's help, only the `mini`
+            // and `run` subcommands have it, and terminals use neither.
             "opencode" => driver.without_terminal_model(),
             _ => driver,
         }
     }
 
     /// Asks the same builders that make real launches, with full access. They start nothing.
-    fn transports(&self) -> BTreeMap<Transport, TransportSupport> {
+    /// Also returns every variable that those launches always set, whatever the host sets.
+    fn transports(&self) -> (BTreeMap<Transport, TransportSupport>, BTreeSet<String>) {
         let profile = &*self.profile;
         let overrides = profile.rpc_overrides();
         let app_session = |model: Option<ModelChoice>| {
             // Launches always choose the program, so this needs `overrides.launcher`.
             let mut options = RpcLaunchOptions::default().with_launcher_override("program");
             options.model = model;
-            RpcLaunch::for_profile(profile, &options).is_ok()
+            let launch = RpcLaunch::for_profile(profile, &options).ok()?;
+            Some(launch.env)
         };
         let terminal = |model: Option<ModelChoice>| {
-            if model.is_some() && !self.terminal_model {
-                return false;
+            if !self.terminal || (model.is_some() && !self.terminal_model) {
+                return None;
             }
-            let builder = DirectLaunchBuilder::new(profile, Path::new("."));
-            match model {
-                Some(model) => builder.with_model(model).build().is_ok(),
-                None => builder.build().is_ok(),
+            let mut builder = DirectLaunchBuilder::new(profile, Path::new("."));
+            if let Some(model) = model {
+                builder = builder.with_model(model);
             }
+            Some(builder.build().ok()?.env)
         };
-        let app_session = self.support(app_session, overrides.extra_args);
-        let terminal = self.support(terminal, true);
-        [
+        let mut launch_env = BTreeSet::new();
+        let app_session = self.support(app_session, overrides.extra_args, &mut launch_env);
+        let terminal = self.support(terminal, true, &mut launch_env);
+        let transports = [
             (Transport::AppSession, app_session),
             (Transport::Terminal, terminal),
         ]
         .into_iter()
         .filter_map(|(transport, support)| Some((transport, support?)))
-        .collect()
+        .collect();
+        (transports, launch_env)
     }
 
-    /// `builds` says whether a launch with this model and effort can be built.
+    /// `build` returns the variables that a launch with this model and effort always sets,
+    /// or `None` if it can't be built. Their names are added to `launch_env`.
     fn support(
         &self,
-        builds: impl Fn(Option<ModelChoice>) -> bool,
+        build: impl Fn(Option<ModelChoice>) -> Option<Vec<(String, String)>>,
         extra_args: bool,
+        launch_env: &mut BTreeSet<String>,
     ) -> Option<TransportSupport> {
+        let mut builds = |model| {
+            let env = build(model);
+            let built = env.is_some();
+            launch_env.extend(env.into_iter().flatten().map(|(name, _)| name));
+            built
+        };
         if !builds(None) {
             return None;
         }
-        let choice = || ModelChoice::new("model");
-        let accepts = |effort: &&String| builds(Some(choice().with_effort(*effort)));
+        let choice = || ModelChoice::new(&self.sample_model);
         let model = builds(Some(choice()));
-        let efforts = if model {
-            self.efforts.iter().filter(accepts).cloned().collect()
-        } else {
-            Vec::new()
-        };
+        let mut efforts = self.efforts.clone();
+        efforts.retain(|effort| model && builds(Some(choice().with_effort(effort))));
         Some(TransportSupport {
             model,
             efforts,
@@ -278,15 +317,15 @@ impl Driver {
         if !is_id(id) || id.len() > MAX_DRIVER_ID {
             return Err(DriverError::InvalidId);
         }
-        let transports = self.transports();
+        let (transports, launch_env) = self.transports();
         let mut fields = self.fields.clone();
-        field::prepare(profile, &transports, &mut fields).map_err(|(at, problem)| {
-            DriverError::Field {
+        field::prepare(profile, &transports, &launch_env, &mut fields).map_err(
+            |(at, problem)| DriverError::Field {
                 driver: id.to_owned(),
                 position: at + 1,
                 problem,
-            }
-        })?;
+            },
+        )?;
         let launchers = match profile.launchers() {
             [] => vec![id.to_owned()],
             launchers => launchers.iter().map(ToString::to_string).collect(),
