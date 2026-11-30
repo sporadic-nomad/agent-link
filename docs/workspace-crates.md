@@ -12,7 +12,7 @@ They are excluded from the published `agent-link` package on crates.io and do no
 
 ## `agent-link-config` (`config/`)
 
-Agent settings for a host application. For now, it describes agents and checks the host's configuration. It doesn't load, save or launch anything, and starts no processes.
+Agent settings for a host application. For now, it describes agents, checks the host's configuration, and loads the saved settings. It can't change them, keep secrets or launch anything yet, and it starts no processes.
 
 ```toml
 [dependencies]
@@ -61,6 +61,48 @@ A `FieldDescriptor` is text (any text, or a whole number in a range), a password
 `Host::new` takes a `HostConfig` and the registry. **The host chooses its roles, accounts folder and secret store. The crate has no defaults for them.** A role's default is a built-in instance, or it follows another role.
 
 It refuses duplicate roles, blank labels, missing roles and instances, loops, defaults that can't run app sessions, relative folders, folders with NUL in their path, and blank service names or ones with control characters. The accounts folder's path must also be UTF-8, because account paths are saved as exact text. It reads no files. Errors contain only valid IDs, and `Debug` output hides paths and the service name.
+
+### Saved Settings
+
+All settings are one JSON document (`AgentSettings`) in one row, next to its revision. **The host stores the row** by implementing `SettingsRepository`, and never reads the JSON. Each write is one transaction that checks the revision, so engines that share the row can't overwrite each other's changes. `SettingsStore::load` reads it. Repository calls can block.
+
+| The row | What a load does |
+| --- | --- |
+| There isn't one | Saves the defaults as revision 1. Each driver gets a built-in instance, with the driver's ID, and no role is assigned |
+| It's from this release | Only reads it |
+| It's from an older release | Applies each upgrade step in order, checks the result, and saves it once. If it isn't valid, the settings are locked. There are no steps yet |
+| It isn't JSON, isn't valid, or is from a newer release | Returns `LockedSettings`: the schema version if it can be read, the revision and the reason. **Nothing is saved, so don't change secrets or launch agents either** |
+| It can't be read | Returns an error. **It's never treated as a first start** |
+
+- **If another engine saves first,** its row is read instead. After three conflicts in one load and one more read, it's `LoadError::Contended`.
+- **If nobody knows whether a save worked,** the row is read once more. The save is never sent again. If the row still needs it, the result is `LoadError::UnknownResult`. Return `CommitOutcome::Unknown` for this. A `RepositoryError` after a write means that nothing was saved.
+- **Nothing is lost.** Settings for unknown drivers and fields are kept, and `AgentInstanceConfig::driver` returns `None` for an unknown driver, so that instance is unavailable. A document is locked if saving it would change it, for example because a key is repeated or a field is missing or unknown. Only fields in `driver_fields` can be unknown. Numbers are kept as 64-bit integers or floats, so others are rounded.
+- **A newly registered driver** gets its built-in instance when the settings are loaded. It's saved with the next change, or never if nothing changes. If that puts the document over a limit, the settings still load, but a change can't be saved until the document fits again.
+- **Roles:** use `AgentSettings::instance_for`. It returns the assigned instance or the host's default. A role that follows another one uses its current instance. Saved roles that the host doesn't have are kept.
+- **Secrets:** a `StoredValue` is either a plain value or a `SecretRef`, so a secret entry has no place for its value. Each reference has the secret's ID and its store. Nothing reads or writes secrets yet.
+- **MCP servers** can be in the document, but nothing uses them yet. Only the document's own rules apply to them, not `agent-link`'s limits.
+
+`AgentSettings::check` has the rules for the whole document, and every load, upgrade and save uses them. The limits include their exact value:
+
+| What | Rule |
+| --- | --- |
+| Document | Up to 1 MiB of JSON, 100 instances and 64 MCP servers |
+| Any text | Up to 32 KiB, without NUL. In a driver's field, other JSON is measured without spaces. Only variable and header values, arguments for MCP servers, and text in unknown fields can be blank |
+| IDs | Roles, instances, MCP servers, secrets and field keys match `^[a-z][a-z0-9_-]{0,63}$`. Driver IDs can have up to 47 characters |
+| Instance | Its ID is its driver's, or an extra account's: its driver's ID, `_` and 16 lowercase hex digits. An account can't have a registered driver's ID |
+| Program | One executable name without spaces, or an absolute path. Spaces in a path are part of it, because launches never split it |
+| Config folder | An absolute path that isn't a root. Extra accounts need one, and two instances of one driver can't have the same one. Files aren't checked |
+| Color | `#` and six hex digits |
+| Models | `effort` is the only option, and it needs a model. Custom models can't be repeated |
+| Variables | Up to 100 for each instance. Names match `^[A-Za-z_][A-Za-z0-9_]*$` and can't be repeated. An instance can't set its driver's config folder variable. **Only Windows ignores case in names.** Values are text or secrets |
+| Driver fields | A known field needs a value that it accepts, or a secret if it's a secret field. Unknown fields can have any JSON or a secret |
+| Roles | The instance must be in the document, and a known driver must run app sessions. This includes roles that the host doesn't have |
+| MCP | Variables follow the rules above, without a limit for each server. Header names and values are one line. An instance can only turn off a server that exists |
+
+**These rules also lock saved settings.** Any change to the saved format, or a stricter rule, needs a new schema version and an upgrade step. That includes a driver's own rules, such as the range of a number, its config folder variable, or no longer running app sessions. Two kinds of check never lock settings:
+
+- **Names that shells can't keep** (`final_env::check_name`) are for changes only, because that list can grow.
+- **Conflicts with a driver's arguments and other variables** (`check_user_args`, `check_user_env`, and a field's target or reserved variables) are for launches.
 
 Test command:
 ```sh

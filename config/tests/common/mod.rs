@@ -1,5 +1,8 @@
-//! A host profile whose facts each test chooses. Nothing here starts a process.
+//! A host profile whose facts each test chooses, and a settings row in memory. Nothing here
+//! starts a process.
 #![allow(dead_code, reason = "each test target uses only some of these helpers")]
+
+pub mod repository;
 
 use std::path::Path;
 use std::sync::Arc;

@@ -1,7 +1,8 @@
 //! Agent settings for applications built on [`agent_link`].
 //!
-//! For now, this crate describes agents and checks the host's configuration. It doesn't
-//! load, save or launch anything, and starts no processes.
+//! For now, this crate describes agents, checks the host's configuration, and loads the
+//! saved settings. It can't change them, keep secrets or launch anything yet, and it starts
+//! no processes.
 //!
 //! - [`DriverRegistry`] describes each agent: what it supports on each [`Transport`], how to
 //!   sign in, whether extra accounts are possible, and its own form fields
@@ -11,8 +12,14 @@
 //! - [`Host`] checks an application's [roles](RoleDescriptor), accounts folder and secret
 //!   store before anything uses them. **The application chooses all of these.** This crate
 //!   has no roles of its own.
+//! - [`SettingsStore`] loads [`AgentSettings`] from the host's [`SettingsRepository`],
+//!   which several engines can share. It saves the defaults on a first start, and upgrades
+//!   settings from older releases. **Settings that are damaged, or from a newer release, are
+//!   [locked](LockedSettings) and never replaced.** Every load, upgrade and save follows the
+//!   same [rules](AgentSettings::check).
 //!
-//! Errors never repeat labels, paths, values or invalid IDs.
+//! Errors never repeat labels, paths, values or invalid IDs, and `Debug` output hides saved
+//! values.
 //!
 //! ```
 //! use agent_link_config::{
@@ -52,10 +59,20 @@
 #[doc = include_str!("../README.md")]
 struct Readme;
 
+mod check;
 mod driver;
 mod field;
 mod host;
 mod id;
+mod instance;
+mod repository;
+mod settings;
+mod store;
+
+pub use check::{
+    InvalidSettings, MAX_DOCUMENT_BYTES, MAX_ENVIRONMENT, MAX_INSTANCES, MAX_MCP_SERVERS,
+    MAX_VALUE_BYTES, SettingsPlace, SettingsProblem,
+};
 
 pub use driver::{
     Driver, DriverDescriptor, DriverError, DriverRegistry, Platform, SignInSupport, Transport,
@@ -66,4 +83,12 @@ pub use field::{
     VisibilityRule,
 };
 pub use host::{Host, HostConfig, HostError, RoleDefault, RoleDescriptor, SecretBackendConfig};
-pub use id::{InstanceId, InvalidId, MAX_DRIVER_ID, RoleId};
+pub use id::{InstanceId, InvalidId, MAX_DRIVER_ID, McpServerId, RoleId, SecretId};
+pub use instance::{AgentInstanceConfig, NamedValue, SecretBackendKind, SecretRef, StoredValue};
+pub use repository::{
+    CommitOutcome, RepositoryError, SettingsCommit, SettingsRepository, StoredSettings,
+};
+pub use settings::{AgentSettings, McpServerConfig, McpTransport, SCHEMA_VERSION};
+pub use store::{
+    LoadError, LoadedSettings, LockReason, LockedSettings, SettingsStore, UpgradeStep,
+};

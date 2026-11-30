@@ -2,8 +2,8 @@
 
 Agent settings for applications built on
 [`agent-link`](https://github.com/sporadic-nomad/agent-link). **For now, this crate
-describes agents and checks the host's configuration.** It doesn't load, save or launch
-anything, and starts no processes.
+describes agents, checks the host's configuration, and loads the saved settings.** It
+can't change them, keep secrets or launch anything yet, and it starts no processes.
 
 - **`DriverRegistry`** describes the six built-in agents and any that the host adds: what
   each one supports in app sessions and terminals, how to sign in, whether extra accounts
@@ -11,6 +11,10 @@ anything, and starts no processes.
   knowing the agent. Most of it comes from the agent's `agent-link` profile.
 - **`Host`** checks the application's roles, accounts folder and secret store at startup.
   The application chooses all of them, and this crate has no roles of its own.
+- **`SettingsStore`** loads the settings from the application's own storage, which
+  implements `SettingsRepository`. It saves the defaults on a first start, and upgrades
+  settings from older releases. Settings that are damaged, or from a newer release, are
+  locked and never replaced.
 
 ```rust
 use agent_link_config::{DriverRegistry, Transport};
@@ -24,7 +28,7 @@ assert_eq!(claude.fields[0].key, "auto_compact_window");
 
 To add an agent, implement `agent_link::agent::AgentProfile` for it. Then register a
 `Driver` with any `FieldDescriptor`s it needs. Errors never repeat the host's labels,
-paths, values or invalid IDs.
+paths, values or invalid IDs, and `Debug` output hides saved values.
 
 The crate needs Rust 1.85 and uses only `agent-link`'s `agent` feature. **It can't be
 published until an `agent-link` release has the APIs it uses**, so use a path or Git

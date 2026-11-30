@@ -44,7 +44,7 @@ Pick the smallest layer that fits how you talk to the agent:
 | Async streams, awaitable tickets & async teardown | `async_api::EventStream`, `kill_async` | `tokio` | [Async & Presentation](async-and-presentation.md#async-integration-tokio-feature) |
 | Multi-viewer raw PTY fanout with slow-viewer drops | `observers::ObserverHub` | `observers` | [Async & Presentation](async-and-presentation.md#pty-observer-fanout-observers-feature) |
 | Bounded transcript presentation projection | `transcript::Projector` | `transcript` | [Async & Presentation](async-and-presentation.md#transcript-projection-transcript-feature) |
-| Agent descriptions and form fields for a settings UI, and host roles | `agent-link-config` | separate package | [Workspace Crates](workspace-crates.md#agent-link-config-config) |
+| Agent descriptions and form fields for a settings UI, host roles, and saved settings | `agent-link-config` | separate package | [Workspace Crates](workspace-crates.md#agent-link-config-config) |
 | Durable SQLite worker supervision, Unix daemon, HTTP/SSE | Workspace sibling crates | separate packages | [Workspace Crates](workspace-crates.md) |
 
 ---

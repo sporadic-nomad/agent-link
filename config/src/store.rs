@@ -1,0 +1,343 @@
+//! Loads the settings document, and also creates, upgrades or locks it.
+
+use std::collections::BTreeSet;
+use std::fmt;
+use std::sync::Arc;
+
+use serde::Deserialize;
+use serde::de::{Deserializer, Error as _, IgnoredAny, MapAccess, SeqAccess, Visitor};
+use serde_json::{Map, Value};
+
+use crate::check::{self, InvalidSettings, MAX_DOCUMENT_BYTES};
+use crate::host::Host;
+use crate::repository::{
+    CommitOutcome, RepositoryError, SettingsCommit, SettingsRepository, StoredSettings,
+};
+use crate::settings::AgentSettings;
+
+/// Changes a document from one schema version to the next, except for `schema_version`,
+/// which is set afterwards. If something isn't as expected, leave it. The document is
+/// checked after the last step, and nothing is saved if it isn't valid.
+///
+/// It's public only for this crate's tests.
+#[doc(hidden)]
+pub type UpgradeStep = fn(&mut Map<String, Value>);
+
+/// The steps, in order. The first one upgrades version 1. There are none yet.
+pub(crate) const UPGRADES: &[UpgradeStep] = &[];
+
+/// The version that all these steps lead to.
+pub(crate) const fn current_version(upgrades: &[UpgradeStep]) -> u32 {
+    // There will never be that many steps.
+    upgrades.len() as u32 + 1
+}
+
+/// How many times one load tries to save, if other engines keep changing the row first.
+const MAX_SAVES: usize = 3;
+
+/// One host's saved settings. Several engines can share a repository.
+pub struct SettingsStore {
+    host: Host,
+    repository: Arc<dyn SettingsRepository>,
+    upgrades: Vec<UpgradeStep>,
+}
+
+/// What a load found.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LoadedSettings {
+    /// Settings that can be used and changed.
+    Ready {
+        /// The saved revision, which a change must be based on.
+        revision: u64,
+        /// The settings. If a newly registered driver has no saved instance, it's added
+        /// here, and then saved with the next change. This can put the document over a
+        /// limit, so check it before saving.
+        settings: AgentSettings,
+    },
+    /// Settings that can't be used.
+    Locked(LockedSettings),
+}
+
+/// Saved settings that this release can't use, without any of their contents. **Don't save
+/// anything, create or delete secrets, or launch agents.** The row stays as it is.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LockedSettings {
+    /// The document's schema version, if it has one that can be read.
+    pub schema_version: Option<u32>,
+    /// The saved revision.
+    pub revision: u64,
+    /// Why the settings are locked.
+    pub reason: LockReason,
+}
+
+/// Why settings are locked.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum LockReason {
+    /// The document isn't JSON.
+    InvalidJson,
+    /// It's JSON, but it isn't valid, or saving it would change it. Or it can't be
+    /// upgraded.
+    Invalid,
+    /// A newer release saved it.
+    NewerSchema,
+}
+
+/// Why settings can't be loaded. It never holds a value.
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum LoadError {
+    /// The repository failed. **This is never a first start**, and never replaces a row.
+    #[error(transparent)]
+    Repository(#[from] RepositoryError),
+    /// The settings for a first start aren't valid, for example because the host has
+    /// registered too many drivers. Nothing was saved.
+    #[error("the default agent settings aren't valid: {0}")]
+    Defaults(InvalidSettings),
+    /// Nobody knows if the first or upgraded document was saved. After another read, it
+    /// still wasn't there. It isn't sent again, but a later load can start over.
+    #[error("it isn't known whether the agent settings were saved")]
+    UnknownResult,
+    /// Other engines kept changing the row before it could be saved.
+    #[error("the agent settings kept changing")]
+    Contended,
+}
+
+/// What reading the row led to.
+enum Read {
+    Done(LoadedSettings),
+    /// Save this first.
+    Save(Unsaved),
+}
+
+/// A valid document for a first start, or after an upgrade.
+struct Unsaved {
+    /// The row's revision. `None` means that there isn't a row yet.
+    expected_revision: Option<u64>,
+    settings: AgentSettings,
+    json: String,
+}
+
+impl SettingsStore {
+    /// The settings in `repository`, checked against the host's drivers. This doesn't read
+    /// anything yet.
+    pub fn new(host: Host, repository: Arc<dyn SettingsRepository>) -> Self {
+        Self {
+            host,
+            repository,
+            upgrades: UPGRADES.to_vec(),
+        }
+    }
+
+    /// Replaces the upgrade steps, which also changes the current version. **This is only
+    /// for this crate's tests.** In an app, it would lock settings for everyone else.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn with_upgrades(mut self, upgrades: Vec<UpgradeStep>) -> Self {
+        self.upgrades = upgrades;
+        self
+    }
+
+    /// The host that this is for.
+    pub fn host(&self) -> &Host {
+        &self.host
+    }
+
+    /// Reads the latest settings. If there's no row, this saves the defaults as revision 1.
+    /// If the row is from an older release, it upgrades it. Otherwise, it only reads.
+    /// Repository calls can block.
+    ///
+    /// - If another engine saves first, its row is read instead.
+    /// - If nobody knows whether a save worked, the row is read once more, and the save is
+    ///   never sent again.
+    pub fn load(&self) -> Result<LoadedSettings, LoadError> {
+        let mut error = LoadError::Contended;
+        for _ in 0..MAX_SAVES {
+            let unsaved = match self.read()? {
+                Read::Done(loaded) => return Ok(loaded),
+                Read::Save(unsaved) => unsaved,
+            };
+            let json = &unsaved.json;
+            let (outcome, revision) = match unsaved.expected_revision {
+                None => (self.repository.initialize(json)?, 1),
+                Some(expected_revision) => {
+                    let commit = SettingsCommit {
+                        expected_revision,
+                        json,
+                    };
+                    let outcome = self.repository.commit(commit)?;
+                    (outcome, expected_revision.saturating_add(1))
+                }
+            };
+            match outcome {
+                CommitOutcome::Saved => return Ok(self.ready(revision, unsaved.settings)),
+                CommitOutcome::Conflict => {}
+                CommitOutcome::Unknown => {
+                    error = LoadError::UnknownResult;
+                    break;
+                }
+            }
+        }
+        // The last save may have worked after all, or another engine's did.
+        match self.read()? {
+            Read::Done(loaded) => Ok(loaded),
+            Read::Save(_) => Err(error),
+        }
+    }
+
+    /// Reads the row once, and saves nothing.
+    fn read(&self) -> Result<Read, LoadError> {
+        let drivers = self.host.drivers();
+        let version = current_version(&self.upgrades);
+        let Some(row) = self.repository.load()? else {
+            let mut settings = AgentSettings::new(drivers);
+            settings.schema_version = version;
+            let json = check::to_json(&settings, version, drivers).map_err(LoadError::Defaults)?;
+            return Ok(Read::Save(Unsaved {
+                expected_revision: None,
+                settings,
+                json,
+            }));
+        };
+        Ok(match self.decode(&row) {
+            Err(locked) => Read::Done(LoadedSettings::Locked(locked)),
+            Ok((settings, None)) => Read::Done(self.ready(row.revision, settings)),
+            Ok((settings, Some(json))) => Read::Save(Unsaved {
+                expected_revision: Some(row.revision),
+                settings,
+                json,
+            }),
+        })
+    }
+
+    /// Adds an instance for each newly registered driver. This comes after the document's
+    /// checks and any save. So the new instances can't put it over a limit and lock it, and
+    /// engines with different drivers never compete.
+    fn ready(&self, revision: u64, mut settings: AgentSettings) -> LoadedSettings {
+        settings.add_builtins(self.host.drivers());
+        LoadedSettings::Ready { revision, settings }
+    }
+
+    /// Returns the current document, and the text to save if it had to be upgraded.
+    ///
+    /// The version comes first, because nothing else in a newer document can be relied on.
+    fn decode(
+        &self,
+        row: &StoredSettings,
+    ) -> Result<(AgentSettings, Option<String>), LockedSettings> {
+        let mut locked = LockedSettings {
+            schema_version: None,
+            revision: row.revision,
+            reason: LockReason::InvalidJson,
+        };
+        if serde_json::from_str::<IgnoredAny>(&row.json).is_err() {
+            return Err(locked);
+        }
+        locked.reason = LockReason::Invalid;
+        let Ok(Header { schema_version }) = serde_json::from_str(&row.json) else {
+            return Err(locked);
+        };
+        // A newer version may not even fit.
+        locked.schema_version = u32::try_from(schema_version).ok();
+        match locked.schema_version {
+            Some(found) if found <= current_version(&self.upgrades) => {
+                self.parse(found, &row.json).ok_or(locked)
+            }
+            _ => {
+                locked.reason = LockReason::NewerSchema;
+                Err(locked)
+            }
+        }
+    }
+
+    /// Reads a document with a supported version. The errors aren't used, because they
+    /// could show saved values.
+    fn parse(&self, found: u32, text: &str) -> Option<(AgentSettings, Option<String>)> {
+        // Versions start at 1.
+        let done = usize::try_from(found.checked_sub(1)?).ok()?;
+        if text.len() > MAX_DOCUMENT_BYTES {
+            return None;
+        }
+        serde_json::from_str::<UniqueKeys>(text).ok()?;
+        let mut document: Map<String, Value> = serde_json::from_str(text).ok()?;
+        for (upgrade, version) in self.upgrades.get(done..)?.iter().zip(found + 1..) {
+            upgrade(&mut document);
+            document.insert("schema_version".into(), version.into());
+        }
+        let document = Value::Object(document);
+        let settings = AgentSettings::deserialize(&document).ok()?;
+        // Serde accepts more than it writes: a missing optional field, a list instead of
+        // an object, or a repeated item in a set. Saving would change those, so they're
+        // refused too. Then a later save can never lose anything.
+        if serde_json::to_value(&settings).ok()? != document {
+            return None;
+        }
+        let version = current_version(&self.upgrades);
+        let json = check::to_json(&settings, version, self.host.drivers()).ok()?;
+        Some((settings, (found < version).then_some(json)))
+    }
+}
+
+/// The only part of a document that every release can read. Later ones can't change it.
+#[derive(Deserialize)]
+struct Header {
+    schema_version: u64,
+}
+
+/// Any JSON where no object repeats a key. Reading it into a map would keep only the last
+/// value, and saving would then lose the others.
+struct UniqueKeys;
+
+impl<'de> Deserialize<'de> for UniqueKeys {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserializer.deserialize_any(Self)
+    }
+}
+
+impl<'de> Visitor<'de> for UniqueKeys {
+    type Value = Self;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("JSON without repeated keys")
+    }
+
+    fn visit_unit<E>(self) -> Result<Self, E> {
+        Ok(self)
+    }
+
+    fn visit_bool<E>(self, _: bool) -> Result<Self, E> {
+        Ok(self)
+    }
+
+    fn visit_i64<E>(self, _: i64) -> Result<Self, E> {
+        Ok(self)
+    }
+
+    fn visit_u64<E>(self, _: u64) -> Result<Self, E> {
+        Ok(self)
+    }
+
+    fn visit_f64<E>(self, _: f64) -> Result<Self, E> {
+        Ok(self)
+    }
+
+    fn visit_str<E>(self, _: &str) -> Result<Self, E> {
+        Ok(self)
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut items: A) -> Result<Self, A::Error> {
+        while items.next_element::<Self>()?.is_some() {}
+        Ok(self)
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut entries: A) -> Result<Self, A::Error> {
+        let mut keys = BTreeSet::new();
+        while let Some(key) = entries.next_key::<String>()? {
+            entries.next_value::<Self>()?;
+            if !keys.insert(key) {
+                return Err(A::Error::custom("a key is repeated"));
+            }
+        }
+        Ok(self)
+    }
+}

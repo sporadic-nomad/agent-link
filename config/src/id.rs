@@ -1,4 +1,5 @@
-//! Checked IDs. The same rule covers roles, instances, field keys and driver IDs.
+//! Checked IDs. The same rule covers roles, instances, MCP servers, secrets, field keys and
+//! driver IDs.
 
 use std::fmt;
 
@@ -78,4 +79,14 @@ id_type! {
     /// One configured agent. A driver's built-in instance has the driver's ID. An extra
     /// account has a random ID that starts with it.
     InstanceId
+}
+
+id_type! {
+    /// An MCP server in the settings.
+    McpServerId
+}
+
+id_type! {
+    /// A secret in its store, but never its value. Each new value gets a new random ID.
+    SecretId
 }

@@ -41,8 +41,9 @@ PTY recovery attachments expose process-local byte cursors, loss ranges and geom
 optional display snapshots are fenced to output but are not parser checkpoints.
 
 The separate `agent-link-config` crate (`config/`) holds agent settings for a host's UI.
-For now, it describes each driver (`DriverRegistry`) and checks the host's roles, accounts
-folder and secret store (`Host`). It starts nothing, reads no files and uses only
+For now, it describes each driver (`DriverRegistry`), checks the host's roles, accounts
+folder and secret store (`Host`), and loads the saved settings from a repository that the
+host implements (`SettingsStore`). It starts nothing, reads no files and uses only
 `agent-link`'s `agent` feature. Like the core, it must stay generic: hosts supply every
 role, label, folder and service name. It can't be published until an `agent-link` release
 has the APIs it uses.
@@ -85,7 +86,14 @@ does not share the daemon mutation IPC. Supervisor builds require a C compiler f
   `Driver::builtin` adds only what it can't say: form fields, Cursor's untested mark, and
   no terminal model for OpenCode. Efforts come from `AgentProfile::efforts`, which the
   built-ins' launch checks also use. Never copy them. Errors must never repeat a host's
-  labels, paths, values or invalid IDs.
+  labels, paths, values or invalid IDs, and `Debug` output must hide saved values.
+- `agent-link-config` locks saved settings that break any rule in `config/src/check.rs`,
+  and users can't unlock them in the app. **If you change the saved format or make a rule
+  stricter, add a step to `UPGRADES` in `config/src/store.rs`**, which also raises the
+  schema version. This includes a driver's own rules, such as its fields, its config
+  folder variable or whether it runs app sessions. Only `check::to_json` may create the
+  text to save. Keep checks that depend on a growing list out of it, such as
+  `final_env::check_name`.
 
 For releases read [release preparation](CONTRIBUTING.md#release-preparation)
 for packaging and publication work.
@@ -169,7 +177,7 @@ that merely reproduce an implementation expression or unnecessarily expose priva
 | Application tool attachment/configuration | `src/tools/tests.rs`, `tests/tool_attachments.rs`; affected native adapter tests for MCP admission |
 | Async adapters or cancellation | `tests/tokio_api.rs` and async module tests |
 | README and runnable examples | `tests/readme.rs`, `tests/example_behaviors.rs` and the compiled examples |
-| Driver descriptions, form fields or host configuration | `cargo test --locked -p agent-link-config --all-features -- --test-threads=1` |
+| Driver descriptions, form fields, host configuration or saved settings | `cargo test --locked -p agent-link-config --all-features -- --test-threads=1` (`config/tests/document.rs` has the exact saved format) |
 | HTTP/SSE presentation | `cargo test --locked -p agent-link-http --all-features -- --test-threads=1`; offline bounded socket fixtures |
 | Local daemon/IPC | `cargo test --locked -p agent-link-daemon --all-features -- --test-threads=1`; offline bounded IPC/process fixtures |
 | Durable supervision, ownership or persistence | `cargo test --locked -p agent-link-supervisor --all-features -- --test-threads=1`; isolated ledger and crash/launcher fixtures |
