@@ -14,21 +14,23 @@ fn settings() -> AgentSettings {
 }
 
 /// Checks `settings` directly and by loading it, which must agree. A document that breaks a
-/// rule is locked, and never saved.
+/// rule is locked, and never saved. **The registered drivers make no difference.**
 #[track_caller]
-fn check(settings: &AgentSettings, drivers: &DriverRegistry) -> Result<(), Problem> {
-    let result = settings.check(drivers);
+fn check(settings: &AgentSettings) -> Result<(), Problem> {
+    let result = settings.check();
     let json = serde_json::to_string(settings).unwrap();
-    let repository = MemoryRepository::with_row(1, json);
-    let store = SettingsStore::new(host(drivers.clone()), repository.clone());
-    match store.load().unwrap() {
-        LoadedSettings::Ready { .. } => assert_eq!(result, Ok(())),
-        LoadedSettings::Locked(locked) => {
-            assert_eq!(locked.reason, LockReason::Invalid);
-            assert!(result.is_err(), "only a load refuses this");
+    for drivers in [drivers(&[]), drivers(&["robot", "gone", "other"])] {
+        let repository = MemoryRepository::with_row(1, json.clone());
+        let store = SettingsStore::new(host(drivers), repository.clone());
+        match store.load().unwrap() {
+            LoadedSettings::Ready { .. } => assert_eq!(result, Ok(())),
+            LoadedSettings::Locked(locked) => {
+                assert_eq!(locked.reason, LockReason::Invalid);
+                assert!(result.is_err(), "only a load refuses this");
+            }
         }
+        assert_eq!(repository.writes(), []);
     }
-    assert_eq!(repository.writes(), []);
     result.map_err(|error| {
         assert!(!error.to_string().is_empty());
         (error.place, error.problem)
@@ -42,7 +44,7 @@ type Problem = (SettingsPlace, SettingsProblem);
 fn after(change: impl FnOnce(&mut AgentSettings)) -> Result<(), Problem> {
     let mut settings = settings();
     change(&mut settings);
-    check(&settings, &drivers(&[]))
+    check(&settings)
 }
 
 /// The result after `change` is made to one valid instance.
@@ -102,9 +104,9 @@ fn the_limits_are_the_agreed_ones() {
     assert_eq!(MAX_INSTANCES, 100);
     assert_eq!(MAX_MCP_SERVERS, 64);
     assert_eq!(MAX_DOCUMENT_BYTES, 1024 * 1024);
-    assert_eq!(check(&settings(), &drivers(&[])), Ok(()));
+    assert_eq!(check(&settings()), Ok(()));
     let defaults = AgentSettings::new(&drivers(&[]));
-    assert_eq!(check(&defaults, &drivers(&[])), Ok(()));
+    assert_eq!(check(&defaults), Ok(()));
 }
 
 #[test]
@@ -112,7 +114,7 @@ fn only_the_current_version_can_be_saved() {
     for version in [0, SCHEMA_VERSION + 1] {
         let mut settings = settings();
         settings.schema_version = version;
-        let error = settings.check(&drivers(&[])).unwrap_err();
+        let error = settings.check().unwrap_err();
         assert_eq!(error.place, SettingsPlace::Document);
         assert_eq!(error.problem, SettingsProblem::SchemaVersion);
     }
@@ -168,48 +170,21 @@ fn an_instance_id_is_its_drivers_id_or_an_accounts() {
 }
 
 #[test]
-fn an_account_cannot_have_a_registered_drivers_id() {
-    let lookalike = "pi_0123456789abcdef";
-    let mut settings = settings();
-    settings
-        .instances
-        .insert(id(lookalike), account("pi", "new"));
-    assert_eq!(check(&settings, &drivers(&[])), Ok(()));
-    // That driver's built-in instance would have no place.
-    let expected = in_instance(lookalike, "driver_id", SettingsProblem::WrongDriver);
-    assert_eq!(check(&settings, &drivers(&[lookalike])), expected);
-}
-
-#[test]
-fn roles_need_a_saved_instance_that_can_run_app_sessions() {
+fn roles_need_a_saved_instance() {
     let assign = |name: &'static str, instance: &'static str| {
         after(move |settings| {
             settings.roles.insert(role(name), id(instance));
         })
     };
-    // An account, a disabled instance and an unknown driver are only checked at launch.
-    for instance in ["codex", ACCOUNT, "robot"] {
-        assert_eq!(assign("writer", instance), Ok(()), "{instance}");
-    }
     for name in ["writer", "role_the_host_does_not_have"] {
-        let at = || SettingsPlace::Role(role(name));
-        let expected = Err((at(), SettingsProblem::NoInstance));
+        // Everything else about an instance is only checked for changes and launches.
+        for instance in ["codex", ACCOUNT, "robot", "cursor"] {
+            assert_eq!(assign(name, instance), Ok(()), "{instance}");
+        }
+        let place = SettingsPlace::Role(role(name));
+        let expected = Err((place, SettingsProblem::NoInstance));
         assert_eq!(assign(name, "pi_0123456789abcdef"), expected);
-        let expected = Err((at(), SettingsProblem::NoAppSessions));
-        assert_eq!(assign(name, "cursor"), expected);
     }
-    // A host's driver follows the same rule as soon as it's registered.
-    let mut settings = settings();
-    settings.roles.insert(role("writer"), id("robot"));
-    let expected = Err((
-        SettingsPlace::Role(role("writer")),
-        SettingsProblem::NoAppSessions,
-    ));
-    assert_eq!(check(&settings, &drivers(&["robot"])), expected);
-    let mut runs_app_sessions = DriverRegistry::builtin();
-    let robot = TestProfile::full("robot").driver();
-    runs_app_sessions.register(robot).unwrap();
-    assert_eq!(check(&settings, &runs_app_sessions), Ok(()));
 }
 
 // Text and programs
@@ -426,7 +401,7 @@ fn variable(name: &str) -> NamedValue {
 }
 
 #[test]
-fn environment_names_are_valid_unique_and_not_managed() {
+fn environment_names_are_valid_and_unique() {
     for name in ["A", "_", "_a1", "lower_Case9", "CODEX_HOME_2", "HOME2"] {
         assert_eq!(after_env("codex", vec![variable(name)]), Ok(()), "{name}");
     }
@@ -458,30 +433,17 @@ fn environment_names_are_valid_unique_and_not_managed() {
     };
     assert_eq!(by_case, duplicate);
 
-    // Each driver has its own config folder variable.
-    let problem = SettingsProblem::ManagedVariable;
-    let managed = |name| after_env("codex", vec![variable("OK"), variable(name)]);
-    assert_eq!(managed("CODEX_HOME"), expected(problem));
-    assert_eq!(managed("CLAUDE_CONFIG_DIR"), Ok(()));
-    let by_case = if on_windows {
-        expected(problem)
-    } else {
-        Ok(())
-    };
-    assert_eq!(managed("Codex_Home"), by_case);
+    // Whether the app manages a variable never locks settings.
     for (instance, name) in [
         ("claude", "CLAUDE_CONFIG_DIR"),
         (ACCOUNT, "CLAUDE_CONFIG_DIR"),
-        ("cursor", "CURSOR_CONFIG_DIR"),
-        ("opencode", "OPENCODE_CONFIG_DIR"),
-        ("pi", "PI_CODING_AGENT_DIR"),
+        ("codex", "CODEX_HOME"),
+        ("robot", "CODEX_HOME"),
+        ("cursor", "CURSOR_API_KEY"),
     ] {
         let result = after_env(instance, vec![variable(name)]);
-        let expected = in_instance(instance, "environment", problem);
-        assert_eq!(result, expected, "{instance}");
+        assert_eq!(result, Ok(()), "{instance}");
     }
-    // Nothing is known about an unknown driver's.
-    assert_eq!(after_env("robot", vec![variable("CODEX_HOME")]), Ok(()));
 }
 
 #[test]
@@ -521,48 +483,30 @@ fn after_field(instance: &str, key: &str, value: StoredValue) -> Result<(), Prob
 }
 
 #[test]
-fn a_known_field_has_a_value_it_accepts() {
-    let key = "auto_compact_window";
-    let expected = |problem| in_instance("claude", "driver_fields", problem);
-    for value in ["100000", "1000000", "654321"] {
-        let result = after_field("claude", key, StoredValue::plain(value));
-        assert_eq!(result, Ok(()), "{value}");
-    }
-    for value in [
-        json!("99999"),
-        json!("1000001"),
-        json!(""),
-        json!("0100000"),
-        json!(300_000),
-        json!(true),
-        json!(null),
+fn known_fields_follow_the_same_rules_as_unknown_ones() {
+    let too_long = longest() + "x";
+    for (instance, key) in [
+        ("claude", "auto_compact_window"),
+        (ACCOUNT, "auto_compact_window"),
+        ("cursor", "api_key"),
     ] {
-        let problem = SettingsProblem::NotAccepted;
-        let result = after_field("claude", key, StoredValue::plain(value.clone()));
-        assert_eq!(result, expected(problem), "{value}");
-    }
-    let result = after_field("claude", key, secret());
-    assert_eq!(result, expected(SettingsProblem::NotSecret));
-    // The same rules cover accounts, but not other drivers.
-    let result = after_field(ACCOUNT, key, StoredValue::plain("1"));
-    let problem = SettingsProblem::NotAccepted;
-    assert_eq!(result, in_instance(ACCOUNT, "driver_fields", problem));
-    assert_eq!(after_field("codex", key, StoredValue::plain("1")), Ok(()));
-    assert_eq!(after_field("robot", key, secret()), Ok(()));
-}
-
-#[test]
-fn a_secret_field_never_has_plain_text() {
-    assert_eq!(after_field("cursor", "api_key", secret()), Ok(()));
-    for value in [
-        json!("text"),
-        json!(""),
-        json!(null),
-        json!({ "kind": "secret" }),
-    ] {
-        let result = after_field("cursor", "api_key", StoredValue::plain(value));
-        let problem = SettingsProblem::PlainSecret;
-        assert_eq!(result, in_instance("cursor", "driver_fields", problem));
+        let result = |value| after_field(instance, key, value);
+        // Whether the driver accepts a value never locks settings.
+        for value in [json!("text"), json!(""), json!(1), json!(null), json!([{}])] {
+            assert_eq!(result(StoredValue::plain(value)), Ok(()), "{instance}");
+        }
+        assert_eq!(result(secret()), Ok(()), "{instance}");
+        for (value, problem) in [
+            (json!("a\0"), SettingsProblem::Nul),
+            (json!(too_long), SettingsProblem::TooLarge),
+            (
+                nested(MAX_VALUE_DEPTH + 1, |inner| json!([inner])),
+                SettingsProblem::TooDeep,
+            ),
+        ] {
+            let expected = in_instance(instance, "driver_fields", problem);
+            assert_eq!(result(StoredValue::plain(value)), expected, "{instance}");
+        }
     }
 }
 
@@ -634,7 +578,7 @@ fn checking_a_value_that_is_much_too_deep_never_overflows_the_stack() {
     let codex = settings.instances.get_mut(&id("codex")).unwrap();
     let value = StoredValue::Plain { value };
     codex.driver_fields.insert("any".into(), value);
-    let problem = settings.check(&drivers(&[])).unwrap_err().problem;
+    let problem = settings.check().unwrap_err().problem;
     // Here, an instance is also left out of the text.
     let store = store_with(&MemoryRepository::empty(), &["newcomer"]);
     let newcomer = AgentInstanceConfig::new("newcomer");
@@ -709,10 +653,9 @@ fn the_whole_document_has_a_size_limit() {
         assert_eq!(serde_json::to_string(&settings).unwrap().len(), size);
         settings
     };
-    let known = drivers(&[]);
-    assert_eq!(check(&sized(MAX_DOCUMENT_BYTES), &known), Ok(()));
+    assert_eq!(check(&sized(MAX_DOCUMENT_BYTES)), Ok(()));
     let expected = Err((SettingsPlace::Document, SettingsProblem::TooLarge));
-    assert_eq!(check(&sized(MAX_DOCUMENT_BYTES + 1), &known), expected);
+    assert_eq!(check(&sized(MAX_DOCUMENT_BYTES + 1)), expected);
 }
 
 // MCP servers. Only the document's own rules apply, because MCP is still off.

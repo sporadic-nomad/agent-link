@@ -601,6 +601,32 @@ fn driver_ids_leave_room_for_the_account_suffix() {
 }
 
 #[test]
+fn a_driver_id_cannot_look_like_an_extra_accounts() {
+    // Otherwise, an account could take the place of the driver's built-in instance.
+    for bad in [
+        "pi_0123456789abcdef",
+        "robot_ffffffffffffffff",
+        "a_b_0123456789abcdef",
+        "a_0123456789abcdef",
+    ] {
+        let error = register(TestProfile::new(bad).driver()).unwrap_err();
+        assert_eq!(error, DriverError::InvalidId, "{bad}");
+    }
+    for good in [
+        "robot_0123456789abcde",
+        "robot_0123456789abcdef0",
+        "robot_0123456789abcdeg",
+        "robot-0123456789abcdef",
+        "robot0123456789abcdef",
+        "a0123456789abcdef",
+        "robot_0123456789abcdef_",
+    ] {
+        let driver = register(TestProfile::new(good).driver()).unwrap();
+        assert_eq!(driver.id, good);
+    }
+}
+
+#[test]
 fn a_driver_id_can_be_registered_only_once() {
     let mut registry = DriverRegistry::builtin();
     let again = registry.register(TestProfile::full("claude").driver());

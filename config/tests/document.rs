@@ -453,14 +453,13 @@ fn a_newly_registered_driver_never_locks_settings_that_are_full() {
     let repository = MemoryRepository::with_row(4, document.to_string());
     let (_, settings) = ready(&store(&repository));
     assert_eq!(settings.instances.len(), MAX_INSTANCES);
-    let known = drivers(&["newcomer"]);
     let (_, mut settings) = ready(&store_with(&repository, &["newcomer"]));
     assert_eq!(settings.instances.len(), MAX_INSTANCES + 1);
     // It can be saved again once an account is removed.
-    let error = settings.check(&known).unwrap_err();
+    let error = settings.check().unwrap_err();
     assert_eq!(error.problem, SettingsProblem::TooMany);
     settings.instances.remove(&id("pi_0000000000000000"));
-    assert_eq!(settings.check(&known), Ok(()));
+    assert_eq!(settings.check(), Ok(()));
 }
 
 #[test]
@@ -1243,7 +1242,7 @@ fn debug_output_and_errors_never_show_values() {
         let shown = format!("{loaded:?}").to_lowercase();
         assert!(!shown.contains("private"), "{shown}");
         if let Ok(settings) = serde_json::from_value::<AgentSettings>(broken) {
-            let error = settings.check(&drivers(&[])).unwrap_err();
+            let error = settings.check().unwrap_err();
             let shown = format!("{error} {error:?}").to_lowercase();
             assert!(!shown.contains("private"), "{shown}");
         }

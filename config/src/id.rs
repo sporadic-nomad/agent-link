@@ -21,6 +21,17 @@ pub(crate) fn is_id(text: &str) -> bool {
             .all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'_' | b'-'))
 }
 
+/// The driver's part of an extra account's ID, which is followed by `_` and 16 hex digits.
+/// `None` if `id` doesn't look like one. Driver IDs can't look like one either, so nobody
+/// can mistake an account for a driver's built-in instance.
+pub(crate) fn account_driver(id: &str) -> Option<&str> {
+    let (driver, suffix) = id.rsplit_once('_')?;
+    let is_hex = suffix
+        .bytes()
+        .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
+    (suffix.len() == 16 && is_hex).then_some(driver)
+}
+
 /// Text that isn't a valid ID. It never holds the text.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 #[error(

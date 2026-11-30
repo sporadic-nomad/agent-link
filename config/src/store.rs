@@ -206,7 +206,7 @@ impl SettingsStore {
             !used.contains(id) && settings.instances.get(id) == Some(&new)
         });
         let version = current_version(&self.upgrades);
-        check::to_json(settings, &left_out.collect(), version, self.host.drivers())
+        check::to_json(settings, &left_out.collect(), version)
     }
 
     /// Reads the row once, and saves nothing.
@@ -216,7 +216,7 @@ impl SettingsStore {
         let Some(row) = self.repository.load()? else {
             let mut settings = AgentSettings::new(drivers);
             settings.schema_version = version;
-            let json = check::to_json(&settings, &BTreeSet::new(), version, drivers)
+            let json = check::to_json(&settings, &BTreeSet::new(), version)
                 .map_err(LoadError::Defaults)?;
             return Ok(Read::Save(Unsaved {
                 expected_revision: None,
@@ -302,8 +302,7 @@ impl SettingsStore {
             return None;
         }
         let version = current_version(&self.upgrades);
-        let json =
-            check::to_json(&settings, &BTreeSet::new(), version, self.host.drivers()).ok()?;
+        let json = check::to_json(&settings, &BTreeSet::new(), version).ok()?;
         Some((settings, (found < version).then_some(json)))
     }
 }

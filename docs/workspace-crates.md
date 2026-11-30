@@ -21,7 +21,7 @@ agent-link-config = { path = "../agent-link/config" }
 
 ### Drivers
 
-`DriverRegistry::builtin()` describes the six built-in agents, and `register` adds the host's own. A driver ID can have up to 47 characters, which leaves room for the suffix of an extra account's ID, and can be registered only once. **Facts come from the [profile](permissions-and-probes.md#profile-facts).** The registry builds launches with full access, using `RpcLaunch::for_profile` and `DirectLaunchBuilder`. It offers only the transports, models and efforts that they accept. Nothing is started. **No extra arguments are tried:** terminals always offer them, and app sessions need `RpcOverrides::extra_args`.
+`DriverRegistry::builtin()` describes the six built-in agents, and `register` adds the host's own. A driver ID can have up to 47 characters, which leaves room for the suffix of an extra account's ID, and can be registered only once. It can't end like an account's ID (`_` and 16 hex digits), so an account can never take its place. **Facts come from the [profile](permissions-and-probes.md#profile-facts).** The registry builds launches with full access, using `RpcLaunch::for_profile` and `DirectLaunchBuilder`. It offers only the transports, models and efforts that they accept. Nothing is started. **No extra arguments are tried:** terminals always offer them, and app sessions need `RpcOverrides::extra_args`.
 
 | Agent | App sessions | Terminals |
 | --- | --- | --- |
@@ -90,26 +90,30 @@ All settings are one JSON document (`AgentSettings`) in one row, next to its rev
 | Document | Up to 1 MiB of JSON, 100 instances and 64 MCP servers |
 | Any text | Up to 32 KiB, without NUL. In a driver's field, other JSON is measured without spaces, and can have up to 100 lists or objects inside each other. Only variable and header values, arguments for MCP servers, and text in unknown fields can be blank |
 | IDs | Roles, instances, MCP servers, secrets and field keys match `^[a-z][a-z0-9_-]{0,63}$`. Driver IDs can have up to 47 characters |
-| Instance | Its ID is its driver's, or an extra account's: its driver's ID, `_` and 16 lowercase hex digits. An account can't have a registered driver's ID |
+| Instance | Its ID is its driver's, or an extra account's: its driver's ID, `_` and 16 lowercase hex digits |
 | Program | One executable name without spaces, or an absolute path. Spaces in a path are part of it, because launches never split it |
 | Config folder | An absolute path that isn't a root. Extra accounts need one, and two instances of one driver can't have the same one. Files aren't checked |
 | Color | `#` and six hex digits |
 | Models | `effort` is the only option, and it needs a model. Custom models can't be repeated |
-| Variables | Up to 100 for each instance. Names match `^[A-Za-z_][A-Za-z0-9_]*$` and can't be repeated. An instance can't set its driver's config folder variable. **Only Windows ignores case in names.** Values are text or secrets |
-| Driver fields | A known field needs a value that it accepts, or a secret if it's a secret field. Unknown fields can have any JSON or a secret |
-| Roles | The instance must be in the document, and a known driver must run app sessions. This includes roles that the host doesn't have |
+| Variables | Up to 100 for each instance. Names match `^[A-Za-z_][A-Za-z0-9_]*$` and can't be repeated. **Only Windows ignores case in names.** Values are text or secrets |
+| Driver fields | Any JSON or a secret, whether or not the field is known |
+| Roles | The instance must be in the document. This includes roles that the host doesn't have |
 | MCP | Variables follow the rules above, without a limit for each server. Header names and values are one line. An instance can only turn off a server that exists |
 
-**These rules also lock saved settings.** Any change to the saved format or to one of these rules, **stricter or looser**, needs a new schema version and an upgrade step, which can do nothing. After a looser rule without one, an older release would lock valid settings as if they were damaged. Drivers' own rules count too, such as the range of a number, the config folder variable, or whether they run app sessions. **A host can't add its own upgrade steps,** so it can't safely change these rules for its own drivers.
+**These rules also lock saved settings, so each one needs only the document.** Any change to the saved format or to one of these rules, **stricter or looser**, needs a new schema version and an upgrade step, which can do nothing. After a looser rule without one, an older release would lock valid settings as if they were damaged.
 
-Some checks depend on lists that can grow, so they never lock settings:
+**A driver's own rules never lock settings.** They can change in any release, and so can a host's own drivers. Registering a driver that was unknown can't lock settings either. `AgentInstanceConfig` has these checks. Nothing is known about an unknown driver, so its settings pass, but its instance is unavailable.
 
-| Check | What it refuses | When to use it |
-| --- | --- | --- |
-| `final_env::check_name` | Names that shells can't keep | When a variable is added or changed. Launches with a `FinalEnv` check it too |
-| `AgentInstanceConfig::check_variable` | Variables that `check_user_env` refuses, the config folder variable, ones that a driver's field sets or reserves, and, for extra accounts, ones that can move their login | When a variable is added or changed, and for every variable before a launch |
-| `AgentInstanceConfig::check_config_dir` | A chosen config folder that the driver can't use, such as Antigravity's. The agent would use its main folder instead | When the folder changes, and before each launch |
-| `check_user_args` | Arguments that conflict with ones that the app manages | Before each launch |
+| Check | What it refuses (`DriverProblem`) |
+| --- | --- |
+| `check_variable` | Variables that `check_user_env` refuses, the config folder variable, ones that a driver's field sets or reserves, and, for extra accounts, ones that can move their login |
+| `check_field` | A value that the driver's field doesn't accept, a plain value in a secret field, or a secret in any other field |
+| `check_config_dir` | A config folder that the driver can't use, such as Antigravity's. The agent would use its main folder instead |
+| `check_app_sessions` | An instance that can't run app sessions, such as Cursor, in a role or app session |
+
+- **For a change,** check only the setting that's changing. Then problems can be fixed one at a time, and they never stop other changes. Also use `final_env::check_name` when a variable is added or changed, because its list can grow too. Launches with a `FinalEnv` check it again. Before changing a field, make sure that the driver has it.
+- **For a launch,** there must be no `driver_problems`. It names each variable or field with a problem, but never shows its value. Terminals don't need `check_app_sessions`. Also check the arguments with `check_user_args`.
+- **If a secret field has a plain value,** never show or use it. It can be replaced, cleared or moved to the secret store.
 
 Test command:
 ```sh

@@ -17,9 +17,9 @@ use crate::store;
 /// newer ones are locked.
 ///
 /// **Any change to the saved types needs a new version**, with a step to upgrade the one
-/// before. So does any change to a rule that can lock settings, **stricter or looser**,
-/// including a driver's own. Its step can do nothing. Without a new version, an older
-/// release would treat settings that follow a looser rule as damaged.
+/// before. So does any change to a rule of [`check`](AgentSettings::check), **stricter or
+/// looser**. Its step can do nothing. Without a new version, an older release would treat
+/// settings that follow a looser rule as damaged. A driver's own rules never need one.
 pub const SCHEMA_VERSION: u32 = store::current_version(store::UPGRADES);
 
 /// Every agent setting that the operator chose. The fields can be changed freely, but only
@@ -74,18 +74,19 @@ impl AgentSettings {
     /// Checks the whole document, as every load, upgrade and save does. It doesn't look at
     /// any files or secrets.
     ///
-    /// **Some rules aren't checked here**, because their lists can grow, and saved settings
-    /// would then be locked. For changes, use
-    /// [`check_name`](agent_link::final_env::check_name),
-    /// [`check_variable`](AgentInstanceConfig::check_variable) and
-    /// [`check_config_dir`](AgentInstanceConfig::check_config_dir). Use the last two before
-    /// each launch too, and also check its arguments.
+    /// **It doesn't check the drivers' own rules**, because breaking one must not lock
+    /// settings. Use the checks on [`AgentInstanceConfig`], such as
+    /// [`check_field`](AgentInstanceConfig::check_field), when one setting changes. Before a
+    /// launch, there must be no
+    /// [`driver_problems`](AgentInstanceConfig::driver_problems), and app sessions also need
+    /// [`check_app_sessions`](AgentInstanceConfig::check_app_sessions). When a variable is
+    /// added or changed, also use [`check_name`](agent_link::final_env::check_name).
     ///
     /// To save a change, use
     /// [`SettingsStore::json_to_save`](crate::SettingsStore::json_to_save) instead. It
     /// leaves out new drivers' unchanged instances, which can put this document over a limit.
-    pub fn check(&self, drivers: &DriverRegistry) -> Result<(), InvalidSettings> {
-        check::to_json(self, &BTreeSet::new(), SCHEMA_VERSION, drivers).map(drop)
+    pub fn check(&self) -> Result<(), InvalidSettings> {
+        check::to_json(self, &BTreeSet::new(), SCHEMA_VERSION).map(drop)
     }
 
     /// The instance that a role uses: the assigned one, or the host's default. A role that

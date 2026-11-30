@@ -91,10 +91,12 @@ does not share the daemon mutation IPC. Supervisor builds require a C compiler f
   and users can't unlock them in the app. **If you change the saved format or any of these
   rules, stricter or looser, add a step to `UPGRADES` in `config/src/store.rs`**, even one
   that does nothing. It also raises the schema version. Otherwise, an older release locks
-  settings that follow a looser rule as if they were damaged. This includes a driver's own
-  rules, such as its fields, its config folder variable or whether it runs app sessions.
-  Only `check::to_json` may create the text to save. Checks that depend on a growing list
-  go in `config/src/driver_check.rs`, and loads never use them.
+  settings that follow a looser rule as if they were damaged. Only `check::to_json` may
+  create the text to save.
+- **Nothing about a driver can lock settings**, so `check.rs` must never use the registry.
+  A driver's own rules, such as its fields, managed variables, config folder and app
+  sessions, go in `config/src/driver_check.rs`. They apply only to changes and launches of
+  that instance or role, and can change without a new schema version.
 
 For releases read [release preparation](CONTRIBUTING.md#release-preparation)
 for packaging and publication work.

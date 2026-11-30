@@ -1,9 +1,9 @@
 //! The rules for the whole document. Loads, upgrades and saves all use [`to_json`], so a
-//! release never refuses what it saved, if its drivers are the same.
+//! release never refuses what it saved.
 //!
-//! **Every rule here can lock saved settings.** Each one needs only the document and the
-//! registered drivers, and never files, secrets or the app's environment. Rules that depend
-//! on lists that can grow are in `driver_check.rs`.
+//! **Every rule here can lock saved settings, so each one needs only the document.** Nothing
+//! here uses the registered drivers, files, secrets or the app's environment. A driver's own
+//! rules are in `driver_check.rs`, and only affect that instance or role.
 //!
 //! **Any change to a rule here, stricter or looser, needs a new schema version**, with an
 //! upgrade step that can do nothing. After a looser rule without one, older releases would
@@ -15,9 +15,7 @@ use std::path::{Component, Path};
 
 use serde_json::Value;
 
-use crate::driver::{DriverRegistry, Transport};
-use crate::field::FieldDescriptor;
-use crate::id::{InstanceId, MAX_DRIVER_ID, McpServerId, RoleId, is_id};
+use crate::id::{InstanceId, MAX_DRIVER_ID, McpServerId, RoleId, account_driver, is_id};
 use crate::instance::{AgentInstanceConfig, NamedValue, StoredValue};
 use crate::settings::{AgentSettings, McpServerConfig, McpTransport};
 
@@ -119,8 +117,7 @@ pub enum SettingsProblem {
     /// A driver ID or a field's key isn't valid.
     #[error("an ID isn't valid")]
     InvalidId,
-    /// An instance's ID must be its driver's, or an extra account's for that driver. An
-    /// extra account can't have a registered driver's ID.
+    /// An instance's ID must be its driver's, or an extra account's for that driver.
     #[error("the instance's ID doesn't match its driver")]
     WrongDriver,
     /// A variable's name isn't valid.
@@ -138,24 +135,9 @@ pub enum SettingsProblem {
     /// Another instance of the same driver has this config folder.
     #[error("another instance of this agent uses the same folder")]
     SharedFolder,
-    /// The app sets this variable itself.
-    #[error("the app manages one of the variables")]
-    ManagedVariable,
-    /// A config folder was chosen, but the agent has no way to use it.
-    #[error("this agent's config folder can't be chosen")]
-    NoConfigDir,
     /// A variable or header isn't text or a secret.
     #[error("a value must be text")]
     NotText,
-    /// A driver's field can't have this value.
-    #[error("a field can't have this value")]
-    NotAccepted,
-    /// A secret field has a plain value.
-    #[error("a secret can't be saved as a plain value")]
-    PlainSecret,
-    /// A field that isn't a secret has one.
-    #[error("this field can't be a secret")]
-    NotSecret,
     /// There's no such model option.
     #[error("there's no such model option")]
     UnknownOption,
@@ -165,9 +147,6 @@ pub enum SettingsProblem {
     /// The role's instance isn't in the document.
     #[error("its instance doesn't exist")]
     NoInstance,
-    /// The role's instance can't run app sessions.
-    #[error("its instance can't run app sessions")]
-    NoAppSessions,
     /// The MCP server isn't in the document.
     #[error("an MCP server doesn't exist")]
     NoServer,
@@ -189,7 +168,6 @@ pub(crate) fn to_json(
     settings: &AgentSettings,
     left_out: &BTreeSet<&InstanceId>,
     schema_version: u32,
-    drivers: &DriverRegistry,
 ) -> Result<String, InvalidSettings> {
     let invalid = |place, problem| Err(InvalidSettings { place, problem });
     if settings.schema_version != schema_version {
@@ -199,14 +177,16 @@ pub(crate) fn to_json(
     if instances > MAX_INSTANCES || settings.mcp_servers.len() > MAX_MCP_SERVERS {
         return invalid(SettingsPlace::Document, Problem::TooMany);
     }
+    // Including saved roles that the host doesn't have, so that they still work if it adds
+    // them again.
     for (role, instance) in &settings.roles {
-        if let Err(problem) = check_role(settings, instance, drivers) {
-            return invalid(SettingsPlace::Role(role.clone()), problem);
+        if !settings.instances.contains_key(instance) {
+            return invalid(SettingsPlace::Role(role.clone()), Problem::NoInstance);
         }
     }
     let mut folders = BTreeSet::new();
     for (id, instance) in &settings.instances {
-        let mut checked = check_instance(settings, id, instance, drivers);
+        let mut checked = check_instance(settings, id, instance);
         // As paths, so a `/` at the end makes no difference. Changes also compare the real
         // folders.
         let folder = instance.config_dir.as_deref().map(Path::new);
@@ -241,27 +221,13 @@ pub(crate) fn to_json(
     Ok(json)
 }
 
-/// Checks a saved role, even if the host doesn't have it, so that it still works if the
-/// host adds it again. A disabled instance or unknown driver is only a problem at launch.
-fn check_role(settings: &AgentSettings, id: &InstanceId, drivers: &DriverRegistry) -> Result {
-    let instance = settings.instances.get(id).ok_or(Problem::NoInstance)?;
-    match instance.driver(drivers) {
-        Some(driver) if driver.transport(Transport::AppSession).is_none() => {
-            Err(Problem::NoAppSessions)
-        }
-        _ => Ok(()),
-    }
-}
-
 fn check_instance(
     settings: &AgentSettings,
     id: &InstanceId,
     instance: &AgentInstanceConfig,
-    drivers: &DriverRegistry,
 ) -> InField {
     let at = |field| move |problem| (field, problem);
-    let driver = instance.driver(drivers);
-    let is_account = is_account(id, &instance.driver_id, drivers).map_err(at("driver_id"))?;
+    let is_account = is_account(id, &instance.driver_id).map_err(at("driver_id"))?;
     check_optional(&instance.display_name).map_err(at("display_name"))?;
     if let Some(color) = &instance.accent_color {
         check_color(color).map_err(at("accent_color"))?;
@@ -281,11 +247,9 @@ fn check_instance(
     if instance.environment.len() > MAX_ENVIRONMENT {
         return Err(("environment", Problem::TooMany));
     }
-    let config_dir_env = driver.and_then(|driver| driver.config_dir_env.as_deref());
-    check_environment(&instance.environment, config_dir_env).map_err(at("environment"))?;
+    check_environment(&instance.environment).map_err(at("environment"))?;
     for (key, value) in &instance.driver_fields {
-        let field = driver.and_then(|driver| driver.fields.iter().find(|it| it.key == *key));
-        check_field(key, value, field).map_err(at("driver_fields"))?;
+        check_field(key, value).map_err(at("driver_fields"))?;
     }
     let mut servers = instance.disabled_mcp_servers.iter();
     if !servers.all(|server| settings.mcp_servers.contains_key(server)) {
@@ -294,23 +258,14 @@ fn check_instance(
     Ok(())
 }
 
-/// Whether this is an extra account, and not its driver's built-in instance. An account's
-/// ID is its driver's ID, `_`, and 16 hex digits.
-fn is_account(id: &InstanceId, driver_id: &str, drivers: &DriverRegistry) -> Result<bool> {
+/// Whether this is an extra account, and not its driver's built-in instance. The driver
+/// doesn't have to be registered.
+fn is_account(id: &InstanceId, driver_id: &str) -> Result<bool> {
     if !is_id(driver_id) || driver_id.len() > MAX_DRIVER_ID {
-        return Err(Problem::InvalidId);
-    }
-    if id.as_str() == driver_id {
-        return Ok(false);
-    }
-    let rest = id.as_str().strip_prefix(driver_id);
-    let has_account_id = rest
-        .and_then(|rest| rest.strip_prefix('_'))
-        .is_some_and(|hex| {
-            hex.len() == 16 && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-        });
-    // If a driver had this ID, its built-in instance would need it.
-    if has_account_id && drivers.get(id.as_str()).is_none() {
+        Err(Problem::InvalidId)
+    } else if id.as_str() == driver_id {
+        Ok(false)
+    } else if account_driver(id.as_str()) == Some(driver_id) {
         Ok(true)
     } else {
         Err(Problem::WrongDriver)
@@ -420,12 +375,9 @@ pub(crate) fn variable_key(name: &str) -> String {
     }
 }
 
-/// Checks variables. `managed` is one that the app sets.
-///
-/// This doesn't use `check_name` from `agent-link` or the rules in `driver_check.rs`: their
-/// lists can grow, and then a name that was saved earlier would lock settings.
-fn check_environment(entries: &[NamedValue], managed: Option<&str>) -> Result {
-    let managed = managed.map(variable_key);
+/// Checks variables. This doesn't use `check_name` from `agent-link`: its list can grow, and
+/// then a name that was saved earlier would lock settings.
+fn check_environment(entries: &[NamedValue]) -> Result {
     let mut names = BTreeSet::new();
     for entry in entries {
         if !is_variable(&entry.name) {
@@ -433,11 +385,7 @@ fn check_environment(entries: &[NamedValue], managed: Option<&str>) -> Result {
         }
         check_value(&entry.name)?;
         check_text_value(&entry.value)?;
-        let name = variable_key(&entry.name);
-        if managed.as_ref() == Some(&name) {
-            return Err(Problem::ManagedVariable);
-        }
-        if !names.insert(name) {
+        if !names.insert(variable_key(&entry.name)) {
             return Err(Problem::Duplicate);
         }
     }
@@ -445,7 +393,7 @@ fn check_environment(entries: &[NamedValue], managed: Option<&str>) -> Result {
 }
 
 /// Whether `name` matches `^[A-Za-z_][A-Za-z0-9_]*$`.
-fn is_variable(name: &str) -> bool {
+pub(crate) fn is_variable(name: &str) -> bool {
     !name.starts_with(|c: char| c.is_ascii_digit())
         && !name.is_empty()
         && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
@@ -462,20 +410,14 @@ fn check_text_value(value: &StoredValue) -> Result {
     }
 }
 
-/// Checks one of a driver's fields. `field` is `None` if this version doesn't know it or its
-/// driver, and then it can have any value.
-fn check_field(key: &str, value: &StoredValue, field: Option<&FieldDescriptor>) -> Result {
+/// Checks one of a driver's fields, whether or not this version knows it.
+fn check_field(key: &str, value: &StoredValue) -> Result {
     if !is_id(key) {
         return Err(Problem::InvalidId);
     }
-    match (value, field) {
-        (StoredValue::Secret { .. }, Some(field)) if !field.secret => Err(Problem::NotSecret),
-        (StoredValue::Secret { .. }, _) => Ok(()),
-        (StoredValue::Plain { .. }, Some(field)) if field.secret => Err(Problem::PlainSecret),
-        (StoredValue::Plain { value }, Some(field)) if !field.accepts(value) => {
-            Err(Problem::NotAccepted)
-        }
-        (StoredValue::Plain { value }, _) => check_json(value),
+    match value {
+        StoredValue::Plain { value } => check_json(value),
+        StoredValue::Secret { .. } => Ok(()),
     }
 }
 
@@ -528,7 +470,7 @@ fn check_server(server: &McpServerConfig) -> InField {
             let mut args = args.iter();
             args.try_for_each(|arg| check_value(arg))
                 .map_err(at("args"))?;
-            check_environment(environment, None).map_err(at("environment"))
+            check_environment(environment).map_err(at("environment"))
         }
         McpTransport::Http { url, headers } => {
             check_text(url).map_err(at("url"))?;

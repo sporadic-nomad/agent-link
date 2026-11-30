@@ -16,7 +16,10 @@
 //!   which several engines can share. It saves the defaults on a first start, and upgrades
 //!   settings from older releases. **Settings that are damaged, or from a newer release, are
 //!   [locked](LockedSettings) and never replaced.** Every load, upgrade and save follows the
-//!   same [rules](AgentSettings::check).
+//!   same [rules](AgentSettings::check). A driver's own rules, such as which values its
+//!   fields accept, never lock settings. They're for changes and launches, and
+//!   [`driver_problems`](AgentInstanceConfig::driver_problems) names each setting that
+//!   breaks one.
 //!
 //! This crate's errors never repeat labels, paths, values or invalid IDs, and `Debug` output
 //! hides saved values. **Serde's errors can repeat values, even secrets** that are in the
@@ -81,6 +84,7 @@ pub use driver::{
     Driver, DriverDescriptor, DriverError, DriverRegistry, Platform, SignInSupport, Transport,
     TransportSupport,
 };
+pub use driver_check::{DriverProblem, DriverSetting};
 pub use field::{
     FieldControl, FieldDescriptor, FieldProblem, FieldTarget, SelectOption, TextFormat,
     VisibilityRule,

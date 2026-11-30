@@ -13,7 +13,7 @@ use agent_link::agent::{
 use serde::Serialize;
 
 use crate::field::{self, FieldDescriptor, FieldProblem, FieldTarget};
-use crate::id::{MAX_DRIVER_ID, is_id};
+use crate::id::{MAX_DRIVER_ID, account_driver, is_id};
 
 /// An operating system and architecture. Account support depends on both.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -306,7 +306,7 @@ impl Driver {
     fn describe(&self, platform: Platform) -> Result<DriverDescriptor, DriverError> {
         let profile = &*self.profile;
         let id = profile.id();
-        if !is_id(id) || id.len() > MAX_DRIVER_ID {
+        if !is_id(id) || id.len() > MAX_DRIVER_ID || account_driver(id).is_some() {
             return Err(DriverError::InvalidId);
         }
         let (transports, launch_env) = self.transports();
@@ -350,10 +350,11 @@ impl Driver {
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
 pub enum DriverError {
-    /// The ID isn't valid, or it's too long for extra accounts.
+    /// The ID isn't valid, it's too long for extra accounts, or it looks like an extra
+    /// account's.
     #[error(
-        "a driver ID must start with a-z, contain only a-z, 0-9, _ and -, and have at most \
-         {MAX_DRIVER_ID} characters"
+        "a driver ID must start with a-z, contain only a-z, 0-9, _ and -, have at most \
+         {MAX_DRIVER_ID} characters, and not end in _ and 16 hex digits"
     )]
     InvalidId,
     /// A driver with this ID is already registered. Replacing it could change which agent
