@@ -58,6 +58,13 @@ A value made up for these samples says nothing about these:
 - Whether an OpenCode model name can contain another `/`. One here does, so that a test
   shows whether a parser splits at the first one. It doesn't show what a real list
   contains.
+- Whether OpenCode's IDs can contain spaces. The live check allows them, so its
+  `known-format: yes` doesn't show that there are none. The parser doesn't allow them, so
+  one would make the whole list unreadable.
+- How any list looks on Windows. OpenCode 2.4.2's code ends each line with Node's `EOL`,
+  which is `\r\n` there, so the parser accepts that too. It hasn't been run there.
+- What OpenCode prints if it has no models. Its 2.4.2 code prints nothing, and no live test
+  has shown it.
 - Whether OpenCode's list can have a header. The checks don't expect one.
 - Whether lists can contain escape codes. The checks refuse them.
 

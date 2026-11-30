@@ -652,7 +652,7 @@ The profile's ID chooses the lookup:
 | --- | --- | --- | --- | --- |
 | `claude` | A stream-json session with `--safe-mode` | The response to `initialize` | `value` | Label and efforts |
 | `codex` | `app-server`, with no thread | Every page of `model/list` | `model` | Label, efforts, default effort and default model |
-| `opencode` | `models --standalone` | stdout | `provider/model` | — |
+| `opencode` | `models --standalone`, with `OPENCODE_CONFIG_PROJECT_DISABLE=1` | stdout | `provider/model` | — |
 | `pi` | `--list-models --no-extensions` | stdout | `provider/model` | — |
 | `antigravity` | `models` | stdout | The first column | Label |
 | Any other, such as `cursor` | Nothing | Nothing | — | — |
@@ -673,13 +673,29 @@ The profile's ID chooses the lookup:
   full access. **The live tests of these lookups used full access, so this hasn't been
   tested live.**
 - **Folder:** each lookup runs in a new empty folder that only this user can open, and that
-  is removed at the end. This keeps it away from a project's hooks and MCP servers. A
-  startup file can still change to another folder.
+  is removed at the end. **That isn't enough by itself.** Agents can also read settings, and
+  run code, from the folders above it: a live test showed that OpenCode runs plugins from
+  the folder above.
+  - On Unix, the folder is only created where this user or root owns every folder above it,
+    and nobody else can write to any of them. A sticky bit isn't enough, because it doesn't
+    stop anyone from adding files. Lookups try the temp folder (`TMPDIR`), and then
+    `XDG_RUNTIME_DIR`. **If neither is safe, the error is `FolderUnavailable`.** On Linux, a
+    service or container that has only `/tmp` needs one of the two to be set.
+  - It's never created in the home folder unless one of those two is there. Agents would
+    read that folder's settings as a project's.
+  - **If the temp folder is inside a project, agents can still use that project's
+    settings.** The exceptions are OpenCode's project config, which is turned off, and what
+    the options below turn off.
+  - Only the owner and permission bits are checked, not access control lists. Windows folder
+    permissions aren't checked at all, and its temp folder is usually inside the user's own
+    folder. A startup file can still change to another folder.
 - **Isolation:** only [options shown to work](agent-launch-validation.md#model-lookup) are
   used. `--safe-mode` turns off Claude's hooks and MCP servers, except hooks from an
   administrator. `--no-extensions` turns off Pi's extensions, so **models that come only
   from them can be missing**. `--standalone` keeps OpenCode from starting its shared
-  background service. **The CLIs can still run anything else that a user has set up, and
+  background service. `OPENCODE_CONFIG_PROJECT_DISABLE=1` keeps it from running plugins in
+  the folders above. **It's always set for OpenCode, even if the target sets or removes it,**
+  and startup files can't change it. **The CLIs can still run anything else that a user has set up, and
   nothing shows that saved history is turned off.**
 - **Time:** there's one deadline for the whole lookup, 30 seconds by default, with up to a
   few seconds more to clean up. The agent's process group is always killed at the end, or
@@ -701,12 +717,12 @@ The profile's ID chooses the lookup:
   | `ProgramLookupFailed` | The program lookup failed in another way. Its error is in `ProbeTarget::program` |
   | `InvalidEnvironment` | A variable name can't be used. Show this as a settings problem |
   | `InvalidCommand` | The program's path can't be used |
-  | `FolderUnavailable` | The private folder couldn't be created |
+  | `FolderUnavailable` | The private folder couldn't be created, or there's no safe place for it |
   | `StartFailed` | The process, or the login shell, couldn't start |
   | `TimedOut` | It didn't finish before the deadline |
   | `Failed` | The agent ended early, or a list command failed. With a login shell, this includes a program that can't start |
   | `Refused` | Claude or Codex answered with an error |
-  | `NoModels` | The agent says that it has none. Pi prints this as text and still exits with 0 |
+  | `NoModels` | The agent has none. Pi says so as text, and OpenCode prints nothing. Both exit with 0. If OpenCode's output was cut short, it's `Unreadable` instead |
   | `Unreadable` | The output doesn't fit the known format, or isn't UTF-8 |
   | `OutputTooLarge`, `TooManyModels`, `TooManyPages` | A limit was reached |
   | `RepeatedCursor` | Codex repeated a page cursor, so its pages would never end |
@@ -716,6 +732,12 @@ The profile's ID chooses the lookup:
   their text can hold account details. The native adapters' sessions fail then too. **A line
   that fits the list's format can still be read as a model.** For OpenCode, that's any
   line with a `/` and no spaces, unless the `/` is first or last.
+- **One OpenCode ID with a space makes its whole list `Unreadable`.** That rule keeps out
+  most startup text. Whether real IDs can have spaces isn't known, because the live check
+  of the format allows them. A launch accepts an ID that's entered by hand.
+- **Line endings:** OpenCode's lines can all end with `\n`, or all with `\r\n`, which its
+  code uses on Windows. Pi's and Antigravity's must end with `\n`, because their Windows
+  output isn't known.
 - **Privacy:** only the fields of `ModelInfo` are kept. Errors, logs and `Debug` never
   include any output. `Debug` hides the models and how many there are, because they can show
   an account's plan and providers. `[probe-models]` log lines have the profile's ID, the

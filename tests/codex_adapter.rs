@@ -179,6 +179,42 @@ fn handshake_native_items_and_early_terminal_result_preserve_evidence() {
     assert_eq!(app.snapshot().last_turn.unwrap().turn_id, "a");
 }
 
+/// A list that isn't answered in time, a late answer and an invalid page only end their own
+/// tickets. The turn that's running still works.
+#[test]
+fn failed_model_lists_never_end_a_turn() {
+    use agent_link::rpc::RpcWriteOutcome;
+
+    let (_temp, app, _events) = spawn("list-failures", CodexLimits::default());
+    start(&app);
+    result(&app.turn_start("x", deadline()).unwrap());
+    let failure = |ticket: &RequestTicket| {
+        let outcome = ticket.wait_until(deadline()).expect("settled");
+        match &*outcome {
+            RequestOutcome::OutcomeUnknown { failure, write } => {
+                assert_eq!(*write, Some(RpcWriteOutcome::Written));
+                failure.clone()
+            }
+            other => panic!("unexpected outcome: {other:?}"),
+        }
+    };
+    // Long enough to be written on a busy computer.
+    let soon = Instant::now() + Duration::from_secs(3);
+    let unanswered = app.model_list(None, 10, soon).unwrap();
+    assert_eq!(failure(&unanswered), Failure::DeadlineExceeded);
+    let page = result(&app.model_list(Some("answer-both"), 10, deadline()).unwrap());
+    assert_eq!(page["data"][0]["model"], "made-up");
+    assert_eq!(failure(&unanswered), Failure::DeadlineExceeded);
+    let invalid = app.model_list(Some("invalid"), 10, deadline()).unwrap();
+    assert_eq!(failure(&invalid), Failure::Protocol);
+
+    assert_eq!(app.failure(), None);
+    assert_eq!(app.snapshot().active_turn.as_deref(), Some("a"));
+    result(&app.turn_steer("a", "more", deadline()).unwrap());
+    result(&app.turn_interrupt("a", deadline()).unwrap());
+    assert_eq!(app.failure(), None);
+}
+
 #[test]
 fn subagent_notifications_preserve_parent_requests_and_owned_connection() {
     for resume in [false, true] {

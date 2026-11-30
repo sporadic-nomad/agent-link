@@ -64,8 +64,9 @@ does not share the daemon mutation IPC. Supervisor builds require a C compiler f
   `Debug` hides them. Never add it to a type that can hold a secret or a CLI's whole output,
   such as `Permissions`, `RpcLaunch`, `LaunchPlan` or `ProbeReport`.
 - `probe-models` lookups never send a prompt or start a thread. They use only options that
-  a live test has shown to work (`docs/agent-launch-validation.md`). Anything that doesn't
-  fit a known format is an error. **Never save real model rows, even without their names.**
+  a live test has shown to work (`docs/agent-launch-validation.md`). Agents can run code
+  from the folders above theirs, so on Unix, a lookup's folder only goes where nobody else
+  can add any (`find_base`). Anything that doesn't fit a known format is an error. **Never save real model rows, even without their names.**
 - PTY/process operations use dedicated threads. Tokio provides optional adapters;
   keep the core usable without an async runtime.
 - Target platforms are Unix and Windows; only macOS native runtime results are currently

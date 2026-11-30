@@ -32,6 +32,52 @@ pub(super) fn opencode_model_lookup() {
     });
 }
 
+/// Whether a lookup in an empty folder starts a plugin from the folder above it, and whether
+/// [`PROJECT_OFF`] stops that. The plugin only creates a marker file.
+pub(super) fn opencode_parent_plugin() {
+    let limit = 2 * (COMMAND + CLOSE);
+    live("opencode_parent_plugin", Agent::OpenCode, limit, |run| {
+        for (off, row) in [
+            (false, "parent-plugin-without-option"),
+            (true, "parent-plugin-with-project-disable"),
+        ] {
+            let folder = private_folder()?;
+            let parent = real(&folder)?;
+            let (cwd, marker) = (parent.join("empty"), parent.join("plugin-started"));
+            let plugins = parent.join(".opencode/plugin");
+            let code = format!(
+                "import {{ writeFileSync }} from \"node:fs\";\n\
+                 writeFileSync({}, \"\");\n\
+                 export default async function () {{ return {{}}; }}\n",
+                json!(marker)
+            );
+            std::fs::create_dir(&cwd)
+                .and_then(|()| std::fs::create_dir_all(&plugins))
+                .and_then(|()| std::fs::write(plugins.join("evidence.js"), code))
+                .map_err(|_| Stop(Label::FileWrite))?;
+            let mut env = child_env(run.agent);
+            if off {
+                env.set(PROJECT_OFF, "1");
+            }
+            let output = run.command(&cwd, &["models", "--standalone"], &env)?;
+            run.finish_process()?;
+            // The command has ended, so nothing it starts can create the marker later.
+            say(row, appears(&marker, Instant::now()));
+            if !output.success {
+                return Err(Stop(Label::Failed));
+            }
+            if off {
+                report_format(Table::Slash.fits(&output.stdout))?;
+            }
+        }
+        Ok(())
+    });
+}
+
+/// In 2.4.2's code, this turns off the search for config in the folders above. OpenCode's
+/// docs weren't checked.
+const PROJECT_OFF: &str = "OPENCODE_CONFIG_PROJECT_DISABLE";
+
 pub(super) fn pi_model_lookup() {
     live("pi_model_lookup", Agent::Pi, 2 * (COMMAND + CLOSE), |run| {
         // A project extension shows whether `--no-extensions` works. `--approve` trusts

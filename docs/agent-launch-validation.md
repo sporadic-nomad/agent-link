@@ -2,7 +2,7 @@
 
 This page records how five installed, signed-in agent CLIs behave when launched without
 a terminal. The tests ran on **November 29, 2026, on macOS 26.3.1 arm64**
-(`macos-aarch64`). **These results apply only to the versions listed here.** Other
+(`macos-aarch64`), except for the sixth round, which ran on November 30. **These results apply only to the versions listed here.** Other
 versions and platforms haven't been tested. This page doesn't change any profile's
 compatibility metadata.
 
@@ -16,8 +16,8 @@ the account has, and the tests can't save anything from a list.** The
 [sign-in samples](../tests/fixtures/sign-in/README.md) contain only fixed text.
 
 After each of three reviews, some tests ran again on the same day with corrected code. A
-new OpenCode test was added later that day. The CLI versions didn't change between these
-rounds.
+new OpenCode test was added later that day, and another the next day. The CLI versions
+didn't change between these rounds.
 
 - **Second round:** all Codex threads, OpenCode's four permission results and the options
   it offers, and all three Antigravity key tests. One key test was new. It also included
@@ -30,6 +30,8 @@ rounds.
 - **Fifth round:** the new OpenCode test of `OPENCODE_CONFIG_CONTENT`, run twice. The first
   run's subagent control didn't ask, so it couldn't show anything about subagents. Both
   runs are [recorded below](#opencode-sessions).
+- **Sixth round, on November 30:** the new OpenCode test of a plugin in the folder above,
+  run once. It [looked up models twice](#model-lookup) and sent no prompt.
 
 Every other result comes from the first round. [Some tests have changed since they last
 ran](#changes-since-the-tests-ran).
@@ -102,7 +104,8 @@ models, providers or plans an account has.
 | Codex 0.172.0 | macos-aarch64 | Lookup with `-c features.hooks=false` | `not-proven` | The lookup works with it. |
 | Codex 0.172.0 | macos-aarch64 | Lookup with `-c history.persistence="none"` | `not-proven` | The lookup works with it. |
 | OpenCode 2.4.2 | macos-aarch64 | `opencode models --standalone` | `completed`, `known-format: yes` | **Always use `--standalone`.** Without it, OpenCode can start its shared background service, which keeps running. Each line is `provider/model`. A model name could contain another `/`, so split at the first one. |
-| OpenCode 2.4.2 | macos-aarch64 | Turn off hooks, MCP and saved history during lookup | `none` | Plugins, MCP servers and saved data may still be used. |
+| OpenCode 2.4.2 | macos-aarch64 | Lookup in an empty folder, with a marker plugin in `.opencode/plugin/` in the folder above | `parent-plugin-without-option: started`, `parent-plugin-with-project-disable: not-observed`, `known-format: yes` | **An empty folder isn't enough. By default, OpenCode runs plugins from the folder above, even for `models`.** Always set `OPENCODE_CONFIG_PROJECT_DISABLE=1`. Reading the 2.4.2 binary shows that it searches every folder up to `/`, but the test had only one above. The marker was checked once the command had ended. |
+| OpenCode 2.4.2 | macos-aarch64 | Turn off hooks, MCP and saved history during lookup | `none` | The user's own plugins, MCP servers and saved data may still be used. |
 | Pi 1.7.0 | macos-aarch64 | `pi --list-models` | `completed`, `known-format: yes` | No labels, efforts or defaults are shown. |
 | Pi 1.7.0 | macos-aarch64 | Lookup with a marker extension, which is how Pi adds hooks | `extension-without-option: started`, `extension-with-no-extensions: not-observed` | Use `--no-extensions`. Models that come only from extensions may then be missing. |
 | Pi 1.7.0 | macos-aarch64 | Lookup with `--no-mcp` | `not-proven` | The lookup works with it. |
@@ -294,6 +297,9 @@ Two variables aren't in any help text, so these descriptions come from the offic
 
 Antigravity's troubleshooting page says to set `AGY_CLI_DISABLE_AUTO_UPDATE` to `true`.
 
+`OPENCODE_CONFIG_PROJECT_DISABLE` comes from reading the 2.4.2 binary, which uses it to turn
+off project config. OpenCode's docs weren't checked. Only the value `1` was tested.
+
 ## Changes since the tests ran
 
 Some tests have changed since they last ran. Offline tests run most of the changed code
@@ -333,7 +339,8 @@ The tests use real accounts and delete only their own temporary folders. The CLI
   turn.
 - **OpenCode:** sessions, including those for subagents. Each run of its restore test
   saved one without a turn. The fifth round ran seven prompts, each in its own session. Its
-  setting wasn't saved.
+  setting wasn't saved. The sixth round sent no prompt. Its plugin only created a file in
+  its own temporary folder.
 - **Antigravity:** one session with no prompt in its normal home. The sandboxed sessions
   could write only to temporary folders.
 - **Any CLI:** logs, caches, usage records and refreshed sign-ins.
@@ -349,6 +356,8 @@ The tests use real accounts and delete only their own temporary folders. The CLI
 - `OPENCODE_CONFIG_CONTENT` with any other action (such as edits, shell commands, web
   access or MCP), another agent or a nested subagent, together with other settings,
   managed settings or agent rules, or in a terminal
+- Config, MCP servers or other kinds of plugin in the folders above OpenCode's, or a
+  plugin more than one folder up. Whether the other CLIs use anything from those folders.
 - Any answer to a permission request except ACP's `cancelled` outcome, including
   `reject_once`
 - Changing a model or effort through ACP. A later, separate check did this

@@ -5,6 +5,7 @@
 //! [`CodexAppServer::failure`] even when events are full. Every admitted request has an
 //! absolute deadline covering queueing, writing and response observation. EOF, invalid
 //! protocol, timeout and shutdown settle all tickets; unknown mutations are never resent.
+//! The one exception is [`CodexAppServer::model_list`], whose failures can be its own.
 //! Failed write receipts stop further dispatch while preceding native frames drain to
 //! the ordered transport EOF/error. Request/approval deadlines and event limits still
 //! apply during draining; receipts cannot replace an on-time native response.
@@ -98,6 +99,14 @@ enum Action {
 }
 
 type Pending = crate::protocol::Pending<Action, RequestOutcome, ReplyOutcome>;
+
+/// How the request's write ended, if it has.
+fn finished_write(pending: &Pending) -> Option<crate::rpc::RpcWriteOutcome> {
+    match pending.receipt.as_ref()?.status() {
+        crate::rpc::RpcWriteStatus::Finished(outcome) => Some(outcome),
+        _ => None,
+    }
+}
 
 struct PendingApproval {
     nonce: u64,
@@ -364,8 +373,15 @@ impl CodexAppServer {
     }
 
     /// Asks for one page of the models that Codex offers, without a thread. It needs
-    /// initialization, and works before, during and after a thread or turn. It never
-    /// delays or changes either.
+    /// initialization, and works before, during and after a thread or turn. Starting it
+    /// never blocks or changes either.
+    ///
+    /// **If it fails, that usually ends only its own ticket.** If it isn't answered in time,
+    /// or its page doesn't fit, the ticket's outcome is [`RequestOutcome::OutcomeUnknown`],
+    /// with [`Failure::DeadlineExceeded`] or [`Failure::Protocol`]. The connection and any
+    /// turn continue, [`Self::failure`] stays unset, and a late answer is ignored. **If the
+    /// request isn't fully written by its deadline, the connection still ends,** as it does
+    /// for every other request. So does a message that isn't valid JSON.
     ///
     /// `cursor` is the last page's `nextCursor`, or `None` for the first page. **Use it
     /// exactly as it is, and stop if one repeats.** This doesn't follow pages or limit how
@@ -373,8 +389,7 @@ impl CodexAppServer {
     ///
     /// The result is the whole native page: a list in `data`, and a `nextCursor` unless
     /// it's the last page. Its known fields are checked first, and unknown ones are kept. A
-    /// page that doesn't fit is never returned. As with any other invalid result, the
-    /// connection ends with [`Failure::Protocol`].
+    /// page that doesn't fit is never returned.
     pub fn model_list(
         &self,
         cursor: Option<&str>,
@@ -735,11 +750,8 @@ impl Shared {
             // close must be able to help settle tickets even after failure is set.
             for p in &mut state.pending {
                 if let Some(completion) = &p.request {
+                    let write = finished_write(p);
                     let outcome = p.request_outcome.get_or_insert_with(|| {
-                        let write = p.receipt.as_ref().and_then(|r| match r.status() {
-                            crate::rpc::RpcWriteStatus::Finished(outcome) => Some(outcome),
-                            _ => None,
-                        });
                         if !p.dispatched
                             || matches!(write, Some(crate::rpc::RpcWriteOutcome::NotWritten(_)))
                         {

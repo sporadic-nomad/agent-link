@@ -90,6 +90,44 @@ fn lookups_turn_off_updates_unless_the_policy_decides() {
     assert_eq!(removed, None);
 }
 
+/// Without this, OpenCode runs plugins from the folders above its own. So it's always on,
+/// whatever the target, the inherited environment or the startup files say.
+#[test]
+fn opencode_never_searches_the_folders_above_whatever_the_target_says() {
+    const NAME: &str = "OPENCODE_CONFIG_PROJECT_DISABLE";
+    const OLD_NAME: &str = "OPENCODE_DISABLE_PROJECT_CONFIG";
+    let changes: [fn(&mut Lookup); 5] = [
+        |_| (),
+        |lookup| {
+            lookup.env.set(NAME, "0").set(OLD_NAME, "0");
+        },
+        |lookup| {
+            lookup.env.remove(NAME);
+        },
+        |lookup| {
+            lookup.env.set(NAME, "0").remove(NAME).remove(NAME);
+        },
+        |lookup| lookup.without = vec![NAME],
+    ];
+    for shell in login_shells() {
+        for change in changes {
+            let mut lookup = lookup(Some("opencode-2.4.2.txt")).through(&shell);
+            change(&mut lookup);
+            let script = shell.export(NAME, "0") + &shell.export(OLD_NAME, "0");
+            lookup.home.startup(&shell, &script);
+            let (result, report) = lookup.run("opencode");
+            assert!(result.is_ok(), "{}", shell.path);
+            assert_eq!(report.var(NAME), Some("1"), "{}", shell.path);
+        }
+    }
+    // No other agent gets it.
+    for (id, output) in AGENTS.into_iter().filter(|(id, _)| *id != "opencode") {
+        let (result, report) = lookup(output).run(id);
+        assert!(result.is_ok(), "{id}");
+        assert_eq!(report.var(NAME), None, "{id}");
+    }
+}
+
 /// Startup files print before the agent does. Their text can hold account details, so it's
 /// never read as a model, and the lookup fails instead.
 #[test]

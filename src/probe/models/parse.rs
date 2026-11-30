@@ -44,9 +44,14 @@ fn claude_model(model: &Value) -> Option<ModelInfo> {
 }
 
 /// Each line is `provider/model`. A model's name can contain more slashes. Neither can
-/// contain spaces, because most startup text does.
+/// contain spaces, because most startup text does. **So one ID with a space makes the
+/// whole list unreadable.** Whether real ones can have any isn't known.
+///
+/// Lines end as they do on the agent's platform. A mix of endings isn't accepted, because
+/// what's left of the other one counts as a space.
 pub(super) fn opencode(text: &str) -> Result<ModelList> {
-    read_lines(text, |line| {
+    let end = if text.ends_with("\r\n") { "\r\n" } else { "\n" };
+    read_lines(text, end, |line| {
         let (provider, model) = line.split_once('/')?;
         let fits = !provider.is_empty() && !model.is_empty() && !line.contains(char::is_whitespace);
         fits.then(|| ModelInfo::new(line))
@@ -55,7 +60,7 @@ pub(super) fn opencode(text: &str) -> Result<ModelList> {
 
 /// Each line is a model, one tab and a label.
 pub(super) fn antigravity(text: &str) -> Result<ModelList> {
-    read_lines(text, |line| {
+    read_lines(text, "\n", |line| {
         // Another tab would be a control character in the label, which is refused.
         let (id, label) = line.split_once('\t')?;
         let label = Some(label.to_owned()).filter(|label| !label.trim().is_empty())?;
@@ -85,7 +90,7 @@ pub(super) fn pi(text: &str) -> Result<ModelList> {
         Some((header.len(), starts, rows))
     });
     let (width, starts, rows) = table.ok_or(ModelProbeError::Unreadable)?;
-    read_lines(rows, |row| {
+    read_lines(rows, "\n", |row| {
         let [provider, model, context, max_out, thinking, images] = pi_cells(row, width, &starts)?;
         let fits = [context, max_out].iter().all(|cell| is_pi_size(cell))
             && [thinking, images]
@@ -145,10 +150,14 @@ fn is_pi_size(cell: &str) -> bool {
     digits(whole) && digits(part)
 }
 
-/// Every line must end with a newline. Without one, the last could be part of a longer one.
-fn read_lines(text: &str, read: impl Fn(&str) -> Option<ModelInfo>) -> Result<ModelList> {
-    let text = text.strip_suffix('\n');
-    read_all(text.ok_or(ModelProbeError::Unreadable)?.split('\n'), read)
+/// Every line must end with `end`. Without it, the last could be part of a longer one.
+fn read_lines(
+    text: &str,
+    end: &str,
+    read: impl Fn(&str) -> Option<ModelInfo>,
+) -> Result<ModelList> {
+    let text = text.strip_suffix(end);
+    read_all(text.ok_or(ModelProbeError::Unreadable)?.split(end), read)
 }
 
 fn read_all<T>(

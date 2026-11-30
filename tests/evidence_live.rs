@@ -124,6 +124,12 @@ fn opencode_model_lookup() {
 }
 
 #[test]
+#[ignore = "live: uses the signed-in OpenCode account; sends no prompt"]
+fn opencode_parent_plugin() {
+    lists::opencode_parent_plugin();
+}
+
+#[test]
 #[ignore = "live: uses the signed-in Pi account; sends no prompt"]
 fn pi_model_lookup() {
     lists::pi_model_lookup();

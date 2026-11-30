@@ -174,6 +174,14 @@ fn every_sample_is_read_in_order() {
     );
 }
 
+/// OpenCode ends its lines as the platform does, so that's CRLF on Windows.
+#[test]
+fn opencode_can_end_every_line_with_crlf() {
+    let list = parse::opencode(&OPENCODE.replace('\n', "\r\n")).unwrap();
+    assert_eq!(rows(&list), rows(&parse::opencode(OPENCODE).unwrap()));
+    assert_eq!(ids(&parse::opencode("p/a\r\n")), ["p/a"]);
+}
+
 #[test]
 fn only_what_the_agent_reports_is_filled_in() {
     for (fields, efforts) in [
@@ -420,7 +428,6 @@ fn broken(sample: &str) -> Vec<String> {
         // It could be part of a longer name.
         without_newline.into(),
         sample[..sample.len() - 3].into(),
-        sample.replace('\n', "\r\n"),
         format!("{sample}\n"),
         format!("\n{sample}"),
         format!("{first}\n\n{rest}"),
@@ -452,7 +459,21 @@ fn a_malformed_text_list_is_never_a_list() {
             assert_eq!(result, Some(ModelProbeError::Unreadable), "{text:?}");
         }
     }
+    // Their Windows output isn't known.
+    for (sample, read) in [(PI, parse::pi as Read), (ANTIGRAVITY, parse::antigravity)] {
+        let result = read(&sample.replace('\n', "\r\n")).err();
+        assert_eq!(result, Some(ModelProbeError::Unreadable));
+    }
     for text in [
+        // Both kinds of line ending.
+        "p/a\np/b\r\n",
+        "p/a\r\np/b\n",
+        "p/a\r\np/b\np/c\r\n",
+        "p/a\r\r\n",
+        "p/a\r\n\r\n",
+        "\r\n",
+        "p/a\r\np/b",
+        "p/a\r",
         "/made-up\n",
         "made-up/\n",
         " /made-up\n",
@@ -788,30 +809,167 @@ mod commands {
             assert!(env.contains("PATH=/usr/bin:/bin\n"), "{id}: {env}");
             let updates = env.contains("AGY_CLI_DISABLE_AUTO_UPDATE=true\n");
             assert_eq!(updates, id == "antigravity", "{id}: {env}");
+            let project = env.contains("OPENCODE_CONFIG_PROJECT_DISABLE=1\n");
+            assert_eq!(project, id == "opencode", "{id}: {env}");
         }
     }
 
-    /// A CLI that reads its input gets none, and doesn't wait for the host's. This runs
-    /// again in its own process, with input that stays open.
+    const CHILD: &str = "AGENT_LINK_TEST_MODELS_CHILD";
+
+    /// Runs the test `name` again in its own process, with these variables and with input
+    /// that stays open. An empty value removes one. Returns whether this is that process.
+    fn in_own_process(name: &str, vars: &[(&str, &Path)]) -> bool {
+        if std::env::var_os(CHILD).is_some() {
+            return true;
+        }
+        let module = module_path!().split_once("::").unwrap().1;
+        let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+        for (name, value) in vars {
+            match value.as_os_str().is_empty() {
+                true => command.env_remove(name),
+                false => command.env(name, value),
+            };
+        }
+        let mut child = command
+            .args(["--exact", &format!("{module}::{name}"), "--nocapture"])
+            .env(CHILD, "1")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let open = child.stdin.take();
+        let output = child.wait_with_output().unwrap();
+        drop(open);
+        let text = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "{text}");
+        assert!(text.contains("1 passed"), "{text}");
+        false
+    }
+
+    fn set_mode(path: &Path, mode: u32) {
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    /// Agents look for settings in the folders above theirs, and can run code from them. So
+    /// nobody else can be able to add any.
+    #[test]
+    fn a_folder_is_never_used_if_others_can_change_one_above_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let top = dir.path().canonicalize().unwrap();
+        let base = top.join("middle/base");
+        std::fs::create_dir_all(&base).unwrap();
+        // SAFETY: only reads this process's own user ID.
+        let user = unsafe { libc::geteuid() };
+        let find = |bases: &[&Path]| find_base(bases.iter().map(|base| base.to_path_buf()), user);
+        assert_eq!(find(&[&base]), Some(base.clone()));
+
+        // Everyone, only the group, and everyone with a sticky bit, as for `/tmp`.
+        for changed in [&base, &top.join("middle"), &top] {
+            for mode in [0o707, 0o777, 0o770, 0o702, 0o720, 0o1777] {
+                set_mode(changed, mode);
+                assert_eq!(find(&[&base]), None, "{mode:o} {}", changed.display());
+            }
+            // Others can look, but not change anything.
+            for mode in [0o755, 0o700, 0o2755] {
+                set_mode(changed, mode);
+                let found = find(&[&base]);
+                assert_eq!(found, Some(base.clone()), "{mode:o} {}", changed.display());
+            }
+        }
+
+        // Nor if they own one, because then they can change its permissions.
+        let other = |base: &Path| find_base([base.to_path_buf()].into_iter(), user + 1);
+        if user != 0 {
+            assert_eq!(other(&base), None);
+        }
+        // Root owns this one, and everything above it.
+        assert_eq!(other(Path::new("/usr")), Some("/usr".into()));
+
+        // The next one is tried, and a missing one, a file and a relative path are skipped.
+        let good = top.join("good");
+        std::fs::create_dir(&good).unwrap();
+        std::fs::write(top.join("file"), "").unwrap();
+        set_mode(&top.join("middle"), 0o777);
+        let skipped: [&Path; 5] = [
+            &base,
+            &top.join("missing"),
+            &top.join("file"),
+            Path::new("."),
+            Path::new(""),
+        ];
+        assert_eq!(find(&skipped), None);
+        let mut all = skipped.to_vec();
+        all.push(&good);
+        assert_eq!(find(&all), Some(good.clone()));
+        assert_eq!(find(&[&good, &base]), Some(good.clone()));
+
+        // Even if a relative path leads to a good one.
+        let here = std::env::current_dir().unwrap();
+        let to_root: PathBuf = here.ancestors().skip(1).map(|_| "..").collect();
+        let relative = to_root.join(good.strip_prefix("/").unwrap());
+        assert_eq!(relative.canonicalize().unwrap(), good);
+        assert_eq!(find(&[&relative]), None);
+
+        // What counts is where a symlink leads, and the result has none.
+        let [to_good, to_base] = ["to-good", "to-base"].map(|name| top.join(name));
+        std::os::unix::fs::symlink(&good, &to_good).unwrap();
+        std::os::unix::fs::symlink(&base, &to_base).unwrap();
+        assert_eq!(find(&[&to_good]), Some(good));
+        assert_eq!(find(&[&to_base]), None);
+        set_mode(&top.join("middle"), 0o755);
+    }
+
+    /// The temp folder, then `XDG_RUNTIME_DIR`. If neither will do, nothing starts.
+    #[test]
+    fn lookups_use_only_a_folder_that_others_cannot_change() {
+        const NAME: &str = "lookups_use_only_a_folder_that_others_cannot_change";
+        const EXPECTED: &str = "AGENT_LINK_TEST_MODELS_BASE";
+        if std::env::var_os(CHILD).is_none() {
+            let dir = tempfile::tempdir().unwrap();
+            let dir = dir.path().canonicalize().unwrap();
+            let [temp, runtime, shared] = ["temp", "runtime", "shared"].map(|name| {
+                let path = dir.join(name);
+                std::fs::create_dir(&path).unwrap();
+                path
+            });
+            set_mode(&shared, 0o1777);
+            let none = Path::new("");
+            for (tmp, xdg, expected) in [
+                (&*temp, &*runtime, &*temp),
+                (&shared, &runtime, &runtime),
+                (&shared, &shared, none),
+                (&shared, none, none),
+            ] {
+                let vars = [
+                    ("TMPDIR", tmp),
+                    ("XDG_RUNTIME_DIR", xdg),
+                    (EXPECTED, expected),
+                ];
+                assert!(!in_own_process(NAME, &vars));
+            }
+            return;
+        }
+        let expected = std::env::var_os(EXPECTED).map(PathBuf::from);
+        for id in LOOKUPS {
+            let mut stub = Stub::new("pwd -P > \"$STUB/cwd\"");
+            let Some(expected) = &expected else {
+                let started = watch(&mut stub);
+                let result = stub.run(id).err();
+                assert_eq!(result, Some(ModelProbeError::FolderUnavailable), "{id}");
+                assert!(!started.exists(), "{id}");
+                continue;
+            };
+            assert!(stub.run(id).is_err(), "{id}: the stub prints no list");
+            let cwd = stub.read("cwd");
+            let cwd = Path::new(cwd.trim_end());
+            assert_eq!(cwd.parent(), Some(&**expected), "{id}");
+        }
+    }
+
+    /// A CLI that reads its input gets none, and doesn't wait for the host's.
     #[test]
     fn list_commands_get_no_input() {
-        const CHILD: &str = "AGENT_LINK_TEST_MODELS_CHILD";
-        if std::env::var_os(CHILD).is_none() {
-            let name = concat!(module_path!(), "::list_commands_get_no_input");
-            let name = name.split_once("::").unwrap().1;
-            let mut child = std::process::Command::new(std::env::current_exe().unwrap())
-                .args(["--exact", name, "--nocapture"])
-                .env(CHILD, "1")
-                .stdin(Stdio::piped())
-                .stdout(Stdio::piped())
-                .spawn()
-                .unwrap();
-            let open = child.stdin.take();
-            let output = child.wait_with_output().unwrap();
-            drop(open);
-            let text = String::from_utf8_lossy(&output.stdout);
-            assert!(output.status.success(), "{text}");
-            assert!(text.contains("1 passed"), "{text}");
+        if !in_own_process("list_commands_get_no_input", &[]) {
             return;
         }
         for (id, sample, _) in AGENTS {
@@ -856,6 +1014,11 @@ mod commands {
     fn a_command_that_fails_is_never_a_list() {
         for (id, sample, _) in AGENTS {
             let stub = Stub::new("cat \"$STUB/output\"\n. \"$STUB/end\"");
+            // Only OpenCode prints nothing if it has no models.
+            let silent = match id {
+                "opencode" => ModelProbeError::NoModels,
+                _ => ModelProbeError::Unreadable,
+            };
             for (text, end, expected) in [
                 (sample, "exit 1", ModelProbeError::Failed),
                 (sample, "kill -9 $$", ModelProbeError::Failed),
@@ -868,8 +1031,10 @@ mod commands {
                     ModelProbeError::Unreadable,
                 ),
                 (sample, "echo", ModelProbeError::Unreadable),
-                ("", "", ModelProbeError::Unreadable),
-                ("", "echo made-up/a >&2", ModelProbeError::Unreadable),
+                ("", "echo", ModelProbeError::Unreadable),
+                ("", "exit 1", ModelProbeError::Failed),
+                ("", "", silent),
+                ("", "echo made-up/a >&2", silent),
             ] {
                 std::fs::write(stub.path("output"), text).unwrap();
                 std::fs::write(stub.path("end"), end).unwrap();
@@ -936,6 +1101,11 @@ mod commands {
         let begun = Instant::now();
         assert_eq!(ids(&stub.run("opencode")).len(), 3);
         assert!(begun.elapsed() < WAIT / 2, "{:?}", begun.elapsed());
+        wait_until_gone(&stub.read("pid"));
+        // If nothing was printed, the rows could be what's missing.
+        std::fs::write(stub.path("output"), "").unwrap();
+        let result = stub.run("opencode").err();
+        assert_eq!(result, Some(ModelProbeError::Unreadable));
         wait_until_gone(&stub.read("pid"));
         // But a row that could have been cut off is still an error.
         std::fs::write(stub.path("output"), OPENCODE.trim_end()).unwrap();

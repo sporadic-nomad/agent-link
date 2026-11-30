@@ -162,9 +162,13 @@ pub enum RequestOutcome {
     RemoteError(Arc<Value>),
     /// No bytes were emitted: the request was not dispatched, or its receipt proves no emission.
     NotSent(Failure),
-    /// No native result was observed; bytes may have reached the provider.
+    /// No native result was observed; bytes may have reached the provider. For
+    /// [`CodexAppServer::model_list`](super::CodexAppServer::model_list), the result can also
+    /// have been invalid, and the connection can still be open.
     OutcomeUnknown {
-        /// Why observation ended.
+        /// Why observation ended. Only
+        /// [`CodexAppServer::failure`](super::CodexAppServer::failure) shows whether the
+        /// connection ended too.
         failure: Failure,
         /// Last terminal transport receipt, if available. Written is not native acceptance.
         write: Option<RpcWriteOutcome>,

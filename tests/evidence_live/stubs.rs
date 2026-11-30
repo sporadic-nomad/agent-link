@@ -81,6 +81,9 @@ while (my $line = <STDIN>) {
 /// Prints the file `list` beside itself as its model list.
 pub(super) const SCRIPTED_LIST: &str = r#"#!/bin/sh
 if [ "$1" = --version ]; then echo '1.2.3'; exit; fi
+if [ -z "$OPENCODE_CONFIG_PROJECT_DISABLE" ] && [ -f ../.opencode/plugin/evidence.js ]; then
+  : > ../plugin-started
+fi
 /bin/cat "${0%/*}/list"
 "#;
 

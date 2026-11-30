@@ -34,6 +34,7 @@ pub(super) fn run(scene: &str) {
     let mut turn_request = None;
     let mut turn_starts = 0;
     let mut thread_requests = 0;
+    let mut unanswered_list = None;
     for line in std::io::stdin().lock().lines() {
         let request: Value = serde_json::from_str(&line.unwrap()).unwrap();
         match request.get("method").and_then(Value::as_str) {
@@ -169,11 +170,24 @@ pub(super) fn run(scene: &str) {
                     } else {
                         emit(&fixtures["approval"]);
                     }
-                } else if matches!(scene, "interrupt" | "subagent") {
+                } else if matches!(scene, "interrupt" | "subagent" | "list-failures") {
                     response(&request, &json!({"turn":{"id":"a","status":"inProgress"}}));
                 } else {
                     emit(&fixtures["completed"]); // Terminal notification BEFORE response.
                     response(&request, &json!({"turn":{"id":"a","status":"inProgress"}}));
+                }
+            }
+            // Doesn't answer the first list until the second one. The third gets an invalid
+            // page.
+            Some("model/list") if scene == "list-failures" => {
+                let page = json!({"data":[{"model":"made-up"}],"nextCursor":null});
+                match request["params"]["cursor"].as_str() {
+                    None => unanswered_list = Some(request),
+                    Some("answer-both") => {
+                        response(&unanswered_list.take().unwrap(), &page);
+                        response(&request, &page);
+                    }
+                    Some(_) => response(&request, &json!({"data":"made-up"})),
                 }
             }
             Some("turn/steer") => {

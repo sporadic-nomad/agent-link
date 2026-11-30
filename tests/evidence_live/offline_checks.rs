@@ -259,6 +259,11 @@ pub(super) fn model_lookups_print_one_answer_about_the_list_and_save_nothing() {
             "opencode",
             "example-private-model/x\n",
         ),
+        (
+            "opencode_parent_plugin",
+            "opencode",
+            "example-private-model/x\n",
+        ),
         ("pi_model_lookup", "pi", padded),
         (
             "antigravity_model_lookup",
@@ -271,6 +276,11 @@ pub(super) fn model_lookups_print_one_answer_about_the_list_and_save_nothing() {
         std::fs::write(folder.path().join("list"), list).unwrap();
         let (passed, rows) = check_stub(check, &program);
         assert!(passed && has(&rows, "known-format: yes"));
+        if check == "opencode_parent_plugin" {
+            assert!(has(&rows, "parent-plugin-without-option: started"));
+            let off = "parent-plugin-with-project-disable: not-observed";
+            assert!(has(&rows, off));
+        }
         // Nothing else about the list is printed.
         let known = [
             "platform",
@@ -278,6 +288,8 @@ pub(super) fn model_lookups_print_one_answer_about_the_list_and_save_nothing() {
             "processes-killed-after-close",
             "extension-without-option",
             "extension-with-no-extensions",
+            "parent-plugin-without-option",
+            "parent-plugin-with-project-disable",
             "stderr-empty",
             "known-format",
             "version-after",

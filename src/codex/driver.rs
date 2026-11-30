@@ -93,6 +93,7 @@ pub(super) fn run_loop(
 pub(super) fn maintenance(shared: &Shared) -> Result<WriteState, Failure> {
     let now = Instant::now();
     let mut completed = Vec::new();
+    let mut late_lists = Vec::new();
     let mut writes = WriteState::Open;
     let failure = {
         let mut state = lock(&shared.state);
@@ -105,6 +106,18 @@ pub(super) fn maintenance(shared: &Shared) -> Result<WriteState, Failure> {
         let mut failure = None;
         state.pending.retain_mut(|p| {
             let status = p.receipt.as_ref().map(RpcWriteReceipt::status);
+            // A list changes nothing, so once all of it is written, being late only ends
+            // its own ticket. It's committed here, like a response, and the next pass
+            // removes it.
+            let written = status == Some(RpcWriteStatus::Finished(RpcWriteOutcome::Written));
+            let is_open_list = matches!(p.action, Action::ModelList) && !p.responded;
+            if is_open_list && written && p.deadline <= now {
+                let outcome = list_failure(p, Failure::DeadlineExceeded);
+                p.responded = true;
+                p.request_outcome = Some(outcome.clone());
+                late_lists.extend(p.request.clone().map(|request| (request, outcome)));
+                return true;
+            }
             match status {
                 Some(RpcWriteStatus::Finished(RpcWriteOutcome::Written)) if p.responded => {
                     if let Some(reply) = &p.reply {
@@ -148,6 +161,9 @@ pub(super) fn maintenance(shared: &Shared) -> Result<WriteState, Failure> {
         }
         failure
     };
+    for (request, outcome) in late_lists {
+        request.finish(outcome);
+    }
     for completion in &completed {
         completion.finish(ReplyOutcome::Written);
     }
@@ -157,6 +173,14 @@ pub(super) fn maintenance(shared: &Shared) -> Result<WriteState, Failure> {
             .retain(|p| p.reply.as_ref().is_none_or(|reply| reply.get().is_none()));
     }
     failure.map_or(Ok(writes), Err)
+}
+
+/// For a list that failed on its own, while the connection stays open.
+fn list_failure(pending: &Pending, failure: Failure) -> RequestOutcome {
+    RequestOutcome::OutcomeUnknown {
+        failure,
+        write: finished_write(pending),
+    }
 }
 
 fn dispatch(
@@ -358,13 +382,13 @@ fn response(shared: &Shared, seq: u64, id: &Value, value: &Value) -> Result<(), 
         if p.responded {
             return Ok(());
         }
-        if p.deadline <= Instant::now() {
-            return Err(Failure::DeadlineExceeded);
-        }
         let action = p.action.clone();
-        let outcome = if let Some(result) = value.get("result") {
-            apply_result(shared, &mut state, seq, &action, result)?;
-            RequestOutcome::Response(Arc::new(result.clone()))
+        let is_late = p.deadline <= Instant::now();
+        let applied = if is_late {
+            Err(Failure::DeadlineExceeded)
+        } else if let Some(result) = value.get("result") {
+            apply_result(shared, &mut state, seq, &action, result)
+                .map(|()| RequestOutcome::Response(Arc::new(result.clone())))
         } else {
             // A resume refusal never changes identity or falls back to thread/start.
             // The provisional identity remains unusable without a successful thread result.
@@ -378,9 +402,19 @@ fn response(shared: &Shared, seq: u64, id: &Value, value: &Value) -> Result<(), 
                 Action::TurnStart | Action::Steer(_) => state.mutation_pending = false,
                 _ => {}
             }
-            RequestOutcome::RemoteError(Arc::new(value["error"].clone()))
+            Ok(RequestOutcome::RemoteError(Arc::new(
+                value["error"].clone(),
+            )))
         };
         let p = &mut state.pending[index];
+        let outcome = match applied {
+            Ok(outcome) => outcome,
+            // Any answer shows that Codex got the whole list request, even if its receipt
+            // is behind. It changes nothing, so only its own ticket ends. The write must
+            // still finish by the deadline, as for every answered request.
+            Err(failure) if matches!(action, Action::ModelList) => list_failure(p, failure),
+            Err(failure) => return Err(failure),
+        };
         p.responded = true;
         // Shutdown can publish this same outcome if it races the finish below.
         p.request_outcome = Some(outcome.clone());

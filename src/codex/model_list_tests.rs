@@ -1,6 +1,7 @@
-//! `model/list`: when it's allowed, what it sends, which pages it accepts, and that it never
-//! gets in the way of a thread or turn.
+//! `model/list`: when it's allowed, what it sends, which pages it accepts, and that neither
+//! it nor its failures get in the way of a thread or turn.
 use super::*;
+use crate::rpc::{RpcWriteFailure, RpcWriteOutcome};
 
 /// The sample's pages. Every name in it is made up.
 fn pages() -> Vec<Value> {
@@ -102,7 +103,7 @@ fn it_never_blocks_a_thread_or_turn_and_neither_blocks_it() {
     assert_eq!(app.failure(), None);
 }
 
-/// The result of a request that gets `page`, or the connection's failure.
+/// The result of a request that gets `page`, or that request's failure.
 fn answer(page: Value) -> Result<Value, Failure> {
     let (app, _events) = initialized();
     let ticket = app.model_list(None, 10, deadline()).unwrap();
@@ -111,7 +112,10 @@ fn answer(page: Value) -> Result<Value, Failure> {
     match &*ticket.outcome().expect("settled") {
         RequestOutcome::Response(result) => Ok((**result).clone()),
         RequestOutcome::OutcomeUnknown { failure, .. } => {
-            assert_eq!(app.failure(), Some(failure.clone()));
+            assert_eq!(app.failure(), None);
+            // The connection still works.
+            let thread = app.thread_start(json!({}), deadline()).unwrap();
+            response(&app, &thread, json!({"thread":{"id":"t","turns":[]}}));
             Err(failure.clone())
         }
         other => panic!("{other:?}"),
@@ -179,4 +183,226 @@ fn an_invalid_page_is_never_returned() {
     ] {
         assert_eq!(answer(page.clone()), Err(Failure::Protocol), "{page}");
     }
+}
+
+/// Changes the request's own record.
+fn change(app: &CodexAppServer, ticket: &RequestTicket, change: impl FnOnce(&mut Pending)) {
+    let mut state = lock(&app.shared.state);
+    let mut pending = state.pending.iter_mut();
+    change(
+        pending
+            .find(|p| p.id.as_deref() == Some(ticket.id()))
+            .unwrap(),
+    );
+}
+
+/// Sends it, with this result of the write. `None` means that it hasn't finished.
+fn write(app: &CodexAppServer, ticket: &RequestTicket, outcome: Option<RpcWriteOutcome>) {
+    publish(app, ticket);
+    let receipt = outcome.map(RpcWriteReceipt::finished_for_test);
+    change(app, ticket, |p| p.receipt = receipt);
+}
+
+fn expire(app: &CodexAppServer, ticket: &RequestTicket) {
+    change(app, ticket, |p| p.deadline = Instant::now());
+}
+
+/// One pass of the dispatcher, without any input.
+fn maintain(app: &CodexAppServer) {
+    if let Err(failure) = driver::maintenance(&app.shared) {
+        app.shared.stop(failure);
+    }
+}
+
+/// A connection with an active turn `a`, and a list that hasn't been sent.
+fn list_during_a_turn() -> (CodexAppServer, CodexEvents, RequestTicket) {
+    let (app, events) = ready(CodexLimits::default());
+    let start = app.turn_start("x", deadline()).unwrap();
+    let started = json!({"turn":{"id":"a","status":"inProgress"}});
+    response(&app, &start, started);
+    lock(&app.shared.state).pending.clear(); // completed setup writes
+    let ticket = app.model_list(None, 10, deadline()).unwrap();
+    (app, events, ticket)
+}
+
+const WRITTEN: Option<RpcWriteOutcome> = Some(RpcWriteOutcome::Written);
+
+#[test]
+fn a_list_that_fails_only_ends_its_own_ticket_even_during_a_turn() {
+    let invalid = || json!({"data": "made-up"});
+    type Fail = fn(&CodexAppServer, &RequestTicket, Value);
+    let reply: Fail = |app, ticket, page| ingress(app, json!({"id": ticket.id(), "result": page}));
+    let missed: Fail = |app, ticket, _| {
+        expire(app, ticket);
+        maintain(app);
+    };
+    // The answer comes after the deadline, but before the dispatcher notices.
+    let late: Fail = |app, ticket, _| {
+        expire(app, ticket);
+        ingress(app, json!({"id": ticket.id(), "result": pages()[0]}));
+    };
+    for (fail, receipt, expected) in [
+        (missed, WRITTEN, Failure::DeadlineExceeded),
+        (late, WRITTEN, Failure::DeadlineExceeded),
+        (reply, WRITTEN, Failure::Protocol),
+        // An answer shows that Codex got the request, even if the receipt is behind.
+        (late, None, Failure::DeadlineExceeded),
+        (reply, None, Failure::Protocol),
+    ] {
+        let (app, _events, ticket) = list_during_a_turn();
+        write(&app, &ticket, receipt);
+        fail(&app, &ticket, invalid());
+        let outcome = ticket.outcome().expect("settled");
+        let RequestOutcome::OutcomeUnknown { failure, write } = &*outcome else {
+            panic!("{outcome:?}");
+        };
+        assert_eq!((failure, *write), (&expected, receipt));
+        assert_eq!(app.failure(), None);
+
+        // Answers that come even later change nothing.
+        for page in [pages()[0].clone(), invalid()] {
+            ingress(&app, json!({"id": ticket.id(), "result": page}));
+        }
+        assert!(Arc::ptr_eq(&outcome, &ticket.outcome().unwrap()));
+        assert_eq!(app.snapshot().active_turn.as_deref(), Some("a"));
+        assert_eq!(app.failure(), None);
+
+        // Once the write has finished, it no longer takes up any room.
+        change(&app, &ticket, |p| {
+            p.deadline = deadline();
+            p.receipt = WRITTEN.map(RpcWriteReceipt::finished_for_test);
+        });
+        maintain(&app);
+        assert!(lock(&app.shared.state).pending.is_empty());
+
+        // The turn and later lists still work.
+        let steer = app.turn_steer("a", "more", deadline()).unwrap();
+        response(&app, &steer, json!({"turnId":"a"}));
+        let again = app.model_list(None, 10, deadline()).unwrap();
+        response(&app, &again, pages()[0].clone());
+        let stop = app.turn_interrupt("a", deadline()).unwrap();
+        response(&app, &stop, json!({}));
+        assert_eq!(app.failure(), None);
+    }
+}
+
+/// Part of it could have been written, or could still be.
+#[test]
+fn a_missed_deadline_still_ends_the_connection_unless_the_list_was_written() {
+    let closed = RpcWriteFailure::Closed;
+    for receipt in [
+        None,
+        Some(RpcWriteOutcome::PossiblyWritten(closed)),
+        Some(RpcWriteOutcome::NotWritten(closed)),
+    ] {
+        let (app, _events, ticket) = list_during_a_turn();
+        write(&app, &ticket, receipt);
+        expire(&app, &ticket);
+        maintain(&app);
+        assert_eq!(
+            app.failure(),
+            Some(Failure::DeadlineExceeded),
+            "{receipt:?}"
+        );
+        assert!(ticket.outcome().is_some(), "{receipt:?}");
+    }
+    let (app, _events, ticket) = list_during_a_turn();
+    expire(&app, &ticket);
+    maintain(&app);
+    assert_eq!(app.failure(), Some(Failure::DeadlineExceeded));
+    assert!(matches!(
+        &*ticket.outcome().unwrap(),
+        RequestOutcome::NotSent(Failure::DeadlineExceeded)
+    ));
+}
+
+/// Its write was only answered, and never finished. Every other request has the same rule.
+#[test]
+fn an_answered_list_still_needs_its_write_to_finish_in_time() {
+    let (app, _events, ticket) = list_during_a_turn();
+    write(&app, &ticket, None);
+    ingress(
+        &app,
+        json!({"id": ticket.id(), "result": {"data": "made-up"}}),
+    );
+    assert_eq!(app.failure(), None);
+    expire(&app, &ticket);
+    maintain(&app);
+    assert_eq!(app.failure(), Some(Failure::DeadlineExceeded));
+}
+
+/// A failed request of any other kind still ends the connection.
+#[test]
+fn other_requests_still_end_the_connection() {
+    let (app, _events, _) = list_during_a_turn();
+    let steer = app.turn_steer("a", "more", deadline()).unwrap();
+    write(&app, &steer, WRITTEN);
+    expire(&app, &steer);
+    maintain(&app);
+    assert_eq!(app.failure(), Some(Failure::DeadlineExceeded));
+
+    for (late, expected) in [
+        (true, Failure::DeadlineExceeded),
+        (false, Failure::Protocol),
+    ] {
+        let (app, _events, _) = list_during_a_turn();
+        let steer = app.turn_steer("a", "more", deadline()).unwrap();
+        write(&app, &steer, WRITTEN);
+        if late {
+            expire(&app, &steer);
+        }
+        ingress(&app, json!({"id": steer.id(), "result": {}}));
+        assert_eq!(app.failure(), Some(expected));
+    }
+}
+
+#[test]
+fn close_settles_a_failed_list_while_its_publication_is_paused() {
+    for missed in [false, true] {
+        let (app, _events, ticket) = list_during_a_turn();
+        write(&app, &ticket, WRITTEN);
+        let expected = if missed {
+            expire(&app, &ticket);
+            Failure::DeadlineExceeded
+        } else {
+            Failure::Protocol
+        };
+        std::thread::scope(|scope| {
+            let (paused, resume) = ticket.completion.pause_next_finish();
+            let worker = scope.spawn(|| {
+                if missed {
+                    maintain(&app);
+                } else {
+                    ingress(&app, json!({"id": ticket.id(), "result": {}}));
+                }
+            });
+            paused
+                .recv_deadline(deadline())
+                .expect("publication paused");
+            app.close();
+            let outcome = ticket.outcome().expect("close must settle every ticket");
+            assert_eq!(app.failure(), Some(Failure::Closed));
+            assert!(matches!(
+                &*outcome,
+                RequestOutcome::OutcomeUnknown { failure, .. } if *failure == expected
+            ));
+            drop(resume);
+            worker.join().unwrap();
+            assert!(Arc::ptr_eq(&outcome, &ticket.outcome().unwrap()));
+        });
+    }
+}
+
+/// Otherwise, lists that Codex never answers would fill the queue.
+#[test]
+fn a_list_that_is_never_answered_takes_up_no_room() {
+    let (app, _events, ticket) = list_during_a_turn();
+    write(&app, &ticket, WRITTEN);
+    expire(&app, &ticket);
+    maintain(&app);
+    let outcome = ticket.outcome().expect("settled");
+    maintain(&app);
+    assert!(lock(&app.shared.state).pending.is_empty());
+    assert!(Arc::ptr_eq(&outcome, &ticket.outcome().unwrap()));
+    assert_eq!(app.failure(), None);
 }

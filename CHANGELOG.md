@@ -156,23 +156,30 @@ format. Versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   `codex` and `tempfile`.
   - It takes a `ProbeTarget`, and uses the same program and final environment as
     `probe_profile_detailed`. Each lookup has one deadline (30 seconds by default), a
-    private empty folder, and only isolation options that a live test has shown to work. It
+    private empty folder, and only isolation settings that a live test has shown to work.
+    **OpenCode runs plugins from the folders above its own by default,** so its lookups
+    always set `OPENCODE_CONFIG_PROJECT_DISABLE=1`. On Unix, the folder is only created
+    where nobody but this user and root can change any folder above it: in the temp folder
+    or `XDG_RUNTIME_DIR`. Otherwise, the error is `FolderUnavailable`. Each lookup
     always closes the agent's process group, but not a process that left it.
   - Claude answers `initialize`, Codex lists its models in pages without a thread, and
     OpenCode, Pi and Antigravity have list commands. Cursor and other profiles start
     nothing, and return an empty list marked `ModelSource::Fallback`.
   - `ModelList` has each model's ID, and its label, efforts and defaults if the agent
     reports them. Repeated IDs are removed. Any output that can't be read, or that goes over
-    a limit, is a `ModelProbeError`, and never an empty list. So is Pi's message that there
-    are no models. Stdout is limited to 1 MiB, and lists to 1,000 models and 20 Codex pages.
+    a limit, is a `ModelProbeError`, and never an empty list. If Pi says that there are no
+    models, or OpenCode prints nothing, the error is `NoModels`. One OpenCode ID with a
+    space makes its whole list unreadable. Stdout is limited to 1 MiB, and lists to 1,000
+    models and 20 Codex pages.
   - **If a startup file prints to stdout, the lookup fails.** A line that fits OpenCode's or
     Antigravity's format can still be read as a model.
   - Errors, logs and `Debug` never include output, and `Debug` hides models too.
   - It has only been tested with made-up samples and scripted agents, on macOS.
   [How it works, errors and limits](docs/permissions-and-probes.md#looking-up-models-probe_models)
 - `CodexAppServer::model_list` asks for one page of models. It needs initialization but no
-  thread, and never blocks a turn. Each page is checked before it's returned, and an invalid
-  one ends the connection with `Failure::Protocol`.
+  thread, and never blocks a turn. Each page is checked before it's returned. If it isn't
+  answered in time, or its page is invalid, only its own ticket fails, and any turn
+  continues. If it isn't fully written by its deadline, the connection still ends.
   [Codex methods](docs/rpc-and-native-adapters.md#lifecycle--methods-codexappserver)
 - The new optional `serde` feature adds `Serialize` and `Deserialize` to `SignInMethod`,
   `ProbeResult` and `RuntimeReadiness`, which are fixed values with no text from a CLI. With
