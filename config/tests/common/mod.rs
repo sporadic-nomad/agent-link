@@ -25,6 +25,10 @@ pub struct TestProfile {
     pub overrides: RpcOverrides,
     /// Whether terminal launches can choose a model.
     pub terminal_model: bool,
+    /// Supply a distinct profile that leaves trust to the operator.
+    pub leave_trust_copy: bool,
+    /// Synthetic login-status command for tests that observe both subprocesses.
+    pub login_check: Option<agent_link::agent::LoginCheck>,
     /// Whether both kinds of launch refuse a model without a `/`.
     pub needs_provider: bool,
     /// Whether both kinds of launch refuse a model without an effort.
@@ -50,6 +54,8 @@ pub struct TestProfile {
     pub private_rpc_error: Option<&'static str>,
     /// A pair of options that may be used separately but never together.
     pub incompatible_args: Option<(&'static str, &'static str)>,
+    /// Echo the launcher override into an argument to observe what the RPC builder received.
+    pub show_launcher_arg: bool,
     /// Variables that its RPC launches always set.
     pub rpc_env: &'static [&'static str],
     /// Initial terminal arguments, including any operands after the options.
@@ -156,6 +162,19 @@ impl AgentProfile for TestProfile {
         self.config_dir
     }
 
+    fn leaving_trust_to_user(&self) -> Option<Arc<dyn AgentProfile>> {
+        self.leave_trust_copy.then(|| {
+            Arc::new(Self {
+                terminal_args: &["copy"],
+                ..self.clone()
+            }) as Arc<dyn AgentProfile>
+        })
+    }
+
+    fn login_check(&self) -> Option<agent_link::agent::LoginCheck> {
+        self.login_check
+    }
+
     fn default_config_dir(&self) -> Option<&'static str> {
         self.default_config_dir
     }
@@ -222,7 +241,11 @@ impl AgentProfile for TestProfile {
         if let Some(choice) = &options.model {
             self.check_choice(choice)?;
         }
-        let mut launch = RpcLaunch::new(&self.id, &["--rpc"]);
+        let program = options.launcher_override.as_deref().unwrap_or(&self.id);
+        let mut launch = RpcLaunch::new(program, &["--rpc"]);
+        if self.show_launcher_arg {
+            launch.args.push(program.into());
+        }
         launch.env = pairs(self.rpc_env);
         Ok(launch)
     }

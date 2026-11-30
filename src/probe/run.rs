@@ -224,7 +224,12 @@ impl Probe {
     }
 
     /// Checks `target`'s program. `self` must have its environment.
-    pub(super) fn target(&self, profile: &dyn AgentProfile, target: &ProbeTarget) -> ProbeReport {
+    pub(super) fn target(
+        &self,
+        profile: &dyn AgentProfile,
+        target: &ProbeTarget,
+        allow_login: impl FnOnce(&ProbeReport) -> bool,
+    ) -> ProbeReport {
         let mut report = self.empty_report();
         report.compatibility = profile.compatibility();
         let id = profile.id();
@@ -265,8 +270,13 @@ impl Probe {
         log::info!("[probe-agents] {id}: `{shown}` exited 0");
         report.result.installed = true;
         report.readiness = RuntimeReadiness::Available;
-        report.version_output = version.as_ref().and_then(Output::version);
-        if let Some(check) = self.login_check(profile) {
+        // Preserve line boundaries and spaces so a whole-line parser cannot accept a
+        // padded or partial line as a release.
+        report.version_output = version.as_ref().and_then(|o| {
+            let combined = o.combined();
+            (!combined.trim().is_empty()).then_some(combined)
+        });
+        if let Some(check) = self.login_check(profile).filter(|_| allow_login(&report)) {
             let login = self.observe_target(&launch, check.args, ProbeOperation::LoginStatus);
             let shown = launch.shown(check.args);
             read_login(

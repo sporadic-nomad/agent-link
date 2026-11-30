@@ -160,6 +160,8 @@ struct ResolvedInputs {
 /// specification cannot be serialized, and its debug view includes only the selected ID.
 /// Inspect the preview for display and the record for persistence.
 pub struct ResolvedLaunch {
+    pub(crate) version_line: Option<crate::version::VersionLine>,
+    pub(crate) platform: crate::Platform,
     profile: Arc<dyn AgentProfile>,
     inputs: ResolvedInputs,
     record: LaunchRecord,
@@ -410,6 +412,8 @@ fn resolve_for(
         Vec::new()
     };
     Ok(ResolvedLaunch {
+        version_line: driver.version_line,
+        platform: drivers.platform(),
         profile: profile.clone(),
         inputs,
         record,

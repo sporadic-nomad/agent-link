@@ -270,8 +270,7 @@ impl EnvPolicy {
     /// remove `key`. Terminal identity defaults and `PATH` prepends are not applied
     /// (use [`effective_path`](Self::effective_path) for `PATH`), and a login shell's
     /// startup files can still change what a program it starts sees.
-    #[cfg(any(feature = "turns", all(unix, feature = "agent")))]
-    pub(crate) fn child_var(&self, key: &OsStr) -> Option<OsString> {
+    pub fn child_var(&self, key: &OsStr) -> Option<OsString> {
         if self.removes(key) {
             return None;
         }
@@ -284,7 +283,7 @@ impl EnvPolicy {
 }
 
 /// Environment keys are case-insensitive on Windows.
-pub(crate) fn same_key(a: &OsStr, b: &OsStr) -> bool {
+pub fn same_key(a: &OsStr, b: &OsStr) -> bool {
     if cfg!(windows) {
         a.as_encoded_bytes()
             .eq_ignore_ascii_case(b.as_encoded_bytes())

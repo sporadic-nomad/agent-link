@@ -91,6 +91,8 @@ pub enum SignInSupport {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[non_exhaustive]
 pub struct DriverDescriptor {
+    #[serde(skip)]
+    pub(crate) version_line: Option<crate::version::VersionLine>,
     // Only built-in argument diagnostics are audited for display.
     #[serde(skip)]
     pub(crate) builtin: bool,
@@ -144,6 +146,7 @@ impl DriverDescriptor {
 /// and is untested only if the profile has no evidence.
 #[derive(Clone)]
 pub struct Driver {
+    version_line: Option<crate::version::VersionLine>,
     profile: Arc<dyn AgentProfile>,
     fields: Vec<FieldDescriptor>,
     /// `None` means the ones that the profile lists.
@@ -161,6 +164,7 @@ impl Driver {
         Self {
             profile,
             fields: Vec::new(),
+            version_line: None,
             efforts: None,
             builtin: false,
             sample_model: "model".into(),
@@ -168,6 +172,13 @@ impl Driver {
             terminal_model: true,
             untested: false,
         }
+    }
+
+    /// Match a whole version line with these literal boundaries around three dotted numbers.
+    #[must_use]
+    pub fn with_version_line(mut self, prefix: &'static str, suffix: &'static str) -> Self {
+        self.version_line = Some(crate::version::VersionLine::Number { prefix, suffix });
+        self
     }
 
     /// Adds a field after the others.
@@ -223,6 +234,18 @@ impl Driver {
         let id = profile.id().to_owned();
         let mut driver = Self::new(profile);
         driver.builtin = true;
+        use crate::version::VersionLine;
+        driver = match id.as_str() {
+            "claude" => driver.with_version_line("", " (Claude Code)"),
+            "codex" => driver.with_version_line("codex-cli ", ""),
+            "opencode" => driver.with_version_line("opencode v", ""),
+            "pi" | "antigravity" => driver.with_version_line("", ""),
+            "cursor" => {
+                driver.version_line = Some(VersionLine::CursorBuild);
+                driver
+            }
+            _ => driver,
+        };
         match id.as_str() {
             "claude" => driver.with_field(
                 FieldDescriptor::integer(
@@ -351,6 +374,7 @@ impl Driver {
         });
         Ok(DriverDescriptor {
             builtin: self.builtin,
+            version_line: self.version_line,
             id: id.to_owned(),
             display_name: profile.display_name().to_owned(),
             homepage: profile.homepage().map(String::from),

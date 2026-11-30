@@ -1,9 +1,8 @@
 # agent-link-config
 
 Agent settings for applications built on
-[`agent-link`](https://github.com/sporadic-nomad/agent-link). **For now, this crate
-describes agents, checks the host's configuration, and loads and changes the saved
-settings and their versioned secrets, and resolves launch settings.** It starts no processes.
+[`agent-link`](https://github.com/sporadic-nomad/agent-link). The crate manages saved
+settings and versioned secrets, resolves launch choices and prepares the selected process.
 
 - **`DriverRegistry`** describes the six built-in agents and any that the host adds: what
   each one supports in app sessions and terminals, how to sign in, whether extra accounts
@@ -27,6 +26,10 @@ settings and their versioned secrets, and resolves launch settings.** It starts 
   a persistable launch record, a conversation binding and a launch fingerprint. It needs
   no secret store, filesystem or running CLI. Use `resolve_pinned` with the original target
   and overrides to continue a conversation after role reassignment.
+- **`SettingsStore::materialize`** takes one resolution, action and launch context. It
+  checks the account folder and version decision, reads its secrets and finds the program
+  on the launch PATH. Hand its RPC or direct PTY spec to the corresponding adapter. For a
+  status or model check, consume the prepared check with `run()`.
 - **`account_decision`** decides which CLI versions allow extra accounts, using the
   profile's test results. It never affects main accounts.
 
@@ -46,7 +49,7 @@ labels, paths, values or invalid IDs, and `Debug` output hides saved values. **S
 errors can repeat values, even secrets.** If you read any of these types yourself, never
 log or return its errors.
 
-The crate needs Rust 1.85 and uses only `agent-link`'s `agent` feature. **It can't be
+The crate needs Rust 1.85 and uses `agent-link`'s `probe-models` feature for profile launches, RPC and probes. **It can't be
 published until an `agent-link` release has the APIs it uses**, so use a path or Git
 dependency for now:
 

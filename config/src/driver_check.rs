@@ -120,7 +120,14 @@ impl AgentInstanceConfig {
         let fields = driver.fields.iter().flat_map(FieldDescriptor::env_names);
         let mut managed = fields
             .chain(driver.config_dir_env.as_deref())
-            .chain(login_storage.into_iter().flatten().copied());
+            .chain(login_storage.into_iter().flatten().copied())
+            .chain(
+                is_account
+                    .then_some(crate::field::HOME_ENV)
+                    .into_iter()
+                    .flatten()
+                    .copied(),
+            );
         let key = variable_key(name);
         if managed.any(|managed| variable_key(managed) == key)
             || profile.check_user_env(name).is_err()

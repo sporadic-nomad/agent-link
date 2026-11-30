@@ -8,6 +8,11 @@ format. Versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### Added
 
+- `agent-link-config::SettingsStore::materialize` prepares sessions, terminals, sign-in,
+  status and model lookups using the resolved instance's executable, PATH and credentials.
+  Extra-account probes check folder identity before each command and version evidence
+  before checking sign-in. [Starting an instance](docs/workspace-crates.md#starting-an-instance)
+
 - `agent-link-config::resolve` resolves layered launch settings, account decisions and
   conversation bindings without accessing a CLI or a secret store. Extra-argument edits
   and launches share quoting and conflict checks. `resolve_pinned` replays the original

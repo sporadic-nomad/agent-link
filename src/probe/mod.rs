@@ -245,8 +245,24 @@ pub fn probe_profile_detailed(
     target: &ProbeTarget,
     options: &ProbeOptions,
 ) -> ProbeReport {
+    let mut report = probe_profile_guarded(profile, target, options, |_| true);
+    // Keep this API's original trimmed output contract. Guarded consumers match whole lines.
+    report.version_output = report.version_output.map(|text| text.trim().to_owned());
+    report
+}
+
+/// Like [`probe_profile_detailed`], but calls `allow_login` with the completed version
+/// observation before starting the separate login-status process. Version output retains
+/// the original line boundaries and surrounding whitespace for whole-line matching. Returning false keeps
+/// the version result and skips login. The callback must never log raw version output.
+pub fn probe_profile_guarded(
+    profile: &dyn AgentProfile,
+    target: &ProbeTarget,
+    options: &ProbeOptions,
+    allow_login: impl FnOnce(&ProbeReport) -> bool,
+) -> ProbeReport {
     let probe = Probe::with_options(&target.env, options);
-    catch_panic(|| probe.target(profile, target)).unwrap_or_else(|_| {
+    catch_panic(|| probe.target(profile, target, allow_login)).unwrap_or_else(|_| {
         let id = catch_panic(|| profile.id().to_string()).unwrap_or_default();
         failed_report(&probe, &id, ContextDiagnostic::ProfilePanicked)
     })

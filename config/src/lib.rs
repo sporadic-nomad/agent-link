@@ -31,7 +31,10 @@
 //!   explicitly configured directory.
 //! - [`resolve`] applies saved and one-time choices to one selected instance. The result
 //!   carries a [`ConversationBinding`], a launch fingerprint, a record and a redacted
-//!   preview. Account admission and runtime folder checks precede any later secret read.
+//!   preview.
+//! - [`SettingsStore::materialize`] uses that resolution immediately before a launch.
+//!   It checks the account, reads its versioned secrets and finds the exact executable and
+//!   PATH. [`MaterializedLaunch`] owns the inputs for the selected action.
 //! - [`account_decision`] decides which CLI versions allow extra accounts. **Use it for
 //!   every later action too**, because a new version can have a known problem. It never
 //!   blocks main accounts, finding the program or checking its version.
@@ -87,6 +90,7 @@ mod field;
 mod host;
 mod id;
 mod instance;
+mod materialize;
 mod mutation;
 mod repository;
 mod resolve;
@@ -94,6 +98,7 @@ mod secret_worker;
 mod secrets;
 mod settings;
 mod store;
+mod version;
 
 pub use accounts::{AccountAction, AccountBlock, AccountDecision, FolderProblem, account_decision};
 pub use check::{
@@ -113,6 +118,10 @@ pub use field::{
 pub use host::{Host, HostConfig, HostError, RoleDefault, RoleDescriptor, SecretBackendConfig};
 pub use id::{InstanceId, InvalidId, MAX_DRIVER_ID, McpServerId, RoleId, SecretId};
 pub use instance::{AgentInstanceConfig, NamedValue, SecretBackendKind, SecretRef, StoredValue};
+pub use materialize::{
+    LaunchAction, LaunchContext, MaterializeError, MaterializedLaunch, PreparedModels,
+    PreparedStatus, StatusResult, TerminalLaunch, TerminalTrust,
+};
 pub use mutation::{
     ChangeProblem, MissingItem, MutationContext, MutationError, MutationOutcome, MutationRequest,
     SettingsMutation, ValueChange,

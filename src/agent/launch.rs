@@ -452,7 +452,7 @@ pub(crate) fn check_launcher(program: &str) -> Result<()> {
 ///   It's refused even in quotes, because unchecked earlier arguments can change them.
 /// - `pty::conpty` writes `"` as `\"`, but `cmd.exe` ignores the backslash, so each `"`
 ///   starts or ends quoting. An odd number would do that to every later argument.
-fn check_windows_words<'a>(
+pub(crate) fn check_windows_words<'a>(
     program: &str,
     words: impl IntoIterator<Item = &'a String>,
 ) -> Result<()> {

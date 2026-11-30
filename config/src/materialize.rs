@@ -1,0 +1,602 @@
+//! Turn one immutable resolution into the input of exactly one process or probe.
+//! Materialize immediately before use. The coordinator supplies a fresh resolution when
+//! a version observation needs refreshing. No settings are reloaded here.
+use crate::{
+    AccountBlock, AccountDecision, Platform, ResolvedLaunch, SecretError, SettingsStore,
+    StoredValue, Transport, accounts, version::VersionLine,
+};
+use agent_link::agent::{
+    AgentProfile, AgentSpec, DirectLaunchBuilder, LaunchPlan, ModelChoice, Permissions, RpcLaunch,
+    RpcLaunchOptions, ShellKind, TrustPolicy,
+};
+use agent_link::env::{EnvPolicy, same_key};
+use agent_link::final_env::FinalEnv;
+use agent_link::probe::{
+    ModelList, ModelProbeError, ModelProbeOptions, ProbeOptions, ProbeReport, ProbeTarget,
+    probe_models, probe_profile_guarded,
+};
+use agent_link::program::{ProgramError, ProgramOptions, ResolvedProgram, find_program};
+use agent_link::rpc::{RpcSpawn, RpcSpawnSpec};
+use agent_link::{PtySize, SpawnSpec};
+use std::ffi::{OsStr, OsString};
+use std::fmt;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
+/// Working directory, lookup shell and environment before instance settings are applied.
+pub struct LaunchContext {
+    /// Working directory for lookup and launch. Model probes create their own isolated directory.
+    pub cwd: PathBuf,
+    /// Unix login shell, or the platform default.
+    pub shell: Option<String>,
+    /// Maximum time for the program lookup and each status command.
+    pub timeout: Duration,
+    /// Base environment inherited by agents, including host PATH prefixes.
+    pub env: EnvPolicy,
+}
+impl LaunchContext {
+    /// Use the host environment and ordinary lookup timeout.
+    pub fn new(cwd: impl Into<PathBuf>) -> Self {
+        Self {
+            cwd: cwd.into(),
+            env: EnvPolicy::default(),
+            timeout: ProgramOptions::default().timeout,
+            shell: None,
+        }
+    }
+}
+
+/// How a managed terminal handles startup prompts.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub enum TerminalTrust {
+    /// Leave all dialogs to the operator.
+    #[default]
+    LeaveAll,
+    /// Only steer non-trust dialogs if the profile supplies that behavior.
+    LeaveTrust,
+    /// Use supported pre-trust flags and answer startup dialogs.
+    AnswerAll,
+}
+
+/// One use of a resolution. Sign-in requires a provider only for drivers that request one.
+#[derive(Clone, Copy)]
+pub enum LaunchAction<'a> {
+    /// Find the executable and exact PATH without starting the agent.
+    FindProgram,
+    /// Run only the version command, even when version evidence blocks other actions.
+    Version,
+    /// Check readiness and sign-in state.
+    Status,
+    /// Look up the available models.
+    Models,
+    /// Open a plain direct sign-in PTY.
+    SignIn(Option<&'a str>, PtySize),
+    /// Open the selected profile in a direct terminal.
+    Terminal(TerminalTrust, PtySize),
+    /// Start a full-access app session.
+    Session,
+}
+
+/// Value-free failure. Never forward a profile's free-form error or a failed spawn's argv.
+#[derive(Debug, thiserror::Error)]
+pub enum MaterializeError {
+    /// Only a definite not-found lookup means the program is missing.
+    #[error(transparent)]
+    Program(#[from] ProgramError),
+    /// The extra account's folder disappeared, is a link, or now belongs to another instance.
+    #[error("the separate account folder is missing")]
+    MissingFolder,
+    /// Current version evidence blocks the requested action.
+    #[error(transparent)]
+    Account(#[from] AccountBlock),
+    /// The referenced secret could not be read from its selected store.
+    #[error(transparent)]
+    Secret(#[from] SecretError),
+    /// A bounded model lookup failed. Its error contains no raw output.
+    #[error(transparent)]
+    Models(#[from] ModelProbeError),
+    /// The action does not match the transport or the profile refuses its inputs.
+    #[error("the requested launch options cannot be applied")]
+    InvalidLaunch,
+    /// A variable name or value cannot be applied.
+    #[error("the launch environment cannot be applied")]
+    Environment,
+}
+
+/// Ready for immediate use. The finished launch can contain private arguments and secrets.
+/// Keep the plan returned in a [`TerminalLaunch`] alive until the process exits.
+///
+/// ```compile_fail
+/// fn requires_clone<T: Clone>() {}
+/// requires_clone::<agent_link_config::MaterializedLaunch>();
+/// ```
+/// ```compile_fail
+/// fn requires_serialize<T: serde::Serialize>() {}
+/// requires_serialize::<agent_link_config::MaterializedLaunch>();
+/// ```
+pub enum MaterializedLaunch {
+    /// Program lookup alone.
+    Program(ResolvedProgram),
+    /// RPC spawn with the required final environment step attached.
+    Session(RpcSpawn),
+    /// Managed or raw direct terminal, with its plan owner.
+    Terminal(Box<TerminalLaunch>),
+    /// Plain direct sign-in terminal.
+    SignIn(SpawnSpec),
+    /// Ready to check version or sign-in.
+    Status(PreparedStatus),
+    /// Ready to run a model lookup.
+    Models(PreparedModels),
+}
+impl fmt::Debug for MaterializedLaunch {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("MaterializedLaunch([redacted])")
+    }
+}
+
+/// Use `AgentTerminal::spawn` when `agent` is present and `Terminal::spawn` otherwise.
+pub struct TerminalLaunch {
+    /// Exact direct program, arguments and environment.
+    pub spec: SpawnSpec,
+    /// The same profile and trust behavior as the launch builder. Model flags are in the direct argv.
+    pub agent: Option<AgentSpec>,
+    /// Owns the launch's temporary attachments until process teardown.
+    pub plan: LaunchPlan,
+}
+
+/// Paths are copied before applying instance settings. Compare them on the live filesystem
+/// on each check, including the second process of a status probe.
+struct AccountFolder {
+    folder: PathBuf,
+    peers: Vec<PathBuf>,
+    platform: Platform,
+}
+impl AccountFolder {
+    fn new(resolved: &ResolvedLaunch, base: &EnvPolicy) -> Result<Option<Self>, MaterializeError> {
+        if resolved.account_decision().is_none() {
+            return Ok(None);
+        }
+        let profile = resolved.profile();
+        let inherited = |name: &str| base.child_var(name.as_ref());
+        let home = inherited(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).map(PathBuf::from);
+        let default = accounts::default_folder(profile.as_ref(), home.as_deref(), inherited);
+        let peers = resolved
+            .peer_folders()
+            .iter()
+            .filter_map(|path| path.as_ref().map(PathBuf::from).or_else(|| default.clone()))
+            .collect();
+        let folder = resolved
+            .config_dir()
+            .ok_or(MaterializeError::MissingFolder)?;
+        Ok(Some(Self {
+            folder: accounts::without_end(Path::new(folder)),
+            peers,
+            platform: resolved.platform,
+        }))
+    }
+    fn check(&self) -> Result<(), MaterializeError> {
+        if self.folder.symlink_metadata().is_ok_and(|m| m.is_dir())
+            && !accounts::is_shared(&self.folder, self.peers.iter().map(PathBuf::as_path))
+        {
+            Ok(())
+        } else {
+            Err(MaterializeError::MissingFolder)
+        }
+    }
+}
+
+/// Result of a checked probe. Its raw version output has already been discarded.
+pub struct StatusResult {
+    /// Observations and readiness, with `version_output` cleared.
+    pub report: ProbeReport,
+    /// Number extracted from exactly one complete driver version line.
+    pub cli_version: Option<String>,
+}
+
+/// Single-use version/status check for the resolved executable.
+pub struct PreparedStatus {
+    profile: Arc<dyn AgentProfile>,
+    target: ProbeTarget,
+    options: ProbeOptions,
+    format: Option<VersionLine>,
+    account: Option<AccountFolder>,
+}
+impl PreparedStatus {
+    /// Recheck the account before each subprocess. The version just observed decides
+    /// whether a login-status command may follow. Never expose raw startup text.
+    pub fn run(self) -> Result<StatusResult, MaterializeError> {
+        let version = |r: &ProbeReport| {
+            self.format
+                .and_then(|f| f.parse_report(r).map(String::from))
+        };
+        if let Some(account) = &self.account {
+            account.check()?;
+        }
+        let mut admission = Ok(());
+        let mut report =
+            probe_profile_guarded(self.profile.as_ref(), &self.target, &self.options, |r| {
+                if let Some(account) = &self.account {
+                    admission = account.check().and_then(|()| {
+                        let decision = crate::account_decision(
+                            self.profile.separation_evidence(),
+                            account.platform,
+                            version(r).as_deref(),
+                        );
+                        admit(Some(decision))
+                    });
+                }
+                admission.is_ok()
+            });
+        let cli_version = version(&report);
+        report.version_output = None;
+        admission?;
+        Ok(StatusResult {
+            report,
+            cli_version,
+        })
+    }
+}
+
+/// Single-use model lookup with the same program and environment as other actions.
+pub struct PreparedModels {
+    profile: Arc<dyn AgentProfile>,
+    target: ProbeTarget,
+    options: ModelProbeOptions,
+    account: Option<AccountFolder>,
+}
+impl PreparedModels {
+    /// Run the driver's bounded model lookup. Check the folder again before starting it.
+    pub fn run(self) -> Result<ModelList, MaterializeError> {
+        if let Some(account) = &self.account {
+            account.check()?;
+        }
+        probe_models(self.profile.as_ref(), &self.target, &self.options)
+            .map_err(MaterializeError::Models)
+    }
+}
+
+fn admit(decision: Option<AccountDecision>) -> Result<(), MaterializeError> {
+    if let Some(AccountDecision::Blocked(reason)) = decision {
+        return Err(reason.into());
+    }
+    Ok(())
+}
+
+impl SettingsStore {
+    /// Build this action from the captured settings, reading only their secret references.
+    /// Use a current account decision. Refreshing old observations belongs to the caller.
+    pub fn materialize(
+        &self,
+        resolved: &ResolvedLaunch,
+        action: LaunchAction<'_>,
+        context: &LaunchContext,
+    ) -> Result<MaterializedLaunch, MaterializeError> {
+        let account = if matches!(action, LaunchAction::FindProgram) {
+            None
+        } else {
+            AccountFolder::new(resolved, &context.env)?
+        };
+        if let Some(account) = &account {
+            account.check()?;
+            if !matches!(action, LaunchAction::Version) {
+                admit(resolved.account_decision())?;
+            }
+        }
+        let profile = resolved.profile();
+        let command = CommandPlan::new(resolved, action, &context.cwd)?;
+        let (mut env, without_inherited) = self.launch_env(resolved, context, &command)?;
+        let mut options = ProgramOptions::default();
+        options.cwd = Some(context.cwd.clone());
+        options.shell.clone_from(&context.shell);
+        options.timeout = context.timeout;
+        let programs: Vec<_> = resolved.launchers().iter().map(String::as_str).collect();
+        // Lookup and direct children need the same inherited-key removals as the
+        // post-startup step. A configured value always wins over those removals.
+        let base_removals = env.remove.len();
+        for name in &without_inherited {
+            if !env.sets(name) {
+                env.remove(name);
+            }
+        }
+        let found = find_program(&programs, &env, &options)?;
+        if !matches!(
+            command,
+            CommandPlan::Direct { .. } | CommandPlan::SignIn(..)
+        ) {
+            // RPC and probes apply these inherited-only removals with FinalEnv.
+            // Keeping them as unconditional removals too would suppress adapter settings.
+            env.remove.truncate(base_removals);
+        }
+        if let Some(account) = &account {
+            account.check()?;
+        }
+        let program = || {
+            found
+                .program
+                .to_str()
+                .ok_or(MaterializeError::InvalidLaunch)
+        };
+        // The returned PATH already contains every prefix. Direct PTYs never import
+        // other startup variables. The shell's own PATH is replaced again for RPC/probes.
+        env.path_prepend.clear();
+        set_value(&mut env, "PATH", &found.path);
+        Ok(match command {
+            CommandPlan::FindProgram => MaterializedLaunch::Program(found),
+            CommandPlan::Rpc(base) => {
+                let program = program()?;
+                let launch = rpc_launch(resolved, program)?;
+                // A custom profile must honor the executable override. If choosing the
+                // absolute program changes its environment, the lookup no longer applies.
+                if launch.launcher != program
+                    || launch.env != base.env
+                    || launch.env_defaults != base.env_defaults
+                {
+                    return Err(MaterializeError::InvalidLaunch);
+                }
+                let mut spec = RpcSpawnSpec::new(launch, &context.cwd);
+                spec.env = env;
+                spec.shell.clone_from(&context.shell);
+                let spawn = RpcSpawn::from(spec)
+                    .with_final_env(FinalEnv::new(found.path).without_inherited(without_inherited));
+                spawn.preflight().map_err(launch_error)?;
+                MaterializedLaunch::Session(spawn)
+            }
+            CommandPlan::Direct {
+                profile,
+                trust,
+                size,
+                ..
+            } => {
+                let program = program()?;
+                let mut builder = DirectLaunchBuilder::new(profile.as_ref(), &context.cwd)
+                    .with_launcher_override(program)
+                    .with_trust(trust)
+                    .with_extra_args(words(resolved));
+                if let Some(model) = model(resolved) {
+                    builder = builder.with_model(model);
+                }
+                let plan = builder.build().map_err(launch_error)?;
+                let mut spec = SpawnSpec::direct(program, &plan.args, &context.cwd, size);
+                spec.env = env;
+                let agent = profile.supports_managed_pty().then(|| {
+                    let mut agent = AgentSpec::new(profile);
+                    agent.trust = trust;
+                    agent
+                });
+                MaterializedLaunch::Terminal(Box::new(TerminalLaunch { spec, agent, plan }))
+            }
+            CommandPlan::SignIn(provider, size) => {
+                let program = program()?;
+                let command = profile
+                    .sign_in_command()
+                    .ok_or(MaterializeError::InvalidLaunch)?;
+                let args = command
+                    .direct_args(program, provider)
+                    .map_err(launch_error)?;
+                let mut spec = SpawnSpec::direct(program, args, &context.cwd, size);
+                spec.env = env;
+                MaterializedLaunch::SignIn(spec)
+            }
+            CommandPlan::Status { version_only } => {
+                let mut options = ProbeOptions::default();
+                options.cwd = Some(context.cwd.clone());
+                options.shell.clone_from(&context.shell);
+                options.timeout = context.timeout;
+                options.version_only = version_only;
+                MaterializedLaunch::Status(PreparedStatus {
+                    profile: profile.clone(),
+                    target: ProbeTarget::new(Ok(found), env).without_inherited(without_inherited),
+                    options,
+                    account,
+                    format: resolved.version_line,
+                })
+            }
+            CommandPlan::Models => {
+                let mut options = ModelProbeOptions::default();
+                options.shell.clone_from(&context.shell);
+                MaterializedLaunch::Models(PreparedModels {
+                    profile: profile.clone(),
+                    target: ProbeTarget::new(Ok(found), env).without_inherited(without_inherited),
+                    options,
+                    account,
+                })
+            }
+        })
+    }
+
+    fn launch_env(
+        &self,
+        resolved: &ResolvedLaunch,
+        context: &LaunchContext,
+        command: &CommandPlan<'_>,
+    ) -> Result<(EnvPolicy, Vec<OsString>), MaterializeError> {
+        let profile = resolved.profile();
+        let mut env = context.env.clone();
+        let mut without = Vec::new();
+        let keys = profile
+            .api_key_env()
+            .iter()
+            .chain(profile.routing_env())
+            .filter(|_| !resolved.inherit_credentials());
+        let managed = profile
+            .managed_launch_env()
+            .iter()
+            .filter(|_| matches!(command, CommandPlan::Direct { .. } | CommandPlan::Rpc(_)));
+        for &name in keys.chain(managed) {
+            let key = OsStr::new(name);
+            if same_key(key, "PATH".as_ref()) {
+                return Err(MaterializeError::Environment);
+            }
+            if !without.iter().any(|old: &OsString| same_key(old, key)) {
+                // A mandatory launch default can now set this name. If nothing supplies
+                // a value, the lookup, direct PTY and final shell step all remove it.
+                env.remove.retain(|n| !same_key(n, key));
+                env.set.retain(|(n, _)| !same_key(n, key));
+                without.push(key.to_owned());
+            }
+        }
+        for (name, value) in resolved.environment() {
+            let text = match value {
+                StoredValue::Plain { value } => value
+                    .as_str()
+                    .ok_or(MaterializeError::Environment)?
+                    .to_owned(),
+                StoredValue::Secret { reference } => {
+                    let secret = self.read_secret(reference)?;
+                    if secret.expose().is_empty() {
+                        return Err(SecretError::Missing.into());
+                    }
+                    secret.expose().to_owned()
+                }
+            };
+            if text.contains('\0') {
+                return Err(MaterializeError::Environment);
+            }
+            set_value(&mut env, name, text);
+        }
+        if let Some(folder) = resolved.config_dir() {
+            let name = profile
+                .config_dir_env()
+                .ok_or(MaterializeError::MissingFolder)?;
+            set_value(&mut env, name, folder);
+        }
+        if resolved.account_decision().is_some() {
+            for name in profile.login_storage_env() {
+                if resolved
+                    .environment()
+                    .keys()
+                    .any(|k| same_key(k.as_ref(), (*name).as_ref()))
+                    || profile
+                        .config_dir_env()
+                        .is_some_and(|k| same_key(k.as_ref(), (*name).as_ref()))
+                {
+                    return Err(MaterializeError::Environment);
+                }
+                env.remove(*name);
+            }
+        }
+        match command {
+            CommandPlan::Rpc(launch) => launch.merge_env_into(&mut env),
+            CommandPlan::Direct { base, .. } => base.merge_env_into(&mut env),
+            _ => {
+                for &(name, value) in profile.no_update_env() {
+                    if !env.sets(name.as_ref()) {
+                        env.set(name, value);
+                    }
+                }
+            }
+        }
+        // A registered profile may itself set the config variable. Its mandatory
+        // environment is reapplied by the adapter, so a conflict must fail closed.
+        if let Some((name, folder)) = profile.config_dir_env().zip(resolved.config_dir()) {
+            if env.child_var(name.as_ref()).as_deref() != Some(OsStr::new(folder)) {
+                return Err(MaterializeError::Environment);
+            }
+        }
+        Ok((env, without))
+    }
+}
+
+fn set_value(env: &mut EnvPolicy, name: &str, value: impl Into<OsString>) {
+    env.remove.retain(|key| !same_key(key, name.as_ref()));
+    env.set(name, value);
+}
+
+fn launch_error(error: agent_link::Error) -> MaterializeError {
+    match error {
+        agent_link::Error::EnvName(_) => MaterializeError::Environment,
+        _ => MaterializeError::InvalidLaunch,
+    }
+}
+
+fn model(resolved: &ResolvedLaunch) -> Option<ModelChoice> {
+    let record = resolved.record();
+    let mut choice = ModelChoice::new(record.model.as_ref()?);
+    choice.effort.clone_from(&record.effort);
+    Some(choice)
+}
+fn words(resolved: &ResolvedLaunch) -> impl Iterator<Item = String> + '_ {
+    resolved
+        .field_args()
+        .iter()
+        .chain(resolved.extra_args())
+        .cloned()
+}
+
+fn rpc_launch(resolved: &ResolvedLaunch, program: &str) -> Result<RpcLaunch, MaterializeError> {
+    let mut options = RpcLaunchOptions::default().with_launcher_override(program);
+    options.model = model(resolved);
+    options.extra_args.extend(words(resolved));
+    if resolved.profile().id() == "claude" {
+        agent_link::claude::launch_with_options(&options, false)
+    } else {
+        RpcLaunch::for_profile(resolved.profile().as_ref(), &options)
+    }
+    .map_err(launch_error)
+}
+
+/// Collect profile environment before the single lookup. The direct builder performs
+/// its executable-specific validation after lookup, with the same profile and trust policy.
+enum CommandPlan<'a> {
+    Rpc(RpcLaunch),
+    Direct {
+        profile: Arc<dyn AgentProfile>,
+        trust: TrustPolicy,
+        base: LaunchPlan,
+        size: PtySize,
+    },
+    FindProgram,
+    SignIn(Option<&'a str>, PtySize),
+    Status {
+        version_only: bool,
+    },
+    Models,
+}
+impl<'a> CommandPlan<'a> {
+    fn new(
+        resolved: &ResolvedLaunch,
+        action: LaunchAction<'a>,
+        cwd: &Path,
+    ) -> Result<Self, MaterializeError> {
+        let profile = resolved.profile();
+        match action {
+            LaunchAction::Session if resolved.transport() == Transport::AppSession => {
+                Ok(Self::Rpc(rpc_launch(resolved, &resolved.launchers()[0])?))
+            }
+            LaunchAction::Terminal(choice, size) if resolved.transport() == Transport::Terminal => {
+                let (profile, trust) = match choice {
+                    TerminalTrust::AnswerAll => (profile.clone(), TrustPolicy::unattended()),
+                    TerminalTrust::LeaveTrust => match profile.leaving_trust_to_user() {
+                        Some(copy) => (
+                            copy,
+                            TrustPolicy {
+                                steer_dialogs: true,
+                                ..TrustPolicy::default()
+                            },
+                        ),
+                        None => (profile.clone(), TrustPolicy::default()),
+                    },
+                    TerminalTrust::LeaveAll => (profile.clone(), TrustPolicy::default()),
+                };
+                let base =
+                    profile.launch(&Permissions::Unattended, &trust, cwd, ShellKind::native());
+                Ok(Self::Direct {
+                    profile,
+                    trust,
+                    base,
+                    size,
+                })
+            }
+            LaunchAction::Session | LaunchAction::Terminal(..) => {
+                Err(MaterializeError::InvalidLaunch)
+            }
+            LaunchAction::FindProgram => Ok(Self::FindProgram),
+            LaunchAction::Models => Ok(Self::Models),
+            LaunchAction::SignIn(provider, size) => Ok(Self::SignIn(provider, size)),
+            LaunchAction::Status | LaunchAction::Version => Ok(Self::Status {
+                version_only: matches!(action, LaunchAction::Version),
+            }),
+        }
+    }
+}

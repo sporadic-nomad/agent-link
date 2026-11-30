@@ -724,6 +724,10 @@ impl AgentProfile for CodexProfile {
         ARG_RULES.check(args)
     }
 
+    fn managed_launch_env(&self) -> &'static [&'static str] {
+        MANAGED_ENV
+    }
+
     fn check_user_env(&self, name: &str) -> crate::Result<()> {
         check_env(self.id(), name, self.config_dir_env(), MANAGED_ENV)
     }

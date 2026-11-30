@@ -397,7 +397,8 @@ impl FieldDescriptor {
             FieldTarget::Environment { name } => {
                 // A launch's own variables replace the host's, so the value would be lost.
                 let launch_env: Vec<_> = launch_env.iter().map(String::as_str).collect();
-                !lists(MANAGED_ENV, name)
+                !name.eq_ignore_ascii_case("PATH")
+                    && !lists(HOME_ENV, name)
                     && !lists(&launch_env, name)
                     && !lists(profile.config_dir_env().as_slice(), name)
                     && !lists(profile.login_storage_env(), name)
@@ -519,7 +520,7 @@ pub(crate) fn prepare(
 
 /// Variables that no field can set. Every launch uses one exact `PATH`, and moving the home
 /// or app data folders can move logins. Built-in profiles refuse those folders too.
-const MANAGED_ENV: &[&str] = &["PATH", "HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA"];
+pub(crate) const HOME_ENV: &[&str] = &["HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA"];
 
 /// Checks one field's rule, and that following the rules from there reaches an end.
 fn has_valid_visibility(fields: &[FieldDescriptor], at: usize) -> bool {

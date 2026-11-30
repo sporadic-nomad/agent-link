@@ -190,6 +190,20 @@ pub enum SignInCommand {
 }
 
 impl SignInCommand {
+    /// Build the direct PTY arguments for the resolved executable, including the native
+    /// batch-launcher argument checks on Windows.
+    pub fn direct_args(&self, program: &str, provider: Option<&str>) -> Result<Vec<String>> {
+        let args = self.args(provider)?;
+        if cfg!(windows) {
+            let program_word = program.to_owned();
+            super::launch::check_windows_words(
+                program,
+                std::iter::once(&program_word).chain(&args),
+            )?;
+        }
+        Ok(args)
+    }
+
     /// Whether [`args`](Self::args) needs a provider.
     pub fn needs_provider(&self) -> bool {
         matches!(self, Self::WithProvider(_))
@@ -950,6 +964,12 @@ pub trait AgentProfile: Send + Sync {
     /// default one. **Startup files can still set the variable.**
     fn default_config_dir(&self) -> Option<&'static str> {
         None
+    }
+
+    /// Inherited variables that override a managed session or terminal's launch policy.
+    /// Hosts should remove these before and after shell startup, then apply the profile's launch.
+    fn managed_launch_env(&self) -> &'static [&'static str] {
+        &[]
     }
 
     /// Variables that hold a key, token or other credential the CLI can sign in with,

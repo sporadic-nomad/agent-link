@@ -281,6 +281,29 @@ pub(crate) fn check_chosen(text: &str, home: Option<&Path>) -> Result<String, Fo
     Ok(text)
 }
 
+/// Main account location before instance settings are applied. Startup files can still
+/// select another folder. Relative and unknown locations cannot be compared.
+pub(crate) fn default_folder(
+    profile: &dyn agent_link::agent::AgentProfile,
+    home: Option<&Path>,
+    env: impl Fn(&str) -> Option<std::ffi::OsString>,
+) -> Option<PathBuf> {
+    let home = home.filter(|p| p.is_absolute() && p.to_str().is_some());
+    let inherited = env(profile.config_dir_env()?).filter(|value| !value.is_empty());
+    let folder = match (inherited, home) {
+        (Some(value), home) => match (value.to_str(), home) {
+            (Some(text), Some(home)) => expand(text, home).ok()?.into(),
+            _ => value.into(),
+        },
+        (None, home) => {
+            let mut folder = home?.to_path_buf();
+            folder.extend(profile.default_config_dir()?.split('/'));
+            folder
+        }
+    };
+    folder.is_absolute().then_some(folder)
+}
+
 /// Replaces a `~` at the start, alone or before a separator. Then `~name` isn't absolute,
 /// so it's refused later.
 pub(crate) fn expand(text: &str, home: &Path) -> Result<String, FolderProblem> {
@@ -300,7 +323,7 @@ pub(crate) fn expand(text: &str, home: &Path) -> Result<String, FolderProblem> {
 
 /// The same path without any `/` or `/.` at the end. **With one, the system follows a
 /// link**, even when asked not to.
-fn without_end(path: &Path) -> PathBuf {
+pub(crate) fn without_end(path: &Path) -> PathBuf {
     path.components().collect()
 }
 

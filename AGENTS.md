@@ -46,7 +46,7 @@ folder and secret store (`Host`), and loads and changes the saved settings in a 
 that the host implements (`SettingsStore`). Its launch resolver selects an instance, applies
 overrides and builds redacted previews and conversation bindings without reading secrets.
 The crate also creates private account folders and manages versioned secrets. Its secret worker starts lazily.
-Use the repository's journal guards across engines, and call `start_secret_recovery()` at host startup. It uses only `agent-link`'s `agent` feature. Like the core, it must stay generic: hosts supply every
+Use the repository's journal guards across engines, and call `start_secret_recovery()` at host startup. Its materializer uses `agent-link`'s `probe-models` feature for RPC, PTYs and checks. Pass each resolved launch to `SettingsStore::materialize` immediately before use. Like the core, it must stay generic: hosts supply every
 role, label, folder and service name. It can't be published until an `agent-link` release
 has the APIs it uses.
 

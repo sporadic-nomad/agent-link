@@ -141,10 +141,11 @@ the other facts are empty.
 | `display_name()`, `homepage()` | The agent's name and home page |
 | `config_dir_env()` | The variable that moves its config folder |
 | `default_config_dir()` | The folder it uses without that variable, as a path in the home folder with `/` between its parts. `None` means that it isn't known |
+| `managed_launch_env()` | Inherited variables that can override a session or terminal's managed access or launch options |
 | `api_key_env()` | Variables that hold a credential, or name a file that holds one |
 | `routing_env()` | Variables that choose where requests go, or as whom, including where a cloud account's credentials are found |
 | `login_storage_env()` | Other variables that move where logins, or state that may hold one, are kept |
-| `sign_in_command()` | `SignInCommand`. Use `args(provider)`. Only Pi needs a provider |
+| `sign_in_command()` | `SignInCommand`. Use `direct_args(program, provider)` for a resolved direct PTY. Only Pi needs a provider |
 | `separation_evidence()` | Tests of whether two config folders keep separate logins |
 | `efforts()` | The [efforts](agents-and-delivery.md#pty-model-and-reasoning-effort) that its launches accept. Empty by default, which doesn't mean that all are refused |
 
@@ -537,6 +538,11 @@ for (id, report) in &reports {
 - **Version only:** `ProbeOptions::version_only` runs only `--version`, never the login check. Both kinds of probe use it. The default is `false`.
 
 ### Checking One Instance (`probe_profile_detailed`)
+
+Use `probe_profile_guarded` when the observed version or a live account-folder check
+must authorize the login-status subprocess. The callback receives the version observation
+and can skip that subprocess. Guarded version output preserves line boundaries for exact
+matching and can contain startup text. Discard it after extracting the version.
 
 Use this for an instance whose program or environment the host manages, such as an extra
 account. It checks the exact program and environment that the instance's launches use:

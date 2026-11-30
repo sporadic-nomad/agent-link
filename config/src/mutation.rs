@@ -301,24 +301,8 @@ impl MutationContext {
     ) -> Self {
         let home = home.filter(|home| home.is_absolute() && home.to_str().is_some());
         let folders = drivers.profiles().filter_map(|(driver, profile)| {
-            let inherited = env(driver.config_dir_env.as_deref()?);
-            let inherited = inherited.filter(|folder| !folder.is_empty());
-            let folder = match (&inherited, &home) {
-                // Not every agent expands `~`, but Pi does. For the others, this only
-                // refuses a folder that the main account doesn't use.
-                (Some(inherited), Some(home)) => match inherited.to_str() {
-                    Some(text) => accounts::expand(text, home).ok()?.into(),
-                    None => PathBuf::from(inherited),
-                },
-                (Some(inherited), None) => PathBuf::from(inherited),
-                (None, home) => {
-                    let mut folder = home.clone()?;
-                    folder.extend(profile.default_config_dir()?.split('/'));
-                    folder
-                }
-            };
-            // A relative one depends on the launch's working folder.
-            folder.is_absolute().then(|| (driver.id.clone(), folder))
+            let folder = accounts::default_folder(profile.as_ref(), home.as_deref(), &env)?;
+            Some((driver.id.clone(), folder))
         });
         Self {
             default_config_dirs: folders.collect(),
