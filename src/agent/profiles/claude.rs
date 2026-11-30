@@ -23,7 +23,8 @@ use crate::agent::detect::{
 };
 use crate::agent::{
     AgentProfile, Dialog, DialogKind, LaunchPlan, LoginCheck, ModelChoice, Permissions, RpcLaunch,
-    RpcLaunchOptions, RpcOverrides, ShellKind, SignInCommand, SignalHints, TrustPolicy, Unlock,
+    RpcLaunchOptions, RpcOverrides, ShellKind, SignInCommand, SignInMarker, SignInMethod,
+    SignalHints, TrustPolicy, Unlock,
 };
 use crate::screen::{cached, normalize};
 
@@ -807,6 +808,14 @@ impl AgentProfile for ClaudeProfile {
             args: &["auth", "status"],
             signed_out_marker: "\"loggedIn\": false",
         })
+    }
+
+    /// Recorded with 2.1.332 (`tests/fixtures/sign-in/`). No other type is confirmed.
+    fn sign_in_markers(&self) -> &'static [(SignInMarker, SignInMethod)] {
+        &[(
+            SignInMarker::StdoutJson(&[("loggedIn", "true"), ("authMethod", "\"claude.ai\"")]),
+            SignInMethod::ClaudeAi,
+        )]
     }
 
     fn display_name(&self) -> &str {

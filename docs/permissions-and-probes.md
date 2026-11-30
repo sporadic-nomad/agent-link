@@ -79,7 +79,8 @@ Launches and probes don't change update settings for the other profiles.
 - **Antigravity:** to turn updates back on, set the variable yourself in `EnvPolicy` or in
   `Permissions::Custom`'s `env`. Removing it in `EnvPolicy` keeps it unset. Operators can't
   set it, because `check_user_env` refuses it. On Unix, startup files can still change it,
-  unless an RPC launch has a [`FinalEnv`](#keeping-the-final-environment-final_env).
+  unless an RPC launch has a [`FinalEnv`](#keeping-the-final-environment-final_env) or the
+  check uses [`probe_profile_detailed`](#checking-one-instance-probe_profile_detailed).
   `AgentProfile::no_update_env` lists the variables that probes set. **A host profile that
   overrides it must also add them to its launches' `env_defaults`.**
 - **Codex background server:** in 0.172.0, an interactive launch can start or reuse a shared
@@ -233,7 +234,9 @@ Refusing a key also refuses the keys below it and the tables above it. For examp
 `program::find_program` (feature `agent`) finds an agent's program and the `PATH` its
 process should get, so that a check and a launch can use the same ones. **It only looks
 them up.** To use the result for an RPC launch, pass it on as a
-[final environment](#keeping-the-final-environment-final_env). Probes don't use it yet.
+[final environment](#keeping-the-final-environment-final_env).
+[`probe_profile_detailed`](#checking-one-instance-probe_profile_detailed) takes it too. The
+other probes don't use it.
 
 ```rust
 use agent_link::agent::ProfileRegistry;
@@ -507,6 +510,112 @@ for (id, report) in &reports {
 - **`EnvPolicy`:** the full policy (`inherit: false`, `set`, `remove`, `path_prepend`) is applied to both `--version` and login-check commands.
 - **Bounds:** each stream retains at most **8 KiB** while draining excess output. Truncated or invalid UTF-8 login output forces `signed_in` to `None`. Timeout kills the process group/tree and reaps up to ~2 s.
 - **Privacy:** `ProbeReport`'s `Debug` impl redacts `version_output`, and `[probe-agents]` logs never include version output, login output, or environment values.
+- **Version only:** `ProbeOptions::version_only` runs only `--version`, never the login check. Both kinds of probe use it. The default is `false`.
+
+### Checking One Instance (`probe_profile_detailed`)
+
+Use this for an instance whose program or environment the host manages, such as an extra
+account. It checks the exact program and environment that the instance's launches use:
+
+```rust
+use agent_link::agent::ProfileRegistry;
+use agent_link::env::EnvPolicy;
+use agent_link::probe::{ProbeOptions, ProbeTarget, probe_profile_detailed};
+use agent_link::program::{ProgramOptions, find_program};
+
+let profile = ProfileRegistry::builtin().get("claude").expect("a built-in profile");
+let mut env = EnvPolicy::default();
+env.set("CLAUDE_CONFIG_DIR", "/path/to/account");
+
+// Use the same shell and working folder for the lookup and the check.
+let found = find_program(profile.launchers(), &env, &ProgramOptions::default());
+let target = ProbeTarget::new(found, env)
+    .without_inherited(profile.api_key_env())
+    .without_inherited(profile.login_storage_env());
+let report = probe_profile_detailed(&*profile, &target, &ProbeOptions::default());
+println!("{:?}: {:?}", report.readiness, report.sign_in_method);
+```
+
+- **Program:** pass the whole result of `find_program`, even if it failed. It's never
+  searched for again, and both checks run it by its exact path, which is in each
+  `ProbeObservation::executable`. The profile's launchers aren't used.
+- **Missing:** readiness is `Missing` only if the lookup returned `NotFound`, on every
+  platform. For any other error it's `Unknown`. Nothing runs in either case, and
+  `ProbeReport::lookup_error` has the error. `NoPath` and `TildeInPath` aren't `Missing`:
+  the operator has to fix `PATH`. If the program can't start, or the final step fails,
+  readiness is `Unknown` too. With a login shell, that looks like a failed command, usually
+  with exit code 1, 126 or 127.
+- **Environment:** the check uses the instance's complete `EnvPolicy`, including
+  `merge_env_into`, and the profile's `no_update_env` unless the policy sets or removes the
+  name. `without_inherited` works as in `FinalEnv`. With a Unix login shell, startup files
+  can't change the program, `PATH` or anything that the policy sets or removes. They can
+  still change the working folder and add other variables, so the report still has
+  `ShellMayOverrideContext`. `ProbeMode::Direct` and Windows set the same values directly.
+  If a name can't be used, the outcome is `InvalidEnvironment`, and nothing starts. That's
+  a problem with the settings, so don't show it as "not installed". It names the variable,
+  but never shows a value.
+- **Sign-in:** the [three-way rules](#three-way-sign-in-semantics-proberesult) above apply,
+  with one difference. Startup files print before both checks, so signed-out text doesn't
+  count if the version check printed it too. "You are not logged into any GitHub hosts"
+  matches Codex's signed-out text, for example. **Text that startup files print only before
+  the login check can still be mistaken for its answer.**
+- **Processes left running:** on Unix, a check doesn't wait for a process that a startup
+  file or the CLI leaves running, even if it keeps the output open. A lookup works in the
+  same way. After the program exits, the check waits up to 0.2 seconds before it kills the
+  process group, and then up to 0.5 seconds more. Neither wait goes past the timeout. **A
+  process that moved to another group or session isn't killed.** If one like `tee` passes
+  on the output more slowly than that, some of it can be lost. `version_output` can then be
+  incomplete, and startup text that's missing from it can't be recognised in the login
+  check's output. The grouped probes still wait for the output to close, and so does every
+  check on Windows.
+- **Limits:** each check has its own timeout, and each output stream keeps up to 8 KiB.
+  `version_output` includes anything that the login shell and its startup files print.
+- **Tests:** Bash 3.2, Bash 5.3 and Zsh 5.9 on macOS. Fish isn't installed there, so its
+  tests were skipped. Nothing has been run on Linux or Windows. The limits of the
+  [final environment](#keeping-the-final-environment-final_env) also apply, including Bash
+  in a Shift-JIS locale.
+
+### Sign-In Types (`SignInMethod`)
+
+`ProbeReport::sign_in_method` shows how an account is signed in, if that's known. Both kinds
+of probe set it. It's one of a fixed list and never includes an email address, plan,
+organisation or any other login output:
+
+| Type | CLI | Exact output | Evidence |
+| --- | --- | --- | --- |
+| `ClaudeAi` | Claude | JSON on stdout with `"loggedIn": true` and `"authMethod": "claude.ai"` | [2.1.332](../tests/fixtures/sign-in/README.md) |
+| `ChatGpt` | Codex | The line `Logged in using ChatGPT` on stderr | [0.172.0](../tests/fixtures/sign-in/README.md) |
+| `Unknown` | Any | Anything else | — |
+
+- **Only confirmed types are listed.** The CLIs' sources name others, but no check has
+  confirmed them, so they're `Unknown`. `Unknown` never means signed out. Use
+  `ProbeResult::signed_in` for that.
+- The login check must exit with code 0, and its whole output must be read. A cut-off line
+  or JSON object doesn't count, and neither does output over the limit or that isn't UTF-8.
+- JSON fields must be at the top level of the last object in stdout, and appear only once.
+  Text before the object is ignored, because startup files can print. An error line counts
+  only if it matches exactly.
+- With `probe_profile_detailed`, text doesn't count if the version check printed it too.
+- Codex prints part of an API key with its sign-in status, so that line is never kept.
+- Profiles list this output in `AgentProfile::sign_in_markers` as fixed data, and only the
+  probe compares it, so **profile code never gets login output**. The output is dropped as
+  soon as it has been read. If markers for two types match, the type is `Unknown`.
+
+### Saving and Sending Results (`serde`)
+
+The optional `serde` feature adds `Serialize` and `Deserialize` to three types only. They're
+fixed values with no text from a CLI, so saving them can't keep account details:
+
+| Type | Feature | Format |
+| --- | --- | --- |
+| `agent::SignInMethod` (also `probe::SignInMethod`) | `agent` | `"claude_ai"`, `"chatgpt"` or `"unknown"`. Any other text is read as `unknown`, so a type from a newer version doesn't cause an error |
+| `probe::RuntimeReadiness` | `probe` | `"available"`, `"missing"`, `"unsupported"`, `"untested"` or `"unknown"` |
+| `probe::ProbeResult` | `probe` | `{"installed": true, "signed_in": null}`, where `signed_in` can also be `true` or `false` |
+
+**No other type gets it.** `Permissions`, `RpcLaunch`, `LaunchPlan` and `ProbeTarget` can
+hold secrets. `ProbeReport` has the version output, which can also include what startup
+files print. `ProbeObservation` and `ProbeOutcome` can have paths and names that the
+operator entered. Copy what you need from them into your own types.
 
 ---
 

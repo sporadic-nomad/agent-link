@@ -17,6 +17,7 @@
 //! | find an agent's program and the `PATH` for its process | `program::find_program` | `agent` |
 //! | keep an RPC launch's environment after shell startup files run | `final_env::FinalEnv` | `agent` |
 //! | tell whether an agent CLI is installed and signed in | `probe::probe_agents` | `probe` |
+//! | check one instance's program, environment and sign-in | `probe::probe_profile_detailed` | `probe` |
 //! | consume any of these from async code | module `async_api` | `tokio` |
 //!
 //! Each module documents its purpose and contracts, most with an example. Runnable
@@ -49,6 +50,7 @@
 //! | `claude` | no | persistent bounded Claude stream-json adapter (implies `rpc`; optional `serde_json`) |
 //! | `codex` | no | bounded Codex app-server pilot (implies `rpc`; optional `serde_json`) |
 //! | `probe` | no | CLI installed / signed-in checks, `probe_agents` (implies `agent`) |
+//! | `serde` | no | `Serialize` and `Deserialize` for `SignInMethod` (with `agent`), and `ProbeResult` and `RuntimeReadiness` (with `probe`) only: fixed values with no text from a CLI (optional `serde`) |
 //! | `tokio` | no | async adapters: event streams, awaitable tickets, `send_async`, teardown on Tokio's blocking pool (`sync` and `rt` only) |
 //!
 //! PTY sessions, environment and login-shell helpers, launcher resolution and process-tree
@@ -122,8 +124,11 @@
 //! timeouts and bounded capture, applying the complete environment policy. Detailed
 //! reports (`probe::probe_agents_detailed`) retain version output, command outcomes and
 //! context caveats, with direct mode and an explicit cwd available. Unix login-shell
-//! startup files may override the supplied context. Profile compatibility metadata
-//! separates declarations and operation-scoped evidence. See `probe`.
+//! startup files may override the supplied context. To check one instance,
+//! `probe::probe_profile_detailed` takes a `program::find_program` result and the
+//! instance's environment, which startup files can't change. Reports can include a fixed
+//! sign-in type, and never any login output. Profile compatibility metadata separates
+//! declarations and operation-scoped evidence. See `probe`.
 //!
 //! # Async
 //!
@@ -203,8 +208,8 @@ extern crate self as agent_link;
 //   agent/launch.rs          LaunchPlan, DirectLaunchBuilder, ModelChoice, ShellKind,
 //                            one-shot login-shell command lines
 //   agent/profile.rs         AgentProfile, Dialog, DialogKind, TrustKey, ScreenState,
-//                            SignalHints, Unlock, LoginCheck, RpcLaunch, RpcLaunchOptions,
-//                            RpcOverrides
+//                            SignalHints, Unlock, LoginCheck, SignInMarker, SignInMethod,
+//                            RpcLaunch, RpcLaunchOptions, RpcOverrides
 //   agent/detect.rs          shared screen-detection helpers
 //   agent/profiles/          ProfileRegistry + builtin profiles (claude, codex, pi,
 //                            opencode, cursor)
@@ -220,9 +225,12 @@ extern crate self as agent_link;
 //   codex/         [codex]   bounded owned-stdio app-server pilot, native state and approvals
 //   portable.rs    [codex]   versioned host event projections, origin and usage types
 //   protocol/      [codex]   shared completion, pending-admission and event-queue primitives
-//   probe/mod.rs   [probe]   ProbeResult, probe_agents
+//   probe/mod.rs   [probe]   ProbeResult, probe_agents, probe_profile_detailed
+//   probe/report.rs          ProbeOptions, ProbeReport and its parts
+//   probe/target.rs          ProbeTarget: one lookup result and one environment
 //   probe/run.rs             version/login runners, probe env, logging
 //   probe/login.rs           classify_login (three-way verdict)
+//   probe/sign_in.rs         matches SignInMarker: the fixed sign-in type
 //   async_api.rs   [tokio]   EventStream, Terminal::events_stream, Ticket::outcome,
 //                            AgentTerminal::send_async, kill_async
 

@@ -1,7 +1,8 @@
 //! Finds an agent's program and the `PATH` its process should get (feature `agent`), so
 //! that a check and a launch can use the same ones. [`find_program`] only looks them up.
 //! To use the result for an RPC launch, pass it on as a
-//! [`FinalEnv`](crate::final_env::FinalEnv). **Probes don't use it yet.**
+//! [`FinalEnv`](crate::final_env::FinalEnv). To check it, pass it to
+//! `probe::probe_profile_detailed` (feature `probe`). The other probes don't use it.
 //!
 //! **Unix:** startup files can change `PATH`, so the lookup runs the same login shell as an
 //! RPC launch, with the same environment and working folder. The shell then uses `exec` to

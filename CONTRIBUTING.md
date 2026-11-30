@@ -120,9 +120,17 @@ cargo test --locked --all-features --test tool_attachments -- --test-threads=1
 ```
 
 Run the affected adapter tests when modifying MCP admission. CI's Rust 1.85 checks
-include `--no-default-features --features tools`, workspace minimal/all-feature libraries,
+include `--no-default-features` with `--features tools` and with `--features serde`, workspace minimal/all-feature libraries,
 and the daemon's all-feature targets. Temporary configuration is not live compatibility
 evidence; see [application tools](docs/application-tools.md).
+
+The gate checks `serde` alone, with `agent` and with `probe`. Only check results with no
+text from a CLI can have it. `tests/probe_agents/serialised.rs` fails to compile if one of
+the listed types that can hold secrets or output gets it. Run its tests with:
+
+```sh
+cargo test --locked --all-features --test probe_agents serialised:: -- --test-threads=1
+```
 
 ACP offline subset validation: [adapter evidence](docs/rpc-and-native-adapters.md#agent-client-protocol-acp).
 

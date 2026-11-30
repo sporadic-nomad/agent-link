@@ -40,9 +40,9 @@ sandbox. Configure `Permissions::AgentDefault` to use the CLI's policy, or
 | `acp` (`AcpClient`) | `acp` | Optional bounded stable-v1 ACP adapter: strict session restore, session modes and config options (such as the model), text prompts, cooperative cancel and origin-bound permissions. [Guide](docs/rpc-and-native-adapters.md#agent-client-protocol-acp). |
 | `claude` (`ClaudeSession`) | `claude` | Optional persistent Claude stream-json sessions: initialize, bounded user/control writes, results, explicit resume binding and single-use approval tokens. [Guide](docs/rpc-and-native-adapters.md#claude-stream-json-claude). |
 | `codex` (`CodexAppServer`) | `codex` | Optional owned-stdio Codex pilot: one managed root thread per connection, correlated requests, native turn events, bounded approvals and explicit overload. [Guide](docs/rpc-and-native-adapters.md#codex-app-server-codex). |
-| `program` (`find_program`) | `agent` | Finds an agent's program and the final `PATH` for its process, using the same login shell as an RPC launch on Unix. Launches use the result only if the host passes it on, and probes don't use it yet. [Guide](docs/permissions-and-probes.md#finding-a-program-program). |
+| `program` (`find_program`) | `agent` | Finds an agent's program and the final `PATH` for its process, using the same login shell as an RPC launch on Unix. Launches and checks use the result only if the host passes it on. [Guide](docs/permissions-and-probes.md#finding-a-program-program). |
 | `final_env` (`FinalEnv`) | `agent` | Sets an RPC launch's final environment after Unix startup files run, including the `PATH` from `find_program`, so they can't change it. Other platforms set the same values directly. Optional: pass it with `rpc::RpcSpawn`. [Guide](docs/permissions-and-probes.md#keeping-the-final-environment-final_env). |
-| `probe` (`probe_agents`, `probe_agents_detailed`) | `probe` | Installed and three-way sign-in checks; detailed reports retain bounded version output, launcher identity, outcomes and context caveats. [Guide](docs/permissions-and-probes.md#cli-installation--sign-in-probes-probe-feature). |
+| `probe` (`probe_agents`, `probe_agents_detailed`, `probe_profile_detailed`) | `probe` | Installed and three-way sign-in checks; detailed reports retain bounded version output, launcher identity, outcomes, a fixed sign-in type and context caveats. `probe_profile_detailed` checks one instance, with a `find_program` result and its final environment. [Guide](docs/permissions-and-probes.md#cli-installation--sign-in-probes-probe-feature). |
 | `portable` (`EventV1`) | `codex`, `acp`, `claude`, or `transcript` | Versioned provider/session/turn/item observations (`portable::EventV1`); retains native method and origin without inferring missing fields. |
 | `approvals` (`Executor`) | `approvals` | Opt-in bounded native callback executor; explicit delegation and provider-specific token decisions. [Guide](docs/rpc-and-native-adapters.md#native-approval-callbacks-approvals). |
 | `transcript` (`Projector`) | `transcript` | Bounded presentation projection with native/raw provenance and explicit gaps; never delivery or completion authority. [Guide](docs/async-and-presentation.md#transcript-projection-transcript-feature). |
@@ -520,7 +520,9 @@ the default and reports that startup files may override the context. Explicit Un
 shell paths are used as given, including custom paths named `sh`; a nonexistent shell
 fails to spawn. If the host working directory cannot be read, detailed readiness is
 `Untested` with `WorkingDirectoryUnavailable`; the legacy `installed: false` is
-inconclusive. A successful version probe does not certify a native protocol or a future CLI release. See
+inconclusive. `probe_profile_detailed` checks one instance instead: it uses the program
+from `find_program`, and startup files can't change the environment that the host sets or
+removes. A successful version probe does not certify a native protocol or a future CLI release. See
 [compatibility and probe diagnostics](docs/permissions-and-probes.md#profile-compatibility-metadata-compatibility).
 
 ## Platforms

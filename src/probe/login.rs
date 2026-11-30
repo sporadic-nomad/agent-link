@@ -23,10 +23,15 @@ pub fn classify_login(check: &LoginCheck, run: Option<(bool, String)>) -> Option
     if exited_zero {
         return Some(true);
     }
-    let haystack = strip_whitespace(&output).to_lowercase();
+    has_signed_out_marker(check, &output).then_some(false)
+}
+
+/// Whether `output` has the check's marker. An empty one would match anything, so it never
+/// does.
+pub(super) fn has_signed_out_marker(check: &LoginCheck, output: &str) -> bool {
+    let haystack = strip_whitespace(output).to_lowercase();
     let needle = strip_whitespace(check.signed_out_marker).to_lowercase();
-    // An empty marker would match anything: no verdict without one.
-    (!needle.is_empty() && haystack.contains(&needle)).then_some(false)
+    !needle.is_empty() && haystack.contains(&needle)
 }
 
 /// The log wording for a verdict.

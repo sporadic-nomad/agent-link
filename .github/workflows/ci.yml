@@ -37,6 +37,7 @@ jobs:
           toolchain: '1.85.0'
       - run: cargo check --locked --workspace --lib --no-default-features
       - run: cargo check --locked --lib --no-default-features --features tools
+      - run: cargo check --locked --lib --no-default-features --features serde
       - run: cargo check --locked --all-targets --no-default-features --features turns
       - run: cargo check --locked --all-targets --no-default-features --features questions
       - run: cargo check --locked --workspace --lib --all-features

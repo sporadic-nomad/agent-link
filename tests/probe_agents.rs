@@ -1,10 +1,17 @@
 //! `probe_agents` through its public API: on unix the user's real login shell running stub
 //! CLIs by absolute path (an rc file cannot put a real CLI in front of them), the answers and
 //! the exact `[probe-agents]` log lines, a timeout; on Windows `.cmd` shims resolved on the
-//! policy's `PATH`. Stubs live in temp dirs; no real CLI is run.
+//! policy's `PATH`. Stubs live in temp dirs; no real CLI is run. `target` tests
+//! `probe_profile_detailed`, and `serialised` tests the `serde` feature.
 #![cfg(feature = "probe")]
 
 mod common;
+#[cfg(feature = "serde")]
+#[path = "probe_agents/serialised.rs"]
+mod serialised;
+#[cfg(all(unix, feature = "test-support"))]
+#[path = "probe_agents/target.rs"]
+mod target;
 
 use std::time::Duration;
 
@@ -891,6 +898,52 @@ mod windows {
         assert_eq!(results["codex"], result(false, None));
         assert_eq!(results["opencode"], result(false, None));
     }
+
+    /// A lookup gives the program, and a missing one is `Missing` here too.
+    #[test]
+    fn windows_target_checks_use_the_lookup_result() {
+        use agent_link::agent::SignInMethod;
+        use agent_link::probe::{ProbeTarget, probe_profile_detailed};
+        use agent_link::program::{ProgramError, ProgramOptions, find_program};
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("codex.cmd"),
+            "@echo off\r\nif not defined KEPT exit /b 4\r\nif defined LISTED exit /b 5\r\n\
+             if \"%1\"==\"--version\" (echo codex-version& exit /b 0)\r\n\
+             echo Logged in using ChatGPT>&2\r\necho s3cret>&2\r\nexit /b 0\r\n",
+        )
+        .unwrap();
+        let mut env = isolated_env();
+        env.set("PATH", dir.path()).set("KEPT", "1");
+        let mut options = ProbeOptions::default();
+        options.cwd = Some(dir.path().to_path_buf());
+        options.timeout = WAIT;
+        let profile = ProfileRegistry::builtin().get("codex").unwrap();
+        let check = |program: &str| {
+            let found = find_program(&[program], &env, &ProgramOptions::default());
+            let target = ProbeTarget::new(found, env.clone()).without_inherited(["LISTED", "KEPT"]);
+            probe_profile_detailed(&*profile, &target, &options)
+        };
+        let report = check("codex");
+        assert_eq!(report.result, result(true, Some(true)));
+        assert_eq!(report.sign_in_method, SignInMethod::ChatGpt);
+        assert_eq!(report.version_output.as_deref(), Some("codex-version"));
+        let program = dir.path().join("codex.cmd");
+        for observation in &report.observations {
+            assert_eq!(observation.executable.as_ref(), Some(&program));
+        }
+        assert!(!format!("{report:?}").contains("s3cret"));
+
+        let absent = dir.path().join("absent.cmd");
+        for program in ["absent", absent.to_str().unwrap()] {
+            let report = check(program);
+            assert_eq!(report.readiness, RuntimeReadiness::Missing);
+            assert_eq!(report.lookup_error, Some(ProgramError::NotFound));
+            assert!(report.observations.is_empty());
+        }
+    }
+
     #[test]
     fn windows_detailed_probe_captures_version_and_applies_config_environment() {
         use agent_link::probe::*;

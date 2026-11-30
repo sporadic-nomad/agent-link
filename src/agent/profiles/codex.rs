@@ -24,8 +24,8 @@ use crate::agent::detect::{dialog_at_bottom, has_all, has_any, selected_option};
 use crate::agent::launch::toml_basic_string;
 use crate::agent::{
     AgentProfile, Dialog, DialogKind, LaunchPlan, LoginCheck, ModelChoice, Permissions, RpcLaunch,
-    RpcLaunchOptions, RpcOverrides, ShellKind, SignInCommand, SignalHints, TrustKey, TrustPolicy,
-    Unlock,
+    RpcLaunchOptions, RpcOverrides, ShellKind, SignInCommand, SignInMarker, SignInMethod,
+    SignalHints, TrustKey, TrustPolicy, Unlock,
 };
 use crate::screen::{cached, normalize};
 
@@ -749,6 +749,15 @@ impl AgentProfile for CodexProfile {
             args: &["login", "status"],
             signed_out_marker: "Not logged in",
         })
+    }
+
+    /// Recorded with 0.172.0 (`tests/fixtures/sign-in/`). No other type is confirmed. An API
+    /// key's line includes part of the key.
+    fn sign_in_markers(&self) -> &'static [(SignInMarker, SignInMethod)] {
+        &[(
+            SignInMarker::StderrLine("Logged in using ChatGPT"),
+            SignInMethod::ChatGpt,
+        )]
     }
 
     fn rpc_overrides(&self) -> RpcOverrides {

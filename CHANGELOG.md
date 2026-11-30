@@ -60,8 +60,7 @@ format. Versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   [RPC launches](docs/rpc-and-native-adapters.md#choosing-the-program-model-and-extra-arguments) ·
   [Direct launches](docs/agents-and-delivery.md#direct-launches)
 - The new `program` module (feature `agent`) finds an agent's program and the final `PATH`
-  for its process. **Launches use the result only if the host passes it on, and probes
-  don't use it yet.**
+  for its process. **Launches and checks use the result only if the host passes it on.**
   - `find_program` returns a `ResolvedProgram` or a `ProgramError`. Only
     `ProgramError::NotFound` means that the program is missing.
   - On Unix, it runs startup files in the same login shell as an RPC launch. A `PATH` set by
@@ -110,6 +109,35 @@ format. Versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
     `Error::EnvName` with an `EnvNameError` for a name that it can't use.
   - Windows sets the same values directly. This hasn't been run on Windows.
   [How it works, errors and limits](docs/permissions-and-probes.md#keeping-the-final-environment-final_env)
+- `probe::probe_profile_detailed` checks one instance, using the new `ProbeTarget`: the
+  result of `find_program`, and the instance's environment. Both checks run that exact
+  program. On Unix, startup files can't change it, `PATH` or anything that the environment
+  sets or removes.
+  - Readiness is `Missing` only if the lookup returned `ProgramError::NotFound`, on every
+    platform. Other lookup errors and start failures are `Unknown`. The new
+    `ProbeReport::lookup_error` has the lookup's error. If a variable name can't be used,
+    nothing starts, and the outcome is the new `ProbeOutcome::InvalidEnvironment`.
+  - Signed-out text doesn't count if the version check printed it too, because startup files
+    print before both checks. Text that they print only before the login check can still be
+    mistaken for its answer.
+  - On Unix, these checks don't wait for a process that a startup file or the CLI leaves
+    running, even if it keeps the output open. **Output that such a process passes on too
+    slowly can be lost, including part of a version.** The grouped checks still wait for
+    the output to close, as before.
+  - None of this has been run on Linux or Windows, or with Fish.
+  [How it works and limits](docs/permissions-and-probes.md#checking-one-instance-probe_profile_detailed)
+- `ProbeReport::sign_in_method` shows how an account is signed in, for all probes. The new
+  `SignInMethod` has only the types that a recorded check has confirmed: Claude with
+  claude.ai, and Codex with ChatGPT. Everything else is `Unknown`, which never means signed
+  out. Profiles list exact output in the new `AgentProfile::sign_in_markers`
+  (`SignInMarker`), which is empty by default, and never see login output. **No email
+  address, plan, organisation or other login output is kept.**
+  [Types and rules](docs/permissions-and-probes.md#sign-in-types-signinmethod)
+- `ProbeOptions::version_only` runs only `--version`, for an account that mustn't be used.
+  The default is `false`.
+- The new optional `serde` feature adds `Serialize` and `Deserialize` to `SignInMethod`,
+  `ProbeResult` and `RuntimeReadiness` only. These are fixed values with no text from a CLI.
+  [Formats, and why no other type has it](docs/permissions-and-probes.md#saving-and-sending-results-serde)
 - `AcpClient` can now change a session's model, effort and mode, if the agent offers them.
   `session_set_config_option` and `session_set_mode` send ACP's stable
   `session/set_config_option` and `session/set_mode`.

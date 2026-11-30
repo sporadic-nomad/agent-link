@@ -22,7 +22,7 @@ resolver = "3"
 # docs.rs documents the default features only unless told otherwise; `codex`, `claude`, `rpc`, `probe` and
 # `tokio` items must show too.
 [package.metadata.docs.rs]
-features = ["acp", "claude", "codex", "rpc", "probe", "tokio", "observers", "transcript", "approvals", "tools", "turns", "questions"]
+features = ["acp", "claude", "codex", "rpc", "probe", "serde", "tokio", "observers", "transcript", "approvals", "tools", "turns", "questions"]
 
 [features]
 default = ["screen", "agent"]
@@ -51,6 +51,10 @@ acp = ["rpc", "dep:serde_json"]
 claude = ["rpc", "dep:serde_json"]
 # Installed / signed-in checks for agent CLIs.
 probe = ["agent"]    # probe_agents takes AgentProfile values
+# `Serialize` and `Deserialize` for check results with no text from a CLI: `SignInMethod`
+# (with `agent`), and `ProbeResult` and `RuntimeReadiness` (with `probe`). Never for types
+# that can hold secrets or a CLI's output.
+serde = ["dep:serde"]
 # Async adapters over the blocking API: event streams, awaitable tickets, teardown on
 # Tokio's blocking pool (`async_api`).
 tokio = ["dep:tokio"]

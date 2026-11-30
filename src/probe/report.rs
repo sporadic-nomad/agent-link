@@ -4,8 +4,10 @@ use std::time::Duration;
 
 use crate::agent::Timing;
 use crate::agent::compatibility::Compatibility;
+use crate::final_env::EnvNameError;
+use crate::program::ProgramError;
 
-use super::ProbeResult;
+use super::{ProbeResult, SignInMethod};
 
 /// How probe commands are launched. Choose the mode used by the application.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -42,6 +44,9 @@ pub struct ProbeOptions {
     /// [`ContextDiagnostic::WorkingDirectoryUnavailable`]. An explicit absolute
     /// path does not require reading the host's current directory.
     pub cwd: Option<PathBuf>,
+    /// Runs only `--version`, never the login check. Use it for an account that mustn't be
+    /// used yet. Default: `false`.
+    pub version_only: bool,
 }
 impl Default for ProbeOptions {
     fn default() -> Self {
@@ -50,17 +55,22 @@ impl Default for ProbeOptions {
             mode: ProbeMode::default(),
             shell: None,
             cwd: None,
+            version_only: false,
         }
     }
 }
 
 /// Readiness of the *version command*, not authentication or protocol compatibility.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(rename_all = "snake_case"))]
 #[non_exhaustive]
 pub enum RuntimeReadiness {
     /// A launcher returned exit zero for `--version`.
     Available,
-    /// Direct resolution found none of the configured launchers.
+    /// Direct resolution found none of the configured launchers, or the lookup in a
+    /// [`ProbeTarget`](super::ProbeTarget) found no program. Other lookup or start failures
+    /// are [`Unknown`](Self::Unknown).
     Missing,
     /// The profile supplies no launchers for probing.
     Unsupported,
@@ -98,8 +108,13 @@ pub enum ProbeOutcome {
     IoError(ErrorKind),
     /// No executable resolved in direct mode; no command was spawned.
     NotFound,
-    /// Shell quoting rejected an unsafe word; no command was spawned.
+    /// Shell quoting rejected an unsafe word; no command was spawned. For
+    /// [`probe_profile_detailed`](super::probe_profile_detailed), a login shell also needs
+    /// a program path in UTF-8.
     InvalidCommand,
+    /// [`probe_profile_detailed`](super::probe_profile_detailed) can't use a variable name,
+    /// so nothing was started. This is a problem with the settings, not the program.
+    InvalidEnvironment(EnvNameError),
 }
 
 /// One attempted command. Captured login text is never retained in a report.
@@ -108,9 +123,13 @@ pub enum ProbeOutcome {
 pub struct ProbeObservation {
     /// Measured operation.
     pub operation: ProbeOperation,
-    /// Configured launcher, possibly an alias/function in login-shell mode.
+    /// Configured launcher, possibly an alias/function in login-shell mode. For
+    /// [`probe_profile_detailed`](super::probe_profile_detailed), the program's path as
+    /// text.
     pub launcher: String,
-    /// Absolute resolved executable in direct mode; unknown for shell resolution.
+    /// Absolute resolved executable in direct mode; unknown for shell resolution. For
+    /// [`probe_profile_detailed`](super::probe_profile_detailed), always the exact path
+    /// from the lookup.
     /// Identifies the path invoked, not a binary digest or a race-free file identity.
     pub executable: Option<PathBuf>,
     /// Exit/error outcome.
@@ -125,7 +144,10 @@ pub struct ProbeObservation {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum ContextDiagnostic {
-    /// Shell startup files can change the supplied environment, cwd and resolution.
+    /// Shell startup files can change the supplied environment, cwd and resolution. For
+    /// [`probe_profile_detailed`](super::probe_profile_detailed), they can't change the
+    /// program, `PATH`, or anything that the policy sets or removes, but they can still
+    /// change the cwd and add other variables.
     ShellMayOverrideContext,
     /// The host working directory could not be read; no commands were attempted.
     WorkingDirectoryUnavailable,
@@ -145,6 +167,14 @@ pub enum ContextDiagnostic {
 pub struct ProbeReport {
     /// Backward-compatible install and three-way sign-in projection.
     pub result: ProbeResult,
+    /// How the account is signed in, if the login check said so and its output matched one
+    /// of [`AgentProfile::sign_in_markers`](crate::agent::AgentProfile::sign_in_markers).
+    /// Otherwise, it's unknown. That never means signed out: use `result` for that.
+    pub sign_in_method: SignInMethod,
+    /// Why the lookup in a [`ProbeTarget`](super::ProbeTarget) found no program, so nothing
+    /// ran. Only [`ProgramError::NotFound`] means that it's missing. The grouped checks
+    /// never set this.
+    pub lookup_error: Option<ProgramError>,
     /// Whether the version command could be measured successfully.
     pub readiness: RuntimeReadiness,
     /// Static profile declarations; never upgraded by a runtime version check.
@@ -162,7 +192,8 @@ pub struct ProbeReport {
     pub cwd: Option<PathBuf>,
     /// Successful `--version` stdout then stderr, trimmed (at most 16 KiB + separator).
     /// Unparsed: banners and future version formats remain visible. Empty output is
-    /// `None`. This may contain sensitive CLI output; persist only with host consent.
+    /// `None`. A login shell's own output and startup files' output are included too.
+    /// This may contain sensitive CLI output; persist only with host consent.
     pub version_output: Option<String>,
     /// Attempts in order, including the login check only after a successful version.
     pub observations: Vec<ProbeObservation>,
@@ -173,6 +204,8 @@ impl std::fmt::Debug for ProbeReport {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ProbeReport")
             .field("result", &self.result)
+            .field("sign_in_method", &self.sign_in_method)
+            .field("lookup_error", &self.lookup_error)
             .field("readiness", &self.readiness)
             .field("compatibility", &self.compatibility)
             .field("platform", &self.platform)

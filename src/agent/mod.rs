@@ -106,7 +106,8 @@ pub use limits::AgentLimits;
 pub use permissions::{ForegroundPolicy, Permissions, PreTrust, TrustPolicy};
 pub use profile::{
     AgentProfile, Dialog, DialogKind, LoginCheck, RpcLaunch, RpcLaunchOptions, RpcOverrides,
-    ScreenState, SeparationEvidence, SignInCommand, SignalHints, TrustKey, Unlock,
+    ScreenState, SeparationEvidence, SignInCommand, SignInMarker, SignInMethod, SignalHints,
+    TrustKey, Unlock,
 };
 pub use profiles::ProfileRegistry;
 pub use terminal::{AgentSpec, AgentState, AgentTerminal};

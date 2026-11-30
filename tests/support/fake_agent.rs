@@ -140,6 +140,9 @@ fn main() {
         process_peer::run();
         return;
     }
+    if process_peer::answer_check() {
+        return;
+    }
     #[cfg(feature = "tools")]
     if std::env::args().nth(1).as_deref() == Some("--tool-launch-peer") {
         tools_peer::run();

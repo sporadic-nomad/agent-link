@@ -56,8 +56,11 @@ does not share the daemon mutation IPC. Supervisor builds require a C compiler f
 - Rust 2024, minimum Rust version 1.85, MIT license. Check `Cargo.toml` for the current
   version and feature definitions.
 - Default features: `screen` and `agent`. Optional integrations: `rpc`, `codex`, `acp`,
-  `claude`, `probe`, `tools`, `tokio`, `turns`, `questions`, `transcript`, `observers` and `approvals`. `test-support`
+  `claude`, `probe`, `serde`, `tools`, `tokio`, `turns`, `questions`, `transcript`, `observers` and `approvals`. `test-support`
   is development-only and enables `agent-link-fake-agent`.
+- `serde` covers only fixed check results with no text from a CLI: `SignInMethod`,
+  `ProbeResult` and `RuntimeReadiness`. Never add it to a type that can hold a secret or a
+  CLI's output, such as `Permissions`, `RpcLaunch`, `LaunchPlan` or `ProbeReport`.
 - PTY/process operations use dedicated threads. Tokio provides optional adapters;
   keep the core usable without an async runtime.
 - Target platforms are Unix and Windows; only macOS native runtime results are currently
@@ -142,6 +145,7 @@ that merely reproduce an implementation expression or unnecessarily expose priva
 | Native adapter lifecycle or protocol | `src/codex/tests.rs`, `tests/codex_adapter.rs`, `src/claude/tests.rs`; synthetic pinned wire projections in `tests/fixtures/codex-app-server/` |
 | Final environment step | `final_env::` unit tests (run the script in every installed shell that could be `/bin/sh`); `tests/rpc_roundtrip/final_env.rs` (in `rpc_roundtrip`); `tests/claude_adapter.rs`, `tests/codex_adapter.rs`, `tests/acp_adapter.rs` |
 | Program lookup or output capture | `program::`, `proc::capture` and `resolve::` unit tests; `tests/program_resolution.rs`, `tests/probe_agents.rs` |
+| Install, version and sign-in checks | `probe::` unit tests; `tests/probe_agents.rs` (`tests/probe_agents/target.rs` checks one instance, `serialised.rs` the `serde` feature); samples in `tests/fixtures/sign-in/` |
 | CLI profiles or launch behavior | `tests/profiles_fixtures.rs`, `tests/profiles_launch.rs`, startup replay tests |
 | Application tool attachment/configuration | `src/tools/tests.rs`, `tests/tool_attachments.rs`; affected native adapter tests for MCP admission |
 | Async adapters or cancellation | `tests/tokio_api.rs` and async module tests |

@@ -4,12 +4,18 @@ use std::ffi::OsStr;
 use std::io::{BufRead, Write};
 use std::path::Path;
 
-/// In a working folder with a `process-report` folder, writes `env` and `args` there. Each
-/// entry ends with NUL. `ids` comes last: the process, group and session IDs (0 on Windows).
+/// In a working folder with a `process-report` folder, writes `env` and `args` there. If it
+/// has a folder named after the first argument, they go there instead, so that one test can
+/// tell several runs apart. Each entry ends with NUL. `ids` comes last: the process, group
+/// and session IDs (0 on Windows).
 pub(super) fn report() {
-    let dir = Path::new("process-report");
+    let mut dir = Path::new("process-report").to_path_buf();
     if !dir.is_dir() {
         return;
+    }
+    let own = std::env::args().nth(1).map(|arg| dir.join(arg));
+    if let Some(own) = own.filter(|own| own.is_dir()) {
+        dir = own;
     }
     let mut env = Vec::new();
     for (name, value) in std::env::vars_os() {
@@ -52,4 +58,16 @@ pub(super) fn run() {
     for line in std::io::stdin().lock().lines() {
         writeln!(stdout, "{}", line.unwrap()).unwrap();
     }
+}
+
+/// Answers `--version`, and `login status` as a signed-in Codex does. Returns whether it
+/// did.
+pub(super) fn answer_check() -> bool {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    match args.iter().map(String::as_str).collect::<Vec<_>>()[..] {
+        ["--version"] => println!("fake-agent 1.2.3"),
+        ["login", "status"] => eprintln!("Logged in using ChatGPT"),
+        _ => return false,
+    }
+    true
 }

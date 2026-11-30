@@ -9,6 +9,13 @@
 //! that is not installed, a timeout, a spawn failure, an unsupported subcommand or a reworded
 //! message all read `None`: "assume fine".
 //!
+//! **One instance**: [`probe_profile_detailed`] checks a [`ProbeTarget`] instead: the
+//! program that a lookup found, and one instance's environment, which startup files can't
+//! change. The context and process notes below are about the grouped checks, except for
+//! the output limits and null stdin. Its own docs describe the differences.
+//!
+//! **Sign-in types**: reports can have a fixed [`SignInMethod`]. No login output is kept.
+//!
 //! **Context**: the entire [`EnvPolicy`] is applied, including configured values and
 //! `inherit: false`. Unix defaults to the interactive login shell; its startup files
 //! may override environment, cwd or launcher resolution. [`probe_agents_detailed`]
@@ -43,6 +50,8 @@
 mod login;
 mod report;
 mod run;
+mod sign_in;
+mod target;
 #[cfg(test)]
 mod tests;
 
@@ -52,15 +61,18 @@ use std::time::Duration;
 
 pub use login::classify_login;
 pub use report::*;
+pub use target::ProbeTarget;
 
 use self::run::Probe;
 use crate::agent::AgentProfile;
+pub use crate::agent::SignInMethod;
 use crate::env::EnvPolicy;
 use crate::screen::catch_panic;
 
 /// One profile's answer: two facts, deliberately not folded into one — offering "Install"
 /// for a CLI that is installed but signed out sends the user to reinstall it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct ProbeResult {
     /// A launcher answered `--version` with exit 0. `false` means no successful
     /// check, not proof that the CLI is absent. Use [`ProbeReport::readiness`]
@@ -148,20 +160,84 @@ pub fn probe_agents_detailed(
                 .ok_or(ContextDiagnostic::ProfilePanicked),
             Err(_) => Err(ContextDiagnostic::WorkerUnavailable),
         };
-        let report = answer.unwrap_or_else(|diagnostic| {
-            log::warn!("[probe-agents] {id}: {diagnostic:?} ⇒ reported as not installed");
-            let mut report = probe.empty_report();
-            // A later callback (such as login_check) can panic after version ran.
-            // Do not claim that the runtime was never tested in that case.
-            if diagnostic == ContextDiagnostic::ProfilePanicked {
-                report.readiness = RuntimeReadiness::Unknown;
-            }
-            report.diagnostics.push(diagnostic);
-            report
-        });
+        let report = answer.unwrap_or_else(|diagnostic| failed_report(&probe, &id, diagnostic));
         results.insert(id, report);
     }
     results
+}
+
+fn failed_report(probe: &Probe, id: &str, diagnostic: ContextDiagnostic) -> ProbeReport {
+    log::warn!("[probe-agents] {id}: {diagnostic:?} ⇒ reported as not installed");
+    let mut report = probe.empty_report();
+    // A later callback (such as login_check) can panic after version ran.
+    // Do not claim that the runtime was never tested in that case.
+    if diagnostic == ContextDiagnostic::ProfilePanicked {
+        report.readiness = RuntimeReadiness::Unknown;
+    }
+    report.diagnostics.push(diagnostic);
+    report
+}
+
+/// Checks one instance: the program that a lookup found, with the instance's environment.
+/// It never searches for a program. Both checks use the same path, which is in
+/// [`ProbeObservation::executable`], and the same final environment.
+///
+/// - **Missing:** readiness is [`RuntimeReadiness::Missing`] only if the lookup returned
+///   [`ProgramError::NotFound`](crate::program::ProgramError::NotFound), on every platform.
+///   For any other error, it's [`RuntimeReadiness::Unknown`]. Either way, nothing runs, and
+///   [`ProbeReport::lookup_error`] has the error. If the program can't start, or the final
+///   step fails, readiness is `Unknown` too.
+/// - **Environment:** a Unix login shell runs the target's checks with a
+///   [`FinalEnv`](crate::final_env::FinalEnv), so startup files can't change the program,
+///   `PATH` or anything that the target sets or removes. [`ProbeMode::Direct`], and
+///   Windows, set the same values directly. If a name can't be used, the outcome is
+///   [`ProbeOutcome::InvalidEnvironment`] and nothing starts.
+/// - **Sign-in:** as in the grouped checks, only an exit code of 0 means signed in, and only
+///   the profile's signed-out text with another exit code means signed out. Here, that text
+///   doesn't count if the version check printed it too. Startup files print before both
+///   checks, and a message such as "not logged into any GitHub hosts" can match. Text that
+///   they print only before the login check can still be mistaken for its answer.
+///   [`ProbeReport::sign_in_method`] gives the type, if it's known. **No login output is
+///   kept.** [`ProbeOptions::version_only`] skips this check.
+/// - **Limits:** each check has its own timeout and keeps at most 8 KiB of each output
+///   stream. It doesn't run the profile's launchers.
+///
+/// Blocks the calling thread until both checks finish. Each takes up to the timeout, plus up
+/// to two seconds to clean up (Windows can take longer). On Unix, the process group is
+/// always killed at the end. **A process that moved to another group or session isn't.**
+/// Neither kind blocks the check. If one keeps the output open after the program exits, the
+/// check waits up to 0.7 seconds for more output, but never past the timeout. Output that a
+/// process such as `tee` passes on more slowly can be lost, including part of a version.
+/// On Windows, the output must close first. If a profile method panics, the report has
+/// [`ContextDiagnostic::ProfilePanicked`].
+///
+/// ```no_run
+/// use agent_link::agent::ProfileRegistry;
+/// use agent_link::env::EnvPolicy;
+/// use agent_link::probe::{ProbeOptions, ProbeTarget, probe_profile_detailed};
+/// use agent_link::program::{ProgramOptions, find_program};
+///
+/// let profile = ProfileRegistry::builtin().get("claude").expect("a built-in profile");
+/// let mut env = EnvPolicy::default();
+/// env.set("CLAUDE_CONFIG_DIR", "/path/to/account");
+/// // Use the same shell and working folder for the lookup and the check.
+/// let found = find_program(profile.launchers(), &env, &ProgramOptions::default());
+/// let target = ProbeTarget::new(found, env)
+///     .without_inherited(profile.api_key_env())
+///     .without_inherited(profile.login_storage_env());
+/// let report = probe_profile_detailed(&*profile, &target, &ProbeOptions::default());
+/// println!("{:?}: {:?}", report.readiness, report.sign_in_method);
+/// ```
+pub fn probe_profile_detailed(
+    profile: &dyn AgentProfile,
+    target: &ProbeTarget,
+    options: &ProbeOptions,
+) -> ProbeReport {
+    let probe = Probe::with_options(&target.env, options);
+    catch_panic(|| probe.target(profile, target)).unwrap_or_else(|_| {
+        let id = catch_panic(|| profile.id().to_string()).unwrap_or_default();
+        failed_report(&probe, &id, ContextDiagnostic::ProfilePanicked)
+    })
 }
 
 #[cfg(all(test, unix))]

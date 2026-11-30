@@ -222,8 +222,19 @@ impl Home {
 
     /// Waits for the agent's report, and removes it so that the home can be used again.
     pub fn report(&self) -> Report {
-        let [env, args, ids] =
-            ["env", "args", "ids"].map(|name| self.path("process-report").join(name));
+        self.report_in(&self.path("process-report"))
+    }
+
+    /// Keeps reports whose first argument is `arg` in their own folder, which this returns.
+    pub fn separate_reports(&self, arg: &str) -> PathBuf {
+        let dir = self.path("process-report").join(arg);
+        std::fs::create_dir(&dir).expect("mkdir");
+        dir
+    }
+
+    /// [`report`](Self::report) from a folder of its own.
+    pub fn report_in(&self, dir: &Path) -> Report {
+        let [env, args, ids] = ["env", "args", "ids"].map(|name| dir.join(name));
         wait_for(&ids);
         let read = |path: &Path| std::fs::read(path).expect("read report");
         let entries = |bytes: Vec<u8>| -> Vec<Vec<u8>> {

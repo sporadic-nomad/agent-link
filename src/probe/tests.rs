@@ -39,6 +39,29 @@ fn login_check_answers_only_for_verified_agents() {
     }
 }
 
+/// A type needs a recorded check. The samples are in `tests/fixtures/sign-in/`.
+#[test]
+fn sign_in_markers_exist_only_for_recorded_types() {
+    use crate::agent::SignInMethod;
+
+    let registry = ProfileRegistry::builtin();
+    for id in registry.ids() {
+        let profile = registry.get(&id).expect("listed");
+        let methods: Vec<_> = profile
+            .sign_in_markers()
+            .iter()
+            .map(|(_, method)| *method)
+            .collect();
+        let expected: &[SignInMethod] = match &*id {
+            "claude" => &[SignInMethod::ClaudeAi],
+            "codex" => &[SignInMethod::ChatGpt],
+            _ => &[],
+        };
+        assert_eq!(methods, expected, "{id}");
+        assert!(methods.is_empty() || profile.login_check().is_some());
+    }
+}
+
 #[cfg(unix)]
 mod unix {
     use std::collections::HashMap;

@@ -307,8 +307,8 @@ impl FinalEnv {
     ///
     /// `program` must be an absolute path, which a lookup returns. A shell would search for
     /// a name again, perhaps in the working folder, and Zsh could run a builtin instead.
-    // `rpc` uses it, and so will probes.
-    #[cfg_attr(not(feature = "rpc"), allow(dead_code))]
+    // Used by RPC launches, and by probes of a `ProbeTarget`.
+    #[cfg_attr(not(any(feature = "rpc", feature = "probe")), allow(dead_code))]
     pub(crate) fn command<'a>(
         &self,
         shell: Option<&str>,
@@ -337,7 +337,7 @@ impl FinalEnv {
         Ok(command)
     }
 
-    #[cfg_attr(not(feature = "rpc"), allow(dead_code))]
+    #[cfg_attr(not(any(feature = "rpc", feature = "probe")), allow(dead_code))]
     pub(crate) fn check_program(program: &Path) -> Result<()> {
         if program.is_absolute() {
             return Ok(());
@@ -369,7 +369,7 @@ impl FinalEnv {
     }
 
     #[cfg(unix)]
-    #[cfg_attr(not(feature = "rpc"), allow(dead_code))]
+    #[cfg_attr(not(any(feature = "rpc", feature = "probe")), allow(dead_code))]
     fn login_shell_command<'a>(
         &self,
         shell: &str,

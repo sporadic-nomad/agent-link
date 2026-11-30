@@ -137,6 +137,43 @@ pub struct LoginCheck {
     pub signed_out_marker: &'static str,
 }
 
+/// How an account is signed in. A fixed list, so it never holds account details.
+///
+/// **Only types that a recorded check confirmed are listed.** Everything else is
+/// [`Unknown`](Self::Unknown), which says nothing about whether the account is signed in.
+///
+/// With the `serde` feature, the names are `claude_ai`, `chatgpt` and `unknown`. Any other
+/// name is read as `unknown`, so a type from a newer version doesn't cause an error.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[non_exhaustive]
+pub enum SignInMethod {
+    /// Claude with a claude.ai account (2.1.332).
+    #[cfg_attr(feature = "serde", serde(rename = "claude_ai"))]
+    ClaudeAi,
+    /// Codex with a ChatGPT account (0.172.0).
+    #[cfg_attr(feature = "serde", serde(rename = "chatgpt"))]
+    ChatGpt,
+    /// Anything else, including an account that is signed out or wasn't checked.
+    #[default]
+    #[cfg_attr(feature = "serde", serde(rename = "unknown", other))]
+    Unknown,
+}
+
+/// Exact [`LoginCheck`] output that shows how an account is signed in. It's data, so that
+/// **profile code never gets login output**: only the probe compares them. See
+/// [`AgentProfile::sign_in_markers`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum SignInMarker {
+    /// A whole line of error output, with its line ending. Other lines are ignored.
+    StderrLine(&'static str),
+    /// The JSON object that standard output ends with has each of these fields once, at
+    /// its top level. The values are JSON text, such as `true` or `"\"text\""`, and must
+    /// match exactly. Lines before the object are ignored, because startup files can print.
+    StdoutJson(&'static [(&'static str, &'static str)]),
+}
+
 /// How an operator signs in to an agent CLI: run `<launcher> <args>` in a terminal.
 ///
 /// The command can open a browser and wait for the operator. Never run it unattended.
@@ -837,6 +874,14 @@ pub trait AgentProfile: Send + Sync {
         None
     }
 
+    /// Output of a successful [`login_check`](Self::login_check) that shows how the account
+    /// is signed in. If markers for two types match, the type is
+    /// [`Unknown`](SignInMethod::Unknown), as it is if none match. Only list output that a
+    /// real check has confirmed. Default: none.
+    fn sign_in_markers(&self) -> &'static [(SignInMarker, SignInMethod)] {
+        &[]
+    }
+
     /// The agent's name for people. Default: the [`id`](Self::id).
     fn display_name(&self) -> &str {
         self.id()
@@ -1035,6 +1080,7 @@ mod tests {
         assert_eq!(p.signals(), SignalHints::default());
         assert_eq!(p.signals().sync_frames, Unlock::Unknown);
         assert_eq!(p.login_check(), None);
+        assert!(p.sign_in_markers().is_empty());
         assert_eq!(p.rpc_launch(true, true), None);
         assert!(matches!(
             p.rpc_launch_with_options(&RpcLaunchOptions::default()),

@@ -1,18 +1,64 @@
 //! Shared version/login runner. Observations retain outcomes, never login payloads.
 use std::ffi::{OsStr, OsString};
+use std::io;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-#[cfg(all(test, unix))]
 use std::time::Duration;
 
-use super::login::{classify_login, describe_login};
+use super::login::{classify_login, describe_login, has_signed_out_marker};
+use super::sign_in::sign_in_method;
 use super::*;
-use crate::agent::{AgentProfile, Timing};
+use crate::agent::{AgentProfile, LoginCheck, Timing};
 use crate::env::EnvPolicy;
+use crate::error::Error;
+use crate::final_env::FinalEnv;
 use crate::proc::capture::{Captured, capture};
+use crate::program::ProgramError;
 
 /// How much of each output stream a probe keeps.
 const STREAM_LIMIT: usize = 8 * 1024;
+
+/// What a command printed. Login output is dropped as soon as it has been read. There's no
+/// `Debug`, so nothing can print it by accident.
+pub(super) struct Output {
+    pub(super) stdout: String,
+    pub(super) stderr: String,
+}
+
+impl Output {
+    fn new(captured: &Captured) -> Self {
+        fn text(bytes: &[u8]) -> String {
+            let mut s = String::from_utf8_lossy(bytes).into_owned();
+            let mut end = s.len().min(STREAM_LIMIT);
+            while !s.is_char_boundary(end) {
+                end -= 1;
+            }
+            s.truncate(end);
+            s
+        }
+        Self {
+            stdout: text(&captured.stdout.bytes),
+            stderr: text(&captured.stderr.bytes),
+        }
+    }
+
+    fn combined(&self) -> String {
+        format!("{}\n{}", self.stdout, self.stderr)
+    }
+
+    /// For [`ProbeReport::version_output`].
+    fn version(&self) -> Option<String> {
+        let text = self.combined().trim().to_string();
+        (!text.is_empty()).then_some(text)
+    }
+}
+
+/// What both of a target's checks run, so that they can't differ.
+struct TargetLaunch<'a> {
+    program: &'a Path,
+    env: EnvPolicy,
+    final_env: FinalEnv,
+}
 
 pub(super) struct Probe {
     env: EnvPolicy,
@@ -72,6 +118,8 @@ impl Probe {
         diagnostics.push(ContextDiagnostic::HostPathExt);
         ProbeReport {
             result: ProbeResult::default(),
+            sign_in_method: SignInMethod::Unknown,
+            lookup_error: None,
             readiness: RuntimeReadiness::Untested,
             compatibility: Default::default(),
             platform: (std::env::consts::OS, std::env::consts::ARCH),
@@ -130,10 +178,8 @@ impl Probe {
             if success {
                 report.result.installed = true;
                 report.readiness = RuntimeReadiness::Available;
-                report.version_output = output
-                    .filter(|s| !s.trim().is_empty())
-                    .map(|s| s.trim().to_string());
-                if let Some(check) = profile.login_check() {
+                report.version_output = output.and_then(|output| output.version());
+                if let Some(check) = self.login_check(profile) {
                     let (observation, output) = self.observe(
                         &env,
                         bin,
@@ -141,21 +187,9 @@ impl Probe {
                         check.args,
                         ProbeOperation::LoginStatus,
                     );
-                    let ran = match observation.outcome {
-                        ProbeOutcome::Exited { success, .. }
-                            if !observation.output_truncated && !observation.output_lossy =>
-                        {
-                            output.map(|text| (success, text))
-                        }
-                        _ => None,
-                    };
-                    report.result.signed_in = classify_login(&check, ran);
                     let shown = self.shown(bin, executable.as_deref(), check.args);
-                    log::info!(
-                        "[probe-agents] {id}: `{shown}` ⇒ {}",
-                        describe_login(report.result.signed_in)
-                    );
-                    report.observations.push(observation);
+                    let login = (observation, output);
+                    read_login(profile, &check, &shown, login, None, &mut report);
                 }
                 return report;
             }
@@ -178,6 +212,110 @@ impl Probe {
         };
         log::info!("[probe-agents] {id}: no launcher among {bins:?} succeeded ⇒ unavailable");
         report
+    }
+
+    /// Checks `target`'s program. `self` must have its environment.
+    pub(super) fn target(&self, profile: &dyn AgentProfile, target: &ProbeTarget) -> ProbeReport {
+        let mut report = self.empty_report();
+        report.compatibility = profile.compatibility();
+        let id = profile.id();
+        let found = match &target.program {
+            Ok(found) => found,
+            Err(error) => {
+                report.readiness = match error {
+                    ProgramError::NotFound => RuntimeReadiness::Missing,
+                    _ => RuntimeReadiness::Unknown,
+                };
+                let readiness = report.readiness;
+                log::info!("[probe-agents] {id}: the lookup found no program ⇒ {readiness:?}");
+                report.lookup_error = Some(error.clone());
+                return report;
+            }
+        };
+        if self.cwd.is_none() {
+            return report;
+        }
+        let launch = TargetLaunch {
+            program: &found.program,
+            env: self.profile_env(profile),
+            final_env: target.final_env(found),
+        };
+        let args = &["--version"];
+        let (observation, version) = self.observe_target(&launch, args, ProbeOperation::Version);
+        let success = matches!(
+            observation.outcome,
+            ProbeOutcome::Exited { success: true, .. }
+        );
+        report.observations.push(observation);
+        let shown = launch.shown(args);
+        if !success {
+            log::info!("[probe-agents] {id}: `{shown}` did not succeed ⇒ unavailable");
+            report.readiness = RuntimeReadiness::Unknown;
+            return report;
+        }
+        log::info!("[probe-agents] {id}: `{shown}` exited 0");
+        report.result.installed = true;
+        report.readiness = RuntimeReadiness::Available;
+        report.version_output = version.as_ref().and_then(Output::version);
+        if let Some(check) = self.login_check(profile) {
+            let login = self.observe_target(&launch, check.args, ProbeOperation::LoginStatus);
+            let shown = launch.shown(check.args);
+            read_login(
+                profile,
+                &check,
+                &shown,
+                login,
+                version.as_ref(),
+                &mut report,
+            );
+        }
+        report
+    }
+
+    /// Runs one of a target's checks, with the final environment.
+    fn observe_target(
+        &self,
+        launch: &TargetLaunch<'_>,
+        args: &[&str],
+        operation: ProbeOperation,
+    ) -> (ProbeObservation, Option<Output>) {
+        let mut observation = ProbeObservation {
+            operation,
+            launcher: launch.program.to_string_lossy().into_owned(),
+            executable: Some(launch.program.to_path_buf()),
+            outcome: ProbeOutcome::InvalidCommand,
+            output_truncated: false,
+            output_lossy: false,
+        };
+        let command = launch.final_env.command(
+            self.shell.as_deref(),
+            launch.program,
+            args.iter().copied(),
+            &launch.env,
+        );
+        let mut command = match command {
+            Ok(command) => command,
+            Err(error) => {
+                if let Error::EnvName(error) = error {
+                    observation.outcome = ProbeOutcome::InvalidEnvironment(error);
+                }
+                return (observation, None);
+            }
+        };
+        command.stdin(Stdio::null());
+        if let Some(cwd) = &self.cwd {
+            command.current_dir(cwd);
+        }
+        let captured = capture_target(command, self.options.timeout);
+        self.record(observation, &launch.shown(args), captured)
+    }
+
+    /// Nothing for a version-only check, which never calls the profile for it either.
+    fn login_check(&self, profile: &dyn AgentProfile) -> Option<LoginCheck> {
+        if self.options.version_only {
+            return None;
+        }
+        profile.login_check()
     }
 
     fn resolve(&self, bin: &str) -> Option<PathBuf> {
@@ -254,7 +392,7 @@ impl Probe {
         executable: Option<&Path>,
         args: &[&str],
         operation: ProbeOperation,
-    ) -> (ProbeObservation, Option<String>) {
+    ) -> (ProbeObservation, Option<Output>) {
         let mut observation = ProbeObservation {
             operation,
             launcher: bin.into(),
@@ -283,7 +421,18 @@ impl Probe {
             return (observation, None);
         };
         let shown = self.shown(bin, executable, args);
-        match capture(cmd, self.options.timeout, STREAM_LIMIT) {
+        let captured = capture(cmd, self.options.timeout, STREAM_LIMIT);
+        self.record(observation, &shown, captured)
+    }
+
+    /// Adds a command's result to `observation`. There's only output if it finished.
+    fn record(
+        &self,
+        mut observation: ProbeObservation,
+        shown: &str,
+        captured: io::Result<Option<Captured>>,
+    ) -> (ProbeObservation, Option<Output>) {
+        match captured {
             Ok(Some(output)) => {
                 observation.outcome = ProbeOutcome::Exited {
                     success: output.code == Some(0),
@@ -292,7 +441,7 @@ impl Probe {
                 observation.output_truncated = output.stdout.truncated || output.stderr.truncated;
                 observation.output_lossy = std::str::from_utf8(&output.stdout.bytes).is_err()
                     || std::str::from_utf8(&output.stderr.bytes).is_err();
-                (observation, Some(combined(&output)))
+                (observation, Some(Output::new(&output)))
             }
             Ok(None) => {
                 log::warn!(
@@ -322,8 +471,54 @@ impl Probe {
     pub(super) fn run(&self, command: &str) -> Option<(bool, String)> {
         let cmd = self.shell_command_for(command);
         let output = capture(cmd, self.options.timeout, STREAM_LIMIT).ok()??;
-        Some((output.code == Some(0), combined(&output)))
+        Some((output.code == Some(0), Output::new(&output).combined()))
     }
+}
+
+impl TargetLaunch<'_> {
+    /// For logs. Never the final step's command line.
+    fn shown(&self, args: &[&str]) -> String {
+        format!("{} {}", self.program.display(), args.join(" "))
+    }
+}
+
+/// Like the program lookup, this doesn't wait for a process that a startup file or the CLI
+/// left running. Otherwise, a program that the lookup found could never be checked. Windows
+/// has only [`capture`].
+fn capture_target(command: Command, timeout: Duration) -> io::Result<Option<Captured>> {
+    #[cfg(unix)]
+    return crate::proc::capture::capture_until_exit(command, timeout, STREAM_LIMIT);
+    #[cfg(not(unix))]
+    capture(command, timeout, STREAM_LIMIT)
+}
+
+/// Adds a login check's answer to `report`, and drops its output. `version` is a target's
+/// version output. If it has the signed-out text too, startup files printed it, so it isn't
+/// an answer.
+fn read_login(
+    profile: &dyn AgentProfile,
+    check: &LoginCheck,
+    shown: &str,
+    (observation, output): (ProbeObservation, Option<Output>),
+    version: Option<&Output>,
+    report: &mut ProbeReport,
+) {
+    let markers = profile.sign_in_markers();
+    let is_whole = !observation.output_truncated && !observation.output_lossy;
+    if let (ProbeOutcome::Exited { success, .. }, Some(output), true) =
+        (&observation.outcome, output, is_whole)
+    {
+        let printed_before = version.is_some_and(|v| has_signed_out_marker(check, &v.combined()));
+        report.result.signed_in = classify_login(check, Some((*success, output.combined())))
+            .filter(|signed_in| *signed_in || !printed_before);
+        if report.result.signed_in == Some(true) {
+            report.sign_in_method = sign_in_method(markers, &output, version);
+        }
+    }
+    let id = profile.id();
+    let verdict = describe_login(report.result.signed_in);
+    log::info!("[probe-agents] {id}: `{shown}` ⇒ {verdict}");
+    report.observations.push(observation);
 }
 
 fn child_path(env: &EnvPolicy) -> Option<OsString> {
@@ -332,20 +527,4 @@ fn child_path(env: &EnvPolicy) -> Option<OsString> {
         || env.sets(key)
         || (env.inherit && !env.removes(key) && std::env::var_os(key).is_some()))
     .then(|| env.effective_path())
-}
-fn combined(output: &Captured) -> String {
-    fn text(bytes: &[u8]) -> String {
-        let mut s = String::from_utf8_lossy(bytes).into_owned();
-        let mut end = s.len().min(STREAM_LIMIT);
-        while !s.is_char_boundary(end) {
-            end -= 1;
-        }
-        s.truncate(end);
-        s
-    }
-    format!(
-        "{}\n{}",
-        text(&output.stdout.bytes),
-        text(&output.stderr.bytes)
-    )
 }
