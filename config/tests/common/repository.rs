@@ -19,6 +19,8 @@ pub enum Fault {
     UnknownNotSaved,
     /// It's saved as usual, but the caller can't tell.
     UnknownSaved,
+    /// A transaction whose outcome is decided only when the test lets it run.
+    Deferred,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -33,6 +35,13 @@ pub enum JournalFault {
 
 type Hook = Box<dyn FnOnce() + Send>;
 
+struct DeferredWrite {
+    expected: Option<u64>,
+    json: String,
+    introduced: Vec<SecretRef>,
+    retired: Vec<SecretRef>,
+}
+
 struct JournalRow {
     deleting: bool,
     created: SystemTime,
@@ -45,6 +54,8 @@ struct State {
     journal: BTreeMap<SecretRef, JournalRow>,
     journal_faults: VecDeque<JournalFault>,
     sweeps: usize,
+    before_claim: Option<Hook>,
+    deferred: Option<DeferredWrite>,
     /// Every write tried, as the revision it expects (`None` for the first) and its JSON.
     writes: Vec<(Option<u64>, String)>,
     /// What each of the next loads returns instead of the row. `None` means the row.
@@ -93,6 +104,24 @@ impl MemoryRepository {
     pub fn next_journal_fault(&self, fault: JournalFault) {
         self.state().journal_faults.push_back(fault);
     }
+    pub fn before_claim(&self, hook: impl FnOnce() + Send + 'static) {
+        self.state().before_claim = Some(Box::new(hook));
+    }
+
+    pub fn finish_deferred(&self) -> CommitOutcome {
+        let mut state = self.state();
+        let write = state
+            .deferred
+            .take()
+            .expect("expected an unfinished transaction");
+        state.apply(
+            write.expected,
+            &write.json,
+            &write.introduced,
+            &write.retired,
+        )
+    }
+
     pub fn sweeps(&self) -> usize {
         self.state().sweeps
     }
@@ -148,22 +177,50 @@ impl MemoryRepository {
         match fault {
             Some(Fault::Fails(error)) => return Err(error),
             Some(Fault::UnknownNotSaved) => return Ok(CommitOutcome::Unknown),
+            Some(Fault::Deferred) => {
+                state.deferred = Some(DeferredWrite {
+                    expected,
+                    json: json.to_owned(),
+                    introduced: introduced.to_vec(),
+                    retired: retired.to_vec(),
+                });
+                return Ok(CommitOutcome::Unknown);
+            }
             Some(Fault::UnknownSaved) | None => {}
         }
-        if state.row.as_ref().map(|row| row.revision) != expected {
-            return Ok(CommitOutcome::Conflict);
+        let outcome = state.apply(expected, json, introduced, retired);
+        Ok(
+            if fault == Some(Fault::UnknownSaved) && outcome == CommitOutcome::Saved {
+                CommitOutcome::Unknown
+            } else {
+                outcome
+            },
+        )
+    }
+}
+
+impl State {
+    fn apply(
+        &mut self,
+        expected: Option<u64>,
+        json: &str,
+        introduced: &[SecretRef],
+        retired: &[SecretRef],
+    ) -> CommitOutcome {
+        if self.row.as_ref().map(|row| row.revision) != expected {
+            return CommitOutcome::Conflict;
         }
         if introduced
             .iter()
-            .any(|r| !state.journal.get(r).is_some_and(|row| !row.deleting))
+            .any(|r| !self.journal.get(r).is_some_and(|row| !row.deleting))
         {
-            return Ok(CommitOutcome::Conflict);
+            return CommitOutcome::Conflict;
         }
         for r in introduced {
-            state.journal.remove(r);
+            self.journal.remove(r);
         }
         for r in retired {
-            state.journal.insert(
+            self.journal.insert(
                 r.clone(),
                 JournalRow {
                     deleting: true,
@@ -172,14 +229,11 @@ impl MemoryRepository {
                 },
             );
         }
-        state.row = Some(StoredSettings {
+        self.row = Some(StoredSettings {
             revision: expected.map_or(1, |revision| revision + 1),
             json: json.to_owned(),
         });
-        Ok(match fault {
-            Some(_) => CommitOutcome::Unknown,
-            None => CommitOutcome::Saved,
-        })
+        CommitOutcome::Saved
     }
 }
 
@@ -254,6 +308,10 @@ impl SettingsRepository for MemoryRepository {
         backend: SecretBackendKind,
         scope: &CleanupScope,
     ) -> Result<Vec<CleanupClaim>, RepositoryError> {
+        let hook = self.state().before_claim.take();
+        if let Some(hook) = hook {
+            hook();
+        }
         let mut state = self.state();
         state.fail_at(JournalFault::Claim)?;
         if state.row.as_ref().map(|r| r.revision) != Some(revision) {
@@ -271,6 +329,7 @@ impl SettingsRepository for MemoryRepository {
                 CleanupScope::Reservations(ids) => ids.contains(r),
                 CleanupScope::Retired(ids) => row.deleting && ids.contains(r),
                 CleanupScope::Recovery { pending_through } => {
+                    assert!(pending_through.is_none_or(|limit| limit >= SystemTime::UNIX_EPOCH));
                     row.deleting || pending_through.is_some_and(|limit| row.created <= limit)
                 }
             };

@@ -7,6 +7,7 @@ use std::sync::mpsc::{self, Receiver, Sender};
 type Hook = Box<dyn FnOnce() -> Result<(), SecretError> + Send>;
 struct Controlled {
     inner: Arc<dyn SecretStore>,
+    before_get: Mutex<Option<Hook>>,
     after_put: Mutex<Option<Hook>>,
     before_delete: Mutex<Option<Hook>>,
     puts: AtomicUsize,
@@ -16,6 +17,7 @@ impl Controlled {
     fn install(app: &mut App) -> Arc<Self> {
         let control = Arc::new(Self {
             inner: app.backend.clone(),
+            before_get: Mutex::default(),
             after_put: Mutex::default(),
             before_delete: Mutex::default(),
             puts: 0.into(),
@@ -37,6 +39,7 @@ impl Controlled {
 }
 impl SecretStore for Controlled {
     fn get(&self, id: &SecretId) -> Result<SecretValue, SecretError> {
+        Self::fire(&self.before_get)?;
         self.inner.get(id)
     }
     fn put(&self, id: &SecretId, v: &SecretValue) -> Result<(), SecretError> {
@@ -136,13 +139,13 @@ fn failed_claim_delete_or_finish_is_retried_by_recovery_without_reverting_the_sa
     }
 }
 
-struct ShortWait;
+struct ShortWait(AtomicUsize);
 impl SecretClock for ShortWait {
     fn now(&self) -> SystemTime {
         SystemTime::UNIX_EPOCH
     }
     fn wait_limit(&self) -> Duration {
-        Duration::from_millis(200)
+        Duration::from_millis(self.0.load(Ordering::SeqCst) as u64)
     }
 }
 #[test]
@@ -154,10 +157,11 @@ fn timed_out_success_and_failure_remain_owned_until_the_call_returns() {
             let old = app.set(MARKER);
             let row = app.repo.row();
             let control = Controlled::install(&mut app);
+            let clock = Arc::new(ShortWait(1_000.into()));
             app.store = app
                 .store
                 .clone()
-                .with_secret_store(control.clone(), Arc::new(ShortWait));
+                .with_secret_store(control.clone(), clock.clone());
             let (entered, release) = pause(&control.after_put, late);
             std::thread::scope(|scope| {
                 let (done, result) = mpsc::channel();
@@ -181,11 +185,13 @@ fn timed_out_success_and_failure_remain_owned_until_the_call_returns() {
                 second.start_secret_recovery();
                 assert_eq!(second.read_secret(&old).unwrap().expose(), MARKER);
                 assert_eq!(control.deletes.load(Ordering::SeqCst), 0);
+                clock.0.store(200, Ordering::SeqCst);
                 // The first worker cannot run a second store call while still blocked.
                 assert_eq!(
                     app.store.read_secret(&old).unwrap_err(),
                     SecretError::Unavailable
                 );
+                clock.0.store(30_000, Ordering::SeqCst);
                 release.send(()).unwrap();
                 app.drain();
                 assert!(app.repo.journal_rows().is_empty());
@@ -334,5 +340,187 @@ fn an_unknown_commit_can_be_identified_by_its_secret_in_a_newer_revision() {
         assert_eq!(replace(&app).unwrap().revision, original + 2);
         app.drain();
         assert_eq!(app.backend.get(&old.id).unwrap_err(), SecretError::Missing);
+    }
+}
+
+#[test]
+fn panicking_put_releases_its_guard_and_later_writes_still_work() {
+    let mut app = App::new(false);
+    let old = app.set(MARKER);
+    let control = Controlled::install(&mut app);
+    *control.after_put.lock().unwrap() = Some(Box::new(|| panic!("put fault")));
+    assert_eq!(
+        replace(&app).unwrap_err(),
+        MutationError::SecretStoreUnavailable
+    );
+    app.drain();
+    assert!(app.repo.journal_rows().is_empty());
+    assert_eq!(app.store.read_secret(&old).unwrap().expose(), MARKER);
+    let new = app.set("replacement");
+    assert_eq!(app.store.read_secret(&new).unwrap().expose(), "replacement");
+}
+
+#[test]
+fn a_panicking_recovery_job_can_be_scheduled_again() {
+    let app = App::new(false);
+    let orphan = reference("abandoned");
+    drop(app.repo.reserve_secret(&orphan, app.clock.now()).unwrap());
+    app.clock.advance(600);
+    app.repo.before_load(1, || panic!("load fault"));
+    app.store.start_secret_recovery();
+    app.drain();
+    assert_eq!(app.repo.journal_rows(), vec![orphan]);
+    app.clock.advance(60);
+    ordinary(&app);
+    app.drain();
+    assert!(app.repo.journal_rows().is_empty());
+}
+
+#[test]
+fn full_worker_rejects_writes_before_reserving_and_still_cleans_up_removals() {
+    struct Admitted(Sender<()>);
+    impl SecretClock for Admitted {
+        fn now(&self) -> SystemTime {
+            SystemTime::UNIX_EPOCH
+        }
+        fn wait_limit(&self) -> Duration {
+            self.0.send(()).unwrap();
+            Duration::from_secs(30)
+        }
+    }
+
+    let mut app = App::new(false);
+    let old = app.set(MARKER);
+    let control = Controlled::install(&mut app);
+    let (notify, admits) = mpsc::channel();
+    app.store = app
+        .store
+        .clone()
+        .with_secret_store(control.clone(), Arc::new(Admitted(notify)));
+    let (entered, release) = pause(&control.before_get, Ok(()));
+    std::thread::scope(|scope| {
+        for _ in 0..32 {
+            scope.spawn(|| {
+                let _ = app.store.read_secret(&old);
+            });
+        }
+        entered.recv_timeout(Duration::from_secs(3)).unwrap();
+        for _ in 0..32 {
+            admits.recv_timeout(Duration::from_secs(3)).unwrap();
+        }
+        assert_eq!(
+            replace(&app).unwrap_err(),
+            MutationError::SecretStoreUnavailable
+        );
+        assert!(app.repo.journal_rows().is_empty());
+        assert_eq!(control.puts.load(Ordering::SeqCst), 0);
+        app.change(json!({"type":"remove_instance_env","instance_id":"claude","name":"API"}))
+            .unwrap();
+        assert_eq!(app.repo.journal_rows(), vec![old.clone()]);
+        release.send(()).unwrap();
+    });
+    app.drain();
+    assert!(app.repo.journal_rows().is_empty());
+    assert_eq!(app.backend.get(&old.id).unwrap_err(), SecretError::Missing);
+    assert_eq!(app.repo.sweeps(), 0);
+}
+
+#[test]
+fn aged_reservation_reclaimed_between_put_and_commit_rejects_the_mutation() {
+    for file in [false, true] {
+        let app = App::new(file);
+        let old = app.set(MARKER);
+        let original = app.repo.row().unwrap();
+        let second = SettingsStore::new(app.store.host().clone(), app.repo.clone())
+            .with_secret_store(app.backend.clone(), app.clock.clone());
+        let clock = app.clock.clone();
+        let repo = app.repo.clone();
+        let (send, received) = mpsc::channel();
+        app.repo.before_write(move || {
+            let new = repo.journal_rows().pop().unwrap();
+            assert_eq!(second.read_secret(&new).unwrap().expose(), "replace-me");
+            clock.advance(600);
+            second.start_secret_recovery();
+            assert_eq!(second.read_secret(&new).unwrap_err(), SecretError::Missing);
+            send.send(new).unwrap();
+        });
+        assert_eq!(
+            replace(&app).unwrap_err(),
+            MutationError::Conflict {
+                current_revision: original.0
+            }
+        );
+        app.drain();
+        assert_eq!(app.repo.row(), Some(original));
+        assert_eq!(app.store.read_secret(&old).unwrap().expose(), MARKER);
+        let new = received.try_recv().unwrap();
+        assert_eq!(app.backend.get(&new.id).unwrap_err(), SecretError::Missing);
+        assert!(app.repo.journal_rows().is_empty());
+    }
+}
+
+#[test]
+fn unknown_commit_after_reload_is_decided_by_which_side_claims_first() {
+    for file in [false, true] {
+        for commit_first in [false, true] {
+            let mut app = App::new(file);
+            let old = app.set(MARKER);
+            let original = app.repo.row().unwrap();
+            let control = Controlled::install(&mut app);
+            app.repo.next_write(Some(Fault::Deferred));
+            let (send, received) = mpsc::channel();
+            let repo = app.repo.clone();
+            app.repo.before_claim(move || {
+                let fresh = repo.journal_rows().pop().unwrap();
+                send.send(fresh).unwrap();
+                if commit_first {
+                    assert_eq!(repo.finish_deferred(), CommitOutcome::Saved);
+                }
+            });
+            if !commit_first {
+                let repo = app.repo.clone();
+                *control.before_delete.lock().unwrap() = Some(Box::new(move || {
+                    assert_eq!(repo.finish_deferred(), CommitOutcome::Conflict);
+                    Ok(())
+                }));
+            }
+            assert_eq!(replace(&app).unwrap_err(), MutationError::UnknownResult);
+            app.drain();
+            let new = received.try_recv().unwrap();
+            if commit_first {
+                let (rev, json) = app.repo.row().unwrap();
+                assert_eq!(rev, original.0 + 1);
+                assert!(json.contains(new.id.as_str()));
+                assert_eq!(app.backend.get(&new.id).unwrap().expose(), "replace-me");
+                assert_eq!(app.backend.get(&old.id).unwrap_err(), SecretError::Missing);
+            } else {
+                assert_eq!(app.repo.row(), Some(original));
+                assert_eq!(app.backend.get(&old.id).unwrap().expose(), MARKER);
+                assert_eq!(app.backend.get(&new.id).unwrap_err(), SecretError::Missing);
+            }
+            assert!(app.repo.journal_rows().is_empty());
+        }
+    }
+}
+
+#[test]
+fn per_save_cleanup_retries_a_claim_after_an_intervening_revision() {
+    for file in [false, true] {
+        let app = App::new(file);
+        let old = app.set(MARKER);
+        let repo = app.repo.clone();
+        app.repo.before_claim(move || {
+            let (rev, json) = repo.row().unwrap();
+            assert_eq!(
+                repo.commit(SettingsCommit::new(rev, &json)).unwrap(),
+                CommitOutcome::Saved
+            );
+        });
+        let new = app.set("replacement");
+        app.drain();
+        assert_eq!(app.backend.get(&old.id).unwrap_err(), SecretError::Missing);
+        assert_eq!(app.backend.get(&new.id).unwrap().expose(), "replacement");
+        assert!(app.repo.journal_rows().is_empty());
+        assert_eq!(app.repo.sweeps(), 0);
     }
 }

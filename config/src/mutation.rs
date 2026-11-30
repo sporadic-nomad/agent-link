@@ -583,18 +583,19 @@ impl SettingsStore {
         let introduced: Vec<_> = write.iter().map(|w| w.reference.clone()).collect();
         // Keep one admission through cleanup. A timed-out call may still own its write
         // guard on the worker, so deletion is always queued behind it.
-        let ticket = if write.is_some() || !retired.is_empty() {
-            Some(
-                self.worker
-                    .admit()
-                    .map_err(|_| MutationError::SecretStoreUnavailable)?,
-            )
+        let ticket = if let Some(write) = write {
+            if !self.worker.supported {
+                return Err(MutationError::SecretStoreUnavailable);
+            }
+            let ticket = self
+                .worker
+                .admit()
+                .map_err(|_| MutationError::SecretStoreUnavailable)?;
+            self.write_reserved(write, &ticket)?;
+            Some(ticket)
         } else {
             None
         };
-        if let (Some(write), Some(ticket)) = (write, &ticket) {
-            self.write_reserved(write, ticket)?;
-        }
 
         let account = created_instance.as_ref();
         if let Some(id) = account {
@@ -619,6 +620,8 @@ impl SettingsStore {
             if !scopes.is_empty() {
                 self.schedule_cleanup(ticket, scopes);
             }
+        } else if !matches!(saved, Saved::No(_)) && !retired.is_empty() {
+            self.schedule_retired(retired);
         }
         if matches!(saved, Saved::Yes { .. }) {
             self.schedule_recovery(false);

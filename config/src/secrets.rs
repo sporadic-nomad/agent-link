@@ -40,6 +40,10 @@ pub enum SecretError {
 /// Synchronous operations on a single backend. A write uses a freshly reserved ID.
 /// After a failed write, delete must also remove any partially written value.
 pub trait SecretStore: Send + Sync {
+    /// Whether this build implements the backend. This is a fixed capability and must not perform I/O.
+    fn is_supported(&self) -> bool {
+        true
+    }
     /// Writes one value and makes it durable before returning success.
     fn put(&self, id: &SecretId, value: &SecretValue) -> Result<(), SecretError>;
     /// Reads the exact ID or reports that it is missing.
@@ -71,6 +75,9 @@ impl SecretBackendConfig {
 struct Unavailable;
 #[cfg(not(all(target_os = "macos", feature = "keychain")))]
 impl SecretStore for Unavailable {
+    fn is_supported(&self) -> bool {
+        false
+    }
     fn put(&self, _: &SecretId, _: &SecretValue) -> Result<(), SecretError> {
         Err(SecretError::Unavailable)
     }

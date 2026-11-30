@@ -65,6 +65,21 @@ mod tests {
         assert_eq!(read(&entry).unwrap_err(), SecretError::Missing);
         write(&entry, &SecretValue::new("private")).unwrap();
         assert_eq!(read(&entry).unwrap().expose(), "private");
+        let mock = entry
+            .as_any()
+            .downcast_ref::<keyring_core::mock::Cred>()
+            .unwrap();
+        let fail = || mock.set_error(Error::Invalid("mock".into(), "injected failure".into()));
+        fail();
+        assert_eq!(read(&entry).unwrap_err(), SecretError::Unavailable);
+        fail();
+        assert_eq!(
+            write(&entry, &SecretValue::new("other")).unwrap_err(),
+            SecretError::Unavailable
+        );
+        fail();
+        assert_eq!(delete(&entry).unwrap_err(), SecretError::Unavailable);
+        assert_eq!(read(&entry).unwrap().expose(), "private");
         delete(&entry).unwrap();
         delete(&entry).unwrap();
         assert_eq!(read(&entry).unwrap_err(), SecretError::Missing);

@@ -1,8 +1,10 @@
 //! Serialized backend I/O. Admission reserves room for a save's follow-up cleanup even
 //! when the write times out and every other caller has filled the queue.
 use crate::{CleanupScope, SecretError, SecretRef, SecretStore, SecretValue, SettingsStore};
+use std::collections::BTreeSet;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, mpsc};
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant, SystemTime};
 
 const CAPACITY: usize = 32;
@@ -40,7 +42,9 @@ struct Recovery {
 pub(crate) struct Worker {
     backend: Arc<dyn SecretStore>,
     pub clock: Arc<dyn SecretClock>,
-    jobs: OnceLock<mpsc::SyncSender<Job>>,
+    pub supported: bool,
+    jobs: Mutex<Option<mpsc::SyncSender<Job>>>,
+    retired: Mutex<BTreeSet<SecretRef>>,
     admission: Arc<AtomicUsize>,
     recovery: Mutex<Recovery>,
 }
@@ -53,28 +57,47 @@ impl Drop for Ticket {
 impl Worker {
     pub fn new(backend: Arc<dyn SecretStore>, clock: Arc<dyn SecretClock>) -> Self {
         Self {
+            supported: backend.is_supported(),
             backend,
             clock,
-            jobs: OnceLock::new(),
+            jobs: Mutex::default(),
+            retired: Mutex::default(),
             admission: Arc::default(),
             recovery: Mutex::default(),
         }
     }
+    /// Publish the sender only after the thread starts. A transient spawn error can
+    /// be retried by any later request, including this save's cleanup.
+    fn sender_or_start(
+        &self,
+        start: impl FnOnce() -> Result<mpsc::SyncSender<Job>, SecretError>,
+    ) -> Result<mpsc::SyncSender<Job>, SecretError> {
+        let mut jobs = self.jobs.lock().unwrap();
+        if let Some(sender) = jobs.as_ref() {
+            return Ok(sender.clone());
+        }
+        let sender = start()?;
+        *jobs = Some(sender.clone());
+        Ok(sender)
+    }
+
     fn enqueue(&self, job: Job) -> Result<(), SecretError> {
-        let sender = self.jobs.get_or_init(|| {
-            // Each admission can have a call and its cleanup queued simultaneously.
-            // Recovery has one separate, coalesced slot.
-            let (tx, rx) = mpsc::sync_channel::<Job>(2 * CAPACITY + 1);
-            // A failed spawn disconnects the channel; ordinary settings can still be saved.
-            let _ = std::thread::Builder::new()
+        let sender = self.sender_or_start(|| {
+            // Reserve room for a call and its cleanup per ticket, plus the coalesced
+            // recovery and removal-only jobs.
+            let (tx, rx) = mpsc::sync_channel::<Job>(2 * CAPACITY + 2);
+            std::thread::Builder::new()
                 .name("secret-store".into())
                 .spawn(move || {
                     for job in rx {
-                        job();
+                        // Dropping a panicking host callback's reply sender wakes the
+                        // caller. Other queued jobs can still use the same worker.
+                        let _ = catch_unwind(AssertUnwindSafe(job));
                     }
-                });
-            tx
-        });
+                })
+                .map_err(|_| SecretError::Unavailable)?;
+            Ok(tx)
+        })?;
         sender.try_send(job).map_err(|_| SecretError::Unavailable)
     }
     pub fn admit(&self) -> Result<Arc<Ticket>, SecretError> {
@@ -138,10 +161,13 @@ impl SettingsStore {
         self.schedule_recovery(true);
     }
     pub(crate) fn schedule_recovery(&self, start: bool) {
+        if !self.worker.supported {
+            return;
+        }
         let now = self.worker.clock.instant();
         {
             let mut state = self.worker.recovery.lock().unwrap();
-            if start && state.enabled {
+            if start && state.enabled && state.last.is_some() {
                 return;
             }
             state.enabled |= start;
@@ -156,18 +182,28 @@ impl SettingsStore {
             state.queued = true;
         }
         let store = self.clone();
-        let queued = self.worker.enqueue(Box::new(move || {
+        // Release the slot on success, failed enqueue or a panic inside the job.
+        struct Queued(Arc<Worker>);
+        impl Drop for Queued {
+            fn drop(&mut self) {
+                self.0.recovery.lock().unwrap().queued = false;
+            }
+        }
+        let queued = Queued(self.worker.clone());
+        let _ = self.worker.enqueue(Box::new(move || {
+            let _queued = queued;
             let started = store.worker.clock.instant();
             store.worker.recovery.lock().unwrap().last = Some(started);
             let scope = CleanupScope::Recovery {
-                pending_through: store.worker.clock.now().checked_sub(PENDING_AGE),
+                pending_through: store
+                    .worker
+                    .clock
+                    .now()
+                    .checked_sub(PENDING_AGE)
+                    .filter(|t| *t >= SystemTime::UNIX_EPOCH),
             };
             store.cleanup(&scope);
-            store.worker.recovery.lock().unwrap().queued = false;
         }));
-        if queued.is_err() {
-            self.worker.recovery.lock().unwrap().queued = false;
-        }
     }
     pub(crate) fn schedule_cleanup(&self, ticket: Arc<Ticket>, scopes: Vec<CleanupScope>) {
         let store = self.clone();
@@ -178,6 +214,28 @@ impl SettingsStore {
             }
         }));
     }
+    /// Removal-only saves can commit even while all caller slots are in use. Share one
+    /// queue slot across those commits. The journal remains authoritative after a crash.
+    pub(crate) fn schedule_retired(&self, refs: Vec<SecretRef>) {
+        if !self.worker.supported {
+            return;
+        }
+        let mut pending = self.worker.retired.lock().unwrap();
+        let already_queued = !pending.is_empty();
+        pending.extend(refs);
+        if already_queued {
+            return;
+        }
+        let store = self.clone();
+        let result = self.worker.enqueue(Box::new(move || {
+            let refs = std::mem::take(&mut *store.worker.retired.lock().unwrap());
+            store.cleanup(&CleanupScope::Retired(refs.into_iter().collect()));
+        }));
+        if result.is_err() {
+            pending.clear(); // Durable deleting rows remain eligible for recovery.
+        }
+    }
+
     /// A claim fences a late commit. Check the current document again immediately
     /// before touching each backend entry, including ones left deleting by a crash.
     fn cleanup(&self, scope: &CleanupScope) {
@@ -220,6 +278,25 @@ impl SettingsStore {
 mod tests {
     use super::*;
     use crate::SecretBackendConfig;
+
+    #[test]
+    fn failed_thread_start_can_be_retried() {
+        let backend = SecretBackendConfig::OsKeychain {
+            service: "unused".into(),
+        }
+        .store();
+        let worker = Worker::new(backend, Arc::new(SystemSecretClock));
+        assert!(
+            worker
+                .sender_or_start(|| Err(SecretError::Unavailable))
+                .is_err()
+        );
+        let (send, received) = mpsc::channel();
+        worker
+            .enqueue(Box::new(move || send.send(()).unwrap()))
+            .unwrap();
+        received.recv_timeout(Duration::from_secs(3)).unwrap();
+    }
 
     #[test]
     fn admission_is_bounded_and_late_work_retains_its_slot() {

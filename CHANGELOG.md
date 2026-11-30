@@ -197,7 +197,8 @@ format. Versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   `account_decision` decides which CLI versions allow extra accounts. Versioned secrets use
   macOS Keychain with the optional `keychain` feature or an explicitly configured
   private plaintext directory. The repository journal supports crash recovery, timed-out
-  writes and cleanup of retired versions. **It can't be published until an `agent-link` release has the APIs it uses.**
+  writes and cleanup of retired versions. A saturated worker still accepts removals, and
+  unsupported Keychain builds reject new credentials before reserving journal entries. **It can't be published until an `agent-link` release has the APIs it uses.**
   [Guide](docs/workspace-crates.md#agent-link-config-config)
 - `AgentProfile::default_config_dir` gives the config folder that the CLI uses if
   `config_dir_env` isn't set, as a path in the home folder. Claude, Codex and Pi have one,

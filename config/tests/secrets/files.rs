@@ -88,7 +88,7 @@ fn unsupported_keychain_never_falls_back_and_ordinary_settings_save() {
         service: "offline-test".into(),
     };
     let host = Host::new(config, DriverRegistry::builtin()).unwrap();
-    app.store = SettingsStore::new(host, app.repo.clone());
+    app.store = SettingsStore::new(host.clone(), app.repo.clone());
     let initial = app.repo.row();
     assert_eq!(
         app.change(env("API", true, json!({"op":"set","value":MARKER})))
@@ -96,8 +96,24 @@ fn unsupported_keychain_never_falls_back_and_ordinary_settings_save() {
         MutationError::SecretStoreUnavailable
     );
     assert_eq!(app.repo.row(), initial);
+    assert!(app.repo.journal_rows().is_empty());
     app.change(json!({"type":"set_instance_display_name","instance_id":"claude","value":"Name"}))
         .unwrap();
+    // A reference saved by a supported build can still be removed on this build.
+    let unsupported = app.store.clone();
+    app.store =
+        SettingsStore::new(host, app.repo.clone()).with_secret_store(memory(), app.clock.clone());
+    let old = app.set(MARKER);
+    app.store = unsupported;
+    app.change(json!({"type":"remove_instance_env","instance_id":"claude","name":"API"}))
+        .unwrap();
+    app.store.start_secret_recovery();
+    assert_eq!(
+        app.store.read_secret(&old).unwrap_err(),
+        SecretError::Unavailable
+    );
+    assert_eq!(app.repo.journal_rows(), vec![old]);
+    assert_eq!(app.repo.sweeps(), 0);
     assert!(!app._dir.path().join("secrets").exists());
 }
 
@@ -124,6 +140,8 @@ fn plaintext_refuses_a_directory_or_file_readable_by_everyone() {
         app.backend.get(&r.id).unwrap_err(),
         SecretError::Unavailable
     );
+    app.backend.delete(&r.id).unwrap();
+    assert!(!file.exists());
     grant_read(&folder);
     assert_eq!(
         app.backend
@@ -131,4 +149,37 @@ fn plaintext_refuses_a_directory_or_file_readable_by_everyone() {
             .unwrap_err(),
         SecretError::Unavailable
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn replacing_an_unreadable_file_unlinks_only_the_retired_name() {
+    use std::os::unix::fs::PermissionsExt;
+    for hard_link in [false, true] {
+        let app = App::new(true);
+        let old = app.set(MARKER);
+        let path = app
+            ._dir
+            .path()
+            .join("secrets")
+            .join(format!("secret-{}.plaintext", old.id));
+        let backup = app._dir.path().join("backup");
+        if hard_link {
+            fs::hard_link(&path, &backup).unwrap();
+        } else {
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        }
+        assert_eq!(
+            app.store.read_secret(&old).unwrap_err(),
+            SecretError::Unavailable
+        );
+        let new = app.set("replacement");
+        app.drain();
+        assert!(!path.exists());
+        assert!(app.repo.journal_rows().is_empty());
+        assert_eq!(app.store.read_secret(&new).unwrap().expose(), "replacement");
+        if hard_link {
+            assert_eq!(fs::read_to_string(backup).unwrap(), MARKER);
+        }
+    }
 }

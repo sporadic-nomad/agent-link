@@ -313,3 +313,21 @@ fn switching_backends_preserves_references_and_retries_deletion_only_in_their_st
     );
     assert!(app.repo.journal_rows().is_empty());
 }
+
+#[test]
+fn recovery_with_a_pre_epoch_cutoff_only_retries_deletions() {
+    let app = App::new(false);
+    let old = app.set(MARKER);
+    let orphan = reference("abandoned");
+    let before_epoch = SystemTime::UNIX_EPOCH - Duration::from_secs(1_000);
+    drop(app.repo.reserve_secret(&orphan, before_epoch).unwrap());
+    app.repo
+        .next_journal_fault(common::repository::JournalFault::Claim);
+    let new = app.set("replacement");
+    app.drain();
+    app.store.start_secret_recovery();
+    app.drain();
+    assert_eq!(app.repo.journal_rows(), vec![orphan]);
+    assert_eq!(app.backend.get(&old.id).unwrap_err(), SecretError::Missing);
+    assert_eq!(app.backend.get(&new.id).unwrap().expose(), "replacement");
+}

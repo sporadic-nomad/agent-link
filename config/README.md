@@ -20,7 +20,8 @@ settings and their versioned secrets.** It starts no processes.
   account. Secret changes use the repository journal and the host's chosen backend.
   Enable the optional `keychain` feature for macOS Keychain. A plaintext store requires
   an explicitly configured private directory. Call `start_secret_recovery()` at startup
-  to reclaim versions left by interrupted saves.
+  to reclaim versions left by interrupted saves. Removing a secret can commit while the
+  worker is busy. An unsupported backend leaves retired references journaled for later cleanup.
 - **`account_decision`** decides which CLI versions allow extra accounts, using the
   profile's test results. It never affects main accounts.
 
