@@ -1,0 +1,44 @@
+# agent-link-config
+
+Agent settings for applications built on
+[`agent-link`](https://github.com/sporadic-nomad/agent-link). **For now, this crate
+describes agents and checks the host's configuration.** It doesn't load, save or launch
+anything, and starts no processes.
+
+- **`DriverRegistry`** describes the six built-in agents and any that the host adds: what
+  each one supports in app sessions and terminals, how to sign in, whether extra accounts
+  are possible, and its own form fields. A settings UI can show all of this without
+  knowing the agent. Most of it comes from the agent's `agent-link` profile.
+- **`Host`** checks the application's roles, accounts folder and secret store at startup.
+  The application chooses all of them, and this crate has no roles of its own.
+
+```rust
+use agent_link_config::{DriverRegistry, Transport};
+
+let drivers = DriverRegistry::builtin();
+let claude = drivers.get("claude").expect("a built-in driver");
+let app_session = claude.transport(Transport::AppSession).expect("available");
+assert!(app_session.model && app_session.extra_args);
+assert_eq!(claude.fields[0].key, "auto_compact_window");
+```
+
+To add an agent, implement `agent_link::agent::AgentProfile` for it. Then register a
+`Driver` with any `FieldDescriptor`s it needs. Errors never repeat the host's labels,
+paths, values or invalid IDs.
+
+The crate needs Rust 1.85 and uses only `agent-link`'s `agent` feature. **It can't be
+published until an `agent-link` release has the APIs it uses**, so use a path or Git
+dependency for now:
+
+```toml
+agent-link-config = { path = "../agent-link/config" }
+```
+
+The [manual](https://github.com/sporadic-nomad/agent-link/blob/main/docs/workspace-crates.md#agent-link-config-config)
+has the full rules. To run the tests from the repository root:
+
+```sh
+cargo test --locked -p agent-link-config --all-features -- --test-threads=1
+```
+
+Licensed under the MIT License.

@@ -15,7 +15,7 @@ categories = ["command-line-interface", "development-tools"]
 include = ["/src/**", "/tests/**", "/examples/**", "/docs/**", "/scripts/**", "/Cargo.toml", "/Cargo.lock", "/README.md", "/CHANGELOG.md", "/LICENSE", "/CONTRIBUTING.md", "/AGENTS.md", "!**/.DS_Store", "!**/__pycache__/**"]
 
 [workspace]
-members = ["supervisor", "daemon", "http"]
+members = ["config", "supervisor", "daemon", "http"]
 default-members = ["."]
 resolver = "3"
 

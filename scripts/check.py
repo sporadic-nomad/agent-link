@@ -37,6 +37,9 @@ def main():
         if features:
             command += ["--features", features]
         run(*command, "--", "-D", "warnings")
+    # On its own, so it can't rely on `agent-link` features that other packages turn on.
+    run("cargo", "clippy", "--locked", "-p", "agent-link-config", "--all-targets", "--no-default-features", "--", "-D", "warnings")
+    run("cargo", "package", "--locked", "--list", "--allow-dirty", "-p", "agent-link-config")
     run("cargo", "clippy", "--locked", "-p", "agent-link-supervisor", "--lib", "--no-default-features", "--", "-D", "warnings")
     run("cargo", "clippy", "--locked", "-p", "agent-link-supervisor", "--lib", "--no-default-features", "--features", "codex", "--", "-D", "warnings")
     run("cargo", "clippy", "--locked", "-p", "agent-link-daemon", "--all-targets", "--no-default-features", "--", "-D", "warnings")

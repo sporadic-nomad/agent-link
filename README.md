@@ -64,11 +64,12 @@ copying retained replay (and without cloning screen text in the metadata variant
 See [replay recovery](docs/async-and-presentation.md#session-logging--replay-recovery)
 for cursor scope and file-log lifetimes.
 
-The workspace also contains three separate, unpublished crates (`agent-link-supervisor`,
-`agent-link-daemon`, `agent-link-http`) that leave core dependencies, default features and
-Drop behavior unchanged (see *Optional presentation and supervision layers* below).
-Default Cargo commands select `agent-link`; shared static/full and MSRV gates include all
-four workspace packages.
+The workspace also contains four separate crates. None has been published, and all of them
+leave core dependencies, default features and Drop behavior unchanged.
+`agent-link-config` holds [agent settings](docs/workspace-crates.md#agent-link-config-config).
+For `agent-link-supervisor`, `agent-link-daemon` and `agent-link-http`, see *Optional
+presentation and supervision layers* below. Default Cargo commands select `agent-link`;
+shared static/full and MSRV gates include all five workspace packages.
 
 Add the crate from crates.io:
 
@@ -567,7 +568,7 @@ Minimum Rust version: 1.85.
 
 - Routine changes (from the repository root): run related tests and
   `python3 scripts/check.py --skip-tests` for formatting, feature checks, Clippy and
-  rustdoc with warnings denied across all four workspace crates (`agent-link-supervisor`
+  rustdoc with warnings denied across all five workspace crates (`agent-link-supervisor`
   bundles SQLite, so workspace builds require a C compiler).
 - Release gate: `python3 scripts/check.py` also runs the full non-live test suite.
 - CI is configured to run the gate on Linux, macOS and Windows, and to check the declared

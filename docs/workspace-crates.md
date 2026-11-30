@@ -1,13 +1,65 @@
-# Workspace Companion Crates (`supervisor`, `daemon`, `http`)
+# Workspace Companion Crates (`config`, `supervisor`, `daemon`, `http`)
 
-Alongside the core `agent-link` crate, the repository workspace includes three **unpublished** companion crates (`publish = false`):
-- `agent-link-supervisor` (`supervisor/`)
-- `agent-link-daemon` (`daemon/`)
-- `agent-link-http` (`http/`)
+Alongside the core `agent-link` crate, the repository workspace includes four companion crates:
+- `agent-link-config` (`config/`), which can be published **only after an `agent-link` release has the APIs it uses**
+- `agent-link-supervisor` (`supervisor/`), `agent-link-daemon` (`daemon/`) and `agent-link-http` (`http/`), which are **unpublished** (`publish = false`)
 
 They are excluded from the published `agent-link` package on crates.io and do not add dependencies (such as SQLite or HTTP parsers), async runtimes, or modified `Drop` behavior to `agent-link`. Default Cargo commands at the repository root select `agent-link` only; pass `-p <crate>` to build or test them.
 
 **Prev:** [Async & Presentation](async-and-presentation.md) · **Next:** [Recipes & Troubleshooting](recipes-and-troubleshooting.md)
+
+---
+
+## `agent-link-config` (`config/`)
+
+Agent settings for a host application. For now, it describes agents and checks the host's configuration. It doesn't load, save or launch anything, and starts no processes.
+
+```toml
+[dependencies]
+agent-link-config = { path = "../agent-link/config" }
+```
+
+### Drivers
+
+`DriverRegistry::builtin()` describes the six built-in agents, and `register` adds the host's own. A driver ID can have up to 47 characters, which leaves room for the suffix of an extra account's ID, and can be registered only once. **Facts come from the [profile](permissions-and-probes.md#profile-facts).** The registry builds each launch with full access, using `RpcLaunch::for_profile` and `DirectLaunchBuilder`, and offers only what they accept. Nothing is started.
+
+| Agent | App sessions | Terminals |
+| --- | --- | --- |
+| Claude, Codex, Pi | model, effort, extra arguments | model, effort, extra arguments |
+| OpenCode, Antigravity | extra arguments | extra arguments |
+| Cursor (untested) | not available | extra arguments |
+
+- **App sessions need `RpcOverrides::launcher`**, because hosts always choose the program. The other controls need their own override.
+- **OpenCode's terminals don't offer a model.** Its `-m` option is only declared, from 1.18.21's help, and nothing covers 2.x.
+- **Efforts** are the listed ones that the profile's launches accept. A host lists its own with `Driver::with_efforts`. The model itself may support fewer.
+- **MCP is off everywhere for now.**
+- **`accounts`** means that the profile has a config folder variable and a passing [separation test](permissions-and-probes.md#profile-facts) on this operating system and architecture. No built-in has one yet. The installed version must be allowed too, which this crate doesn't check yet.
+
+### Form Fields
+
+A `FieldDescriptor` is text (any text, or a whole number in a range), a password, a select or a switch. It says where its value goes, so a UI can show it and a host can apply it without knowing the agent. Two built-ins have a field:
+
+| Agent | Field | Where it goes |
+| --- | --- | --- |
+| Claude | Auto-compact window, from 100,000 to 1,000,000 tokens. **Its effect hasn't been proven** | `--autocompact`. It also reserves `CLAUDE_CODE_AUTO_COMPACT_WINDOW` |
+| Cursor | API key (secret) | `CURSOR_API_KEY` |
+
+- **A blank field adds nothing to a launch.** A default only shows what the agent does itself. A switch that's off adds nothing either, so its default can't be on.
+- **Visibility rules only affect the form.** A saved value is always used, so its field must stay visible. A rule depends on a select or a switch, where blank means its default. Rules can't form a loop.
+- **Secrets** can't have a default or go in an argument. Passwords are always secrets, and so must be any field that sets one of the profile's `api_key_env` variables. Selects and switches can't be.
+- **Routing** fields choose where requests go, or as whom. Any field that sets one of the profile's `routing_env` variables becomes one.
+- **Targets must be unique in a driver**, including reserved variables. Case doesn't matter in variable names. A field can't set `PATH`, the config folder, a login storage variable, a name that shells can't keep, or anything that `check_user_args` or `check_user_env` refuses. **Registration tries an example value for text in an argument, so check the real one before each launch.**
+
+### Host Configuration
+
+`Host::new` takes a `HostConfig` and the registry. **The host chooses its roles, accounts folder and secret store. The crate has no defaults for them.** A role's default is a built-in instance, or it follows another role.
+
+It refuses duplicate roles, blank labels, missing roles and instances, loops, defaults that can't run app sessions, relative folders, and blank service names or ones with control characters. It reads no files. Errors contain only valid IDs, and `Debug` output hides paths and the service name.
+
+Test command:
+```sh
+cargo test --locked -p agent-link-config --all-features -- --test-threads=1
+```
 
 ---
 

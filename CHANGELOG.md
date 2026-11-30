@@ -186,6 +186,12 @@ format. Versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   `probe-models`, it also covers `ModelList`, `ModelInfo`, `ModelSource` and
   `ModelProbeError`. Lists keep only names from the agent's list. No other type has it.
   [Formats, and why no other type has it](docs/permissions-and-probes.md#saving-and-sending-results-serde)
+- The new `agent-link-config` workspace crate describes agents for a host's settings UI. Its
+  `DriverRegistry` covers each one's transports, models, efforts, sign-in, account support
+  and form fields. `Host` checks the host's roles, accounts folder and secret store. The
+  crate doesn't save or launch anything yet, and MCP is off. **It can't be published until
+  an `agent-link` release has the APIs it uses.** `agent-link` itself hasn't changed.
+  [Guide](docs/workspace-crates.md#agent-link-config-config)
 - `AcpClient` can now change a session's model, effort and mode, if the agent offers them.
   `session_set_config_option` and `session_set_mode` send ACP's stable
   `session/set_config_option` and `session/set_mode`.

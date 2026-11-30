@@ -44,6 +44,7 @@ Pick the smallest layer that fits how you talk to the agent:
 | Async streams, awaitable tickets & async teardown | `async_api::EventStream`, `kill_async` | `tokio` | [Async & Presentation](async-and-presentation.md#async-integration-tokio-feature) |
 | Multi-viewer raw PTY fanout with slow-viewer drops | `observers::ObserverHub` | `observers` | [Async & Presentation](async-and-presentation.md#pty-observer-fanout-observers-feature) |
 | Bounded transcript presentation projection | `transcript::Projector` | `transcript` | [Async & Presentation](async-and-presentation.md#transcript-projection-transcript-feature) |
+| Agent descriptions and form fields for a settings UI, and host roles | `agent-link-config` | separate package | [Workspace Crates](workspace-crates.md#agent-link-config-config) |
 | Durable SQLite worker supervision, Unix daemon, HTTP/SSE | Workspace sibling crates | separate packages | [Workspace Crates](workspace-crates.md) |
 
 ---
@@ -111,7 +112,7 @@ These contracts guide host integration:
 4. [Permissions & Probes](permissions-and-probes.md) — `Permissions`, `TrustPolicy`, `AgentProfile::compatibility()`, `program::find_program`, `final_env::FinalEnv`, `probe_agents_detailed`, `probe_profile_detailed`, `probe_models`, the `serde` feature, and diagnostic tracing.
 5. [RPC & Native Adapters](rpc-and-native-adapters.md) — `RpcChild`, `portable::EventV1`, `CodexAppServer`, `AcpClient`, `ClaudeSession`, and `approvals::Executor`.
 6. [Async & Presentation](async-and-presentation.md) — `tokio` adapters, `attach_recovery`, `observers::ObserverHub`, and `transcript::Projector`.
-7. [Workspace Crates](workspace-crates.md) — `agent-link-supervisor`, `agent-link-daemon`, and `agent-link-http`.
+7. [Workspace Crates](workspace-crates.md) — `agent-link-config`, `agent-link-supervisor`, `agent-link-daemon`, and `agent-link-http`.
 8. [Recipes & Troubleshooting](recipes-and-troubleshooting.md) — safe child replacement, fixture capture (`examples/capture.rs`), testing rules, and common failure modes.
 
 ## Compatibility Evidence

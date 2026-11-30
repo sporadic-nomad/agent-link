@@ -1,0 +1,410 @@
+//! What each agent supports. Everything that a profile knows comes from the profile, and
+//! [`Driver`] adds only what it can't say.
+
+use std::collections::BTreeMap;
+use std::fmt;
+use std::path::Path;
+use std::sync::Arc;
+
+use agent_link::agent::{
+    AgentProfile, DirectLaunchBuilder, ModelChoice, RpcLaunch, RpcLaunchOptions,
+    SeparationEvidence, profiles,
+};
+use serde::Serialize;
+
+use crate::field::{self, FieldDescriptor, FieldProblem, FieldTarget};
+use crate::id::{MAX_DRIVER_ID, is_id};
+
+/// Effort names to try with each built-in profile, lowest first. **Only the ones that its
+/// launches accept are offered**, so this list says nothing about any one agent. A new name
+/// in a profile must be added here too.
+const BUILTIN_EFFORTS: [&str; 10] = [
+    "off",
+    "none",
+    "minimal",
+    "low",
+    "medium",
+    "high",
+    "xhigh",
+    "max",
+    "ultra",
+    "persistent",
+];
+
+/// An operating system and architecture. Account support depends on both.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Platform {
+    os: &'static str,
+    arch: &'static str,
+}
+
+impl Platform {
+    /// The names are the ones in [`std::env::consts`], such as `macos` and `aarch64`.
+    pub const fn new(os: &'static str, arch: &'static str) -> Self {
+        Self { os, arch }
+    }
+
+    /// The platform that this program was built for.
+    pub const fn current() -> Self {
+        Self::new(std::env::consts::OS, std::env::consts::ARCH)
+    }
+}
+
+/// How the host runs an agent.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum Transport {
+    /// The app talks to the agent over stdio.
+    AppSession,
+    /// The operator uses the agent in a terminal.
+    Terminal,
+}
+
+/// What launches on one transport can apply. **Offer nothing else there**, even if a model
+/// lookup lists it. Hosts can always choose the program.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[non_exhaustive]
+pub struct TransportSupport {
+    /// Whether the model can be chosen.
+    pub model: bool,
+    /// The efforts that can be chosen with a model, in the order they were listed. The
+    /// model itself may support fewer.
+    pub efforts: Vec<String>,
+    /// Whether the operator's extra arguments can be added.
+    pub extra_args: bool,
+    /// Whether MCP servers can be attached. Always `false` for now.
+    pub mcp: bool,
+}
+
+/// How an operator signs in to an agent.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum SignInSupport {
+    /// There's no known command.
+    None,
+    /// A complete command.
+    Command,
+    /// A command that needs the name of a provider.
+    NeedsProvider,
+}
+
+/// Everything a settings UI needs to know about one agent. It has no secrets.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[non_exhaustive]
+pub struct DriverDescriptor {
+    /// The profile's ID, which is also the ID of the driver's built-in instance.
+    pub id: String,
+    /// The agent's name for people.
+    pub display_name: String,
+    /// The agent's home page.
+    pub homepage: Option<String>,
+    /// The programs to look for, in order, unless the operator chooses one.
+    pub launchers: Vec<String>,
+    /// The variable that moves the config folder. Without one, the folder can't be chosen.
+    pub config_dir_env: Option<String>,
+    /// What each available transport supports. A missing one isn't available.
+    pub transports: BTreeMap<Transport, TransportSupport>,
+    /// How to sign in.
+    pub sign_in: SignInSupport,
+    /// Whether a real test on this platform kept separate logins. **Extra accounts need
+    /// this, but it isn't enough**: the installed CLI's version must be allowed too.
+    pub accounts: bool,
+    /// Whether the agent hasn't been tested, so the UI should say so.
+    pub untested: bool,
+    /// The driver's own settings, in the order to show them.
+    pub fields: Vec<FieldDescriptor>,
+}
+
+impl DriverDescriptor {
+    /// What `transport` supports, or `None` if it isn't available.
+    pub fn transport(&self, transport: Transport) -> Option<&TransportSupport> {
+        self.transports.get(&transport)
+    }
+}
+
+/// An agent to [register](DriverRegistry::register): its profile, and what the profile
+/// can't say. By default, it has no fields, offers no efforts and is marked as tested.
+#[derive(Clone)]
+pub struct Driver {
+    profile: Arc<dyn AgentProfile>,
+    fields: Vec<FieldDescriptor>,
+    efforts: Vec<String>,
+    terminal_model: bool,
+    untested: bool,
+}
+
+impl Driver {
+    /// A driver for `profile`.
+    pub fn new(profile: Arc<dyn AgentProfile>) -> Self {
+        Self {
+            profile,
+            fields: Vec::new(),
+            efforts: Vec::new(),
+            terminal_model: true,
+            untested: false,
+        }
+    }
+
+    /// Adds a field after the others.
+    #[must_use]
+    pub fn with_field(mut self, field: FieldDescriptor) -> Self {
+        self.fields.push(field);
+        self
+    }
+
+    /// Sets the efforts to offer, replacing any already set. Each transport leaves out
+    /// repeated ones and any that its launches refuse. **List only tested efforts**,
+    /// because a profile may accept any name.
+    #[must_use]
+    pub fn with_efforts(mut self, efforts: impl IntoIterator<Item = impl Into<String>>) -> Self {
+        self.efforts.clear();
+        for effort in efforts.into_iter().map(Into::into) {
+            if !self.efforts.contains(&effort) {
+                self.efforts.push(effort);
+            }
+        }
+        self
+    }
+
+    /// Doesn't offer a model in terminals, for a profile whose model arguments haven't been
+    /// tested there.
+    #[must_use]
+    pub fn without_terminal_model(mut self) -> Self {
+        self.terminal_model = false;
+        self
+    }
+
+    /// Marks the agent as untested.
+    #[must_use]
+    pub fn untested(mut self) -> Self {
+        self.untested = true;
+        self
+    }
+
+    /// Adds this crate's choices to a built-in profile.
+    fn builtin(profile: Arc<dyn AgentProfile>) -> Self {
+        let id = profile.id().to_owned();
+        let driver = Self::new(profile).with_efforts(BUILTIN_EFFORTS);
+        match id.as_str() {
+            "claude" => driver.with_field(
+                FieldDescriptor::integer(
+                    "auto_compact_window",
+                    "Auto-compact after",
+                    FieldTarget::argument("--autocompact"),
+                    100_000,
+                    1_000_000,
+                )
+                .with_description(
+                    "Compact after 100,000 to 1,000,000 tokens. Leave blank to use Claude's default.",
+                )
+                .with_placeholder("e.g. 300000")
+                .reserving_env(["CLAUDE_CODE_AUTO_COMPACT_WINDOW"]),
+            ),
+            "cursor" => driver.untested().with_field(
+                FieldDescriptor::password(
+                    "api_key",
+                    "API key",
+                    FieldTarget::environment("CURSOR_API_KEY"),
+                )
+                .with_description("Leave blank to use Cursor's own sign-in."),
+            ),
+            // `-m` is only declared, from 1.18.21's help. Nothing covers 2.x.
+            "opencode" => driver.without_terminal_model(),
+            _ => driver,
+        }
+    }
+
+    /// Asks the same builders that make real launches, with full access. They start nothing.
+    fn transports(&self) -> BTreeMap<Transport, TransportSupport> {
+        let profile = &*self.profile;
+        let overrides = profile.rpc_overrides();
+        let app_session = |model: Option<ModelChoice>| {
+            // Launches always choose the program, so this needs `overrides.launcher`.
+            let mut options = RpcLaunchOptions::default().with_launcher_override("program");
+            options.model = model;
+            RpcLaunch::for_profile(profile, &options).is_ok()
+        };
+        let terminal = |model: Option<ModelChoice>| {
+            if model.is_some() && !self.terminal_model {
+                return false;
+            }
+            let builder = DirectLaunchBuilder::new(profile, Path::new("."));
+            match model {
+                Some(model) => builder.with_model(model).build().is_ok(),
+                None => builder.build().is_ok(),
+            }
+        };
+        let app_session = self.support(app_session, overrides.extra_args);
+        let terminal = self.support(terminal, true);
+        [
+            (Transport::AppSession, app_session),
+            (Transport::Terminal, terminal),
+        ]
+        .into_iter()
+        .filter_map(|(transport, support)| Some((transport, support?)))
+        .collect()
+    }
+
+    /// `builds` says whether a launch with this model and effort can be built.
+    fn support(
+        &self,
+        builds: impl Fn(Option<ModelChoice>) -> bool,
+        extra_args: bool,
+    ) -> Option<TransportSupport> {
+        if !builds(None) {
+            return None;
+        }
+        let choice = || ModelChoice::new("model");
+        let accepts = |effort: &&String| builds(Some(choice().with_effort(*effort)));
+        let model = builds(Some(choice()));
+        let efforts = if model {
+            self.efforts.iter().filter(accepts).cloned().collect()
+        } else {
+            Vec::new()
+        };
+        Some(TransportSupport {
+            model,
+            efforts,
+            extra_args,
+            mcp: false,
+        })
+    }
+
+    fn describe(&self, platform: Platform) -> Result<DriverDescriptor, DriverError> {
+        let profile = &*self.profile;
+        let id = profile.id();
+        if !is_id(id) || id.len() > MAX_DRIVER_ID {
+            return Err(DriverError::InvalidId);
+        }
+        let transports = self.transports();
+        let mut fields = self.fields.clone();
+        field::prepare(profile, &transports, &mut fields).map_err(|(at, problem)| {
+            DriverError::Field {
+                driver: id.to_owned(),
+                position: at + 1,
+                problem,
+            }
+        })?;
+        let launchers = match profile.launchers() {
+            [] => vec![id.to_owned()],
+            launchers => launchers.iter().map(ToString::to_string).collect(),
+        };
+        let sign_in = match profile.sign_in_command() {
+            None => SignInSupport::None,
+            Some(command) if command.needs_provider() => SignInSupport::NeedsProvider,
+            Some(_) => SignInSupport::Command,
+        };
+        let passed_here = profile.separation_evidence().iter().any(|evidence| {
+            matches!(evidence, SeparationEvidence::Passed { os, arch, .. }
+                if Platform::new(os, arch) == platform)
+        });
+        Ok(DriverDescriptor {
+            id: id.to_owned(),
+            display_name: profile.display_name().to_owned(),
+            homepage: profile.homepage().map(String::from),
+            launchers,
+            config_dir_env: profile.config_dir_env().map(String::from),
+            transports,
+            sign_in,
+            accounts: passed_here && profile.config_dir_env().is_some(),
+            untested: self.untested,
+            fields,
+        })
+    }
+}
+
+/// Why a driver can't be registered. The only host text it holds is a valid driver ID.
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum DriverError {
+    /// The ID isn't valid, or it's too long for extra accounts.
+    #[error(
+        "a driver ID must start with a-z, contain only a-z, 0-9, _ and -, and have at most \
+         {MAX_DRIVER_ID} characters"
+    )]
+    InvalidId,
+    /// A driver with this ID is already registered. Replacing it could change which agent
+    /// saved settings run.
+    #[error("driver {0} is already registered")]
+    Duplicate(String),
+    /// One of its fields isn't valid.
+    #[error("field {position} of driver {driver} isn't valid: {problem}")]
+    Field {
+        /// The driver's ID.
+        driver: String,
+        /// Which field it is, counting from 1.
+        position: usize,
+        /// What's wrong with it.
+        problem: FieldProblem,
+    },
+}
+
+/// Every agent the host offers, in order: the built-ins, then the host's own.
+#[derive(Clone)]
+pub struct DriverRegistry {
+    platform: Platform,
+    drivers: Vec<(Arc<dyn AgentProfile>, DriverDescriptor)>,
+}
+
+impl DriverRegistry {
+    /// The six built-in drivers, on the current platform.
+    pub fn builtin() -> Self {
+        Self::builtin_on(Platform::current())
+    }
+
+    /// The built-in drivers, with account support for `platform`. Tests can use this to get
+    /// the same result everywhere.
+    pub fn builtin_on(platform: Platform) -> Self {
+        let mut registry = Self {
+            platform,
+            drivers: Vec::new(),
+        };
+        for profile in profiles::builtin() {
+            registry
+                .register(Driver::builtin(profile))
+                .expect("the tests register every built-in driver");
+        }
+        registry
+    }
+
+    /// Adds a driver after the others. If it isn't valid, nothing changes. This calls the
+    /// profile's launch methods, but starts nothing.
+    pub fn register(&mut self, driver: Driver) -> Result<(), DriverError> {
+        let descriptor = driver.describe(self.platform)?;
+        if self.get(&descriptor.id).is_some() {
+            return Err(DriverError::Duplicate(descriptor.id));
+        }
+        self.drivers.push((driver.profile, descriptor));
+        Ok(())
+    }
+
+    /// The driver with this ID.
+    pub fn get(&self, id: &str) -> Option<&DriverDescriptor> {
+        self.descriptors().find(|driver| driver.id == id)
+    }
+
+    /// The profile of the driver with this ID.
+    pub fn profile(&self, id: &str) -> Option<&Arc<dyn AgentProfile>> {
+        let mut drivers = self.drivers.iter();
+        drivers
+            .find(|(_, driver)| driver.id == id)
+            .map(|(profile, _)| profile)
+    }
+
+    /// Every driver, in order.
+    pub fn descriptors(&self) -> impl Iterator<Item = &DriverDescriptor> {
+        self.drivers.iter().map(|(_, driver)| driver)
+    }
+}
+
+impl fmt::Debug for DriverRegistry {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let ids: Vec<_> = self.descriptors().map(|driver| &driver.id).collect();
+        f.debug_struct("DriverRegistry")
+            .field("platform", &self.platform)
+            .field("ids", &ids)
+            .finish()
+    }
+}

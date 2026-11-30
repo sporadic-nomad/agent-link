@@ -1,0 +1,24 @@
+[package]
+name = "agent-link-config"
+version = "0.1.0"
+edition = "2024"
+# Minimum supported Rust version; checked separately in CI.
+rust-version = "1.85"
+description = "Agent settings for applications built on agent-link: what each agent supports, its form fields, and the host's roles."
+license = "MIT"
+# Not possible until an agent-link release has the APIs this crate uses.
+publish = ["crates-io"]
+readme = "README.md"
+repository = "https://github.com/sporadic-nomad/agent-link"
+documentation = "https://docs.rs/agent-link-config"
+keywords = ["ai", "agent", "settings", "configuration"]
+categories = ["config", "development-tools"]
+include = ["/src/**", "/tests/**", "/Cargo.toml", "/README.md", "/LICENSE", "!**/.DS_Store"]
+
+[dependencies]
+# `agent`: profiles, launch builders and the environment name check.
+agent-link = { version = "0.3.1", path = "..", default-features = false, features = ["agent"] }
+serde = { version = "1", features = ["derive"] }
+# Field defaults and visibility rules, which are text or booleans.
+serde_json = "1"
+thiserror = "2"

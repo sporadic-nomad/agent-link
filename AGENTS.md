@@ -40,6 +40,13 @@ launched that way, through the same owner-checked loopback client.
 PTY recovery attachments expose process-local byte cursors, loss ranges and geometry;
 optional display snapshots are fenced to output but are not parser checkpoints.
 
+The separate `agent-link-config` crate (`config/`) holds agent settings for a host's UI.
+For now, it describes each driver (`DriverRegistry`) and checks the host's roles, accounts
+folder and secret store (`Host`). It starts nothing, reads no files and uses only
+`agent-link`'s `agent` feature. Like the core, it must stay generic: hosts supply every
+role, label, folder and service name. It can't be published until an `agent-link` release
+has the APIs it uses.
+
 The workspace-only `agent-link-supervisor` crate owns durable coordination policy:
 SQLite intent/receipt persistence, lifetime ownership locks, runtime birth/unload fences,
 strict provider bindings and bounded leases. Its optional `codex` feature supplies a
@@ -49,7 +56,7 @@ remain unchanged. The separate unpublished `agent-link-daemon` hosts one Codex b
 on Unix with bounded authenticated loopback IPC, independent native dispatch and
 finite leases; it never automatically clears runtime cleanup fences. Default Cargo
 commands select `agent-link`; the shared static/full
-gates and MSRV CI include all four packages. The separate unpublished
+gates and MSRV CI include all five packages. The separate unpublished
 `agent-link-http` exposes read-only authenticated loopback HTTP/SSE presentation; it
 does not share the daemon mutation IPC. Supervisor builds require a C compiler for SQLite.
 
@@ -74,6 +81,10 @@ does not share the daemon mutation IPC. Supervisor builds require a C compiler f
   compilation; native tests and live CLI checks provide separate compatibility evidence.
 - Cursor's built-in profile is work in progress. Authenticated `--force` startup/composer
   validation is follow-up work before removing that label, not a publication gate.
+- In `agent-link-config`, anything that a profile knows comes from the profile.
+  `Driver::builtin` adds only what it can't say: form fields, Cursor's untested mark, and
+  no terminal model for OpenCode. A new effort name in a built-in profile must also go in
+  `BUILTIN_EFFORTS`. Errors must never repeat a host's labels, paths, values or invalid IDs.
 
 For releases read [release preparation](CONTRIBUTING.md#release-preparation)
 for packaging and publication work.
@@ -157,6 +168,7 @@ that merely reproduce an implementation expression or unnecessarily expose priva
 | Application tool attachment/configuration | `src/tools/tests.rs`, `tests/tool_attachments.rs`; affected native adapter tests for MCP admission |
 | Async adapters or cancellation | `tests/tokio_api.rs` and async module tests |
 | README and runnable examples | `tests/readme.rs`, `tests/example_behaviors.rs` and the compiled examples |
+| Driver descriptions, form fields or host configuration | `cargo test --locked -p agent-link-config --all-features -- --test-threads=1` |
 | HTTP/SSE presentation | `cargo test --locked -p agent-link-http --all-features -- --test-threads=1`; offline bounded socket fixtures |
 | Local daemon/IPC | `cargo test --locked -p agent-link-daemon --all-features -- --test-threads=1`; offline bounded IPC/process fixtures |
 | Durable supervision, ownership or persistence | `cargo test --locked -p agent-link-supervisor --all-features -- --test-threads=1`; isolated ledger and crash/launcher fixtures |

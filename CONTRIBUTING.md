@@ -14,17 +14,19 @@ local shells and a scripted agent; no account credentials or live API calls are 
 The `test-support` feature enables that helper executable and the integration tests
 that use it. Applications should leave it disabled.
 
-The workspace also contains the unpublished `agent-link-supervisor`, `agent-link-daemon` and `agent-link-http` crates; default
+The workspace also contains `agent-link-config` and the unpublished `agent-link-supervisor`, `agent-link-daemon` and `agent-link-http` crates; default
 Cargo commands still select only `agent-link`. Workspace static/full gates and MSRV
-CI include all four packages. The supervisor bundles SQLite, so its build needs a C compiler.
-For supervisor/daemon changes run relevant targets:
+CI include all five packages. The supervisor bundles SQLite, so its build needs a C compiler.
+For config, supervisor or daemon changes run relevant targets:
 
 ```sh
+cargo test --locked -p agent-link-config --all-features -- --test-threads=1
 cargo test --locked -p agent-link-supervisor --all-features -- --test-threads=1
 cargo test --locked -p agent-link-daemon --all-features -- --test-threads=1
 ```
 
-These tests use isolated stores and offline native stand-ins, including process crashes
+The config tests start no processes. The supervisor and daemon tests use isolated stores
+and offline native stand-ins, including process crashes
 and launcher exit. They do not establish power-loss durability or vendor compatibility.
 
 For a delivery change, for example:
@@ -231,13 +233,20 @@ Publication is a separate, explicit decision. Local validation does not publish.
 
    The `agent-link-fake-agent` binary requires development-only `test-support` and
    remains disabled in ordinary builds. Default Cargo/package commands select the
-   core `agent-link`; its archive excludes the supervisor, daemon and HTTP packages.
+   core `agent-link`; its archive excludes the config, supervisor, daemon and HTTP packages.
 5. Publish to the chosen registry and create a version tag only after the explicit
    publication decision, then verify the registry artifact and generated docs.
 
-The three sibling packages have `publish = false`. Publishing one requires a separate
+`agent-link-config` has publishable metadata, **but it can't be published until an
+`agent-link` release has the APIs it uses.** Version 0.3.1 doesn't have them. Publish that
+release first, raise the version in `config/Cargo.toml` to match, and then run
+`cargo publish --locked --dry-run -p agent-link-config`. Until then, the gate only lists
+the files in its archive, which must be its own source, tests, README and license.
+Publishing it needs its own decision.
+
+The supervisor, daemon and HTTP packages have `publish = false`. Publishing one requires a separate
 decision, native platform validation and review of its ownership/runtime boundaries.
-The shared static/full gates cover all four packages and require a C compiler for
+The shared static/full gates cover all five packages and require a C compiler for
 the supervisor's bundled SQLite. Passing those gates does not establish native
 provider interoperability, Windows daemon hosting, automatic runtime-fence recovery
 or a bound on synchronous HTTP recovery-lock waits.
