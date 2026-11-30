@@ -18,9 +18,12 @@ use crate::driver::DriverRegistry;
 use crate::driver_check::DriverProblem;
 use crate::id::{InstanceId, RoleId};
 use crate::repository::{CommitOutcome, RepositoryError, SettingsCommit};
+use crate::secret_worker::Ticket;
 use crate::settings::AgentSettings;
 use crate::store::{LoadError, LoadedSettings, LockedSettings, SettingsStore};
-use apply::{Change, own_folder};
+use crate::{CleanupScope, SecretRef};
+use apply::{Change, SecretWrite, own_folder};
+use std::sync::Arc;
 
 /// A change, and the revision that it's based on. It can hold a secret, so it can't be
 /// copied or saved, and `Debug` shows only which change it is.
@@ -416,8 +419,7 @@ pub enum MutationError {
     /// The settings are locked.
     #[error("the agent settings are locked")]
     Locked(LockedSettings),
-    /// The change would write or remove a secret. **There's no secret store yet, so this
-    /// always fails.**
+    /// The secret backend is unavailable, busy or timed out.
     #[error("the secret store isn't available")]
     SecretStoreUnavailable,
     /// The driver's extra accounts aren't allowed.
@@ -526,7 +528,8 @@ enum Saved {
 impl SettingsStore {
     /// Makes one change and saves it once, if the settings still have the expected
     /// revision. This reads the settings first, as [`load`](Self::load) does, and checks the
-    /// whole new document. Repository calls and folder checks can block.
+    /// whole new document. Repository calls and folder checks can block. Secret writes wait
+    /// up to 30 seconds. A timeout ends this save even if the backend later succeeds.
     ///
     /// - **Only what's being changed must follow the drivers' rules.** Other saved problems
     ///   never stop a change.
@@ -558,19 +561,39 @@ impl SettingsStore {
             context,
             account_ids: self.account_ids,
             settings: before.clone(),
+            write: None,
             created_instance: None,
             kept_folders: Vec::new(),
         };
         change.apply(request.mutation)?;
         let Change {
+            write,
             settings,
             created_instance,
             kept_folders,
             ..
         } = change;
         let json = self.json_to_save(&settings, &added)?;
-        if !before.secrets().is_subset(&settings.secrets()) {
-            return Err(MutationError::SecretStoreUnavailable);
+        let after = settings.secrets();
+        let retired: Vec<_> = before
+            .secrets()
+            .difference(&after)
+            .map(|r| (**r).clone())
+            .collect();
+        let introduced: Vec<_> = write.iter().map(|w| w.reference.clone()).collect();
+        // Keep one admission through cleanup. A timed-out call may still own its write
+        // guard on the worker, so deletion is always queued behind it.
+        let ticket = if write.is_some() || !retired.is_empty() {
+            Some(
+                self.worker
+                    .admit()
+                    .map_err(|_| MutationError::SecretStoreUnavailable)?,
+            )
+        } else {
+            None
+        };
+        if let (Some(write), Some(ticket)) = (write, &ticket) {
+            self.write_reserved(write, ticket)?;
         }
 
         let account = created_instance.as_ref();
@@ -579,7 +602,28 @@ impl SettingsStore {
             let folder = own_folder(self.host(), id);
             accounts::create(root, Path::new(&folder)).map_err(MutationError::AccountFolder)?;
         }
-        match self.save(revision, &json, account) {
+        let saved = self.save(
+            SettingsCommit::new(revision, &json),
+            account,
+            &introduced,
+            &retired,
+        );
+        if let Some(ticket) = ticket {
+            let mut scopes = Vec::new();
+            if !matches!(saved, Saved::Yes { .. }) && !introduced.is_empty() {
+                scopes.push(CleanupScope::Reservations(introduced));
+            }
+            if !matches!(saved, Saved::No(_)) && !retired.is_empty() {
+                scopes.push(CleanupScope::Retired(retired));
+            }
+            if !scopes.is_empty() {
+                self.schedule_cleanup(ticket, scopes);
+            }
+        }
+        if matches!(saved, Saved::Yes { .. }) {
+            self.schedule_recovery(false);
+        }
+        match saved {
             Saved::Yes { revision, newer } => Ok(MutationOutcome {
                 revision,
                 settings: newer.unwrap_or(settings),
@@ -592,10 +636,58 @@ impl SettingsStore {
         }
     }
 
-    /// Saves the document once. `account` is the new one in it.
-    fn save(&self, expected: u64, json: &str, account: Option<&InstanceId>) -> Saved {
-        let revision = expected.saturating_add(1);
-        match self.repository.commit(SettingsCommit::new(expected, json)) {
+    fn write_reserved(
+        &self,
+        write: SecretWrite,
+        ticket: &Arc<Ticket>,
+    ) -> Result<(), MutationError> {
+        let reference = write.reference;
+        let guard = match self
+            .repository
+            .reserve_secret(&reference, self.worker.clock.now())
+        {
+            Ok(guard) => guard,
+            Err(crate::ReserveError::Failed(error)) => {
+                return Err(MutationError::Repository(error));
+            }
+            Err(crate::ReserveError::Unknown) => {
+                self.schedule_cleanup(
+                    ticket.clone(),
+                    vec![CleanupScope::Reservations(vec![reference])],
+                );
+                return Err(MutationError::Repository(RepositoryError::Unavailable));
+            }
+        };
+        let id = reference.id.clone();
+        let result = self.worker.call(ticket.clone(), move |backend| {
+            let _guard = guard;
+            backend.put(&id, &write.value)
+        });
+        if result.is_err() {
+            self.schedule_cleanup(
+                ticket.clone(),
+                vec![CleanupScope::Reservations(vec![reference])],
+            );
+            return Err(MutationError::SecretStoreUnavailable);
+        }
+        Ok(())
+    }
+
+    /// The repository must atomically change the document and its journal.
+    fn save(
+        &self,
+        commit: SettingsCommit<'_>,
+        account: Option<&InstanceId>,
+        introduced: &[SecretRef],
+        retired: &[SecretRef],
+    ) -> Saved {
+        let revision = commit.expected_revision.saturating_add(1);
+        let result = if introduced.is_empty() && retired.is_empty() {
+            self.repository.commit(commit)
+        } else {
+            self.repository.commit_secrets(commit, introduced, retired)
+        };
+        match result {
             Ok(CommitOutcome::Saved) => Saved::Yes {
                 revision,
                 newer: None,
@@ -606,14 +698,20 @@ impl SettingsStore {
                 },
                 Err(error) => MutationError::Repository(error),
             }),
-            Ok(CommitOutcome::Unknown) => self.find_out(revision, json, account),
+            Ok(CommitOutcome::Unknown) => self.find_out(revision, commit.json, account, introduced),
             Err(error) => Saved::No(MutationError::Repository(error)),
         }
     }
 
     /// Reads the row once, to find out if a save worked. `revision` is the one that it would
     /// have. The docs on [`CommitOutcome::Unknown`] say what each result proves.
-    fn find_out(&self, revision: u64, json: &str, account: Option<&InstanceId>) -> Saved {
+    fn find_out(
+        &self,
+        revision: u64,
+        json: &str,
+        account: Option<&InstanceId>,
+        introduced: &[SecretRef],
+    ) -> Saved {
         let Ok(Some(row)) = self.repository.load() else {
             return Saved::Unknown;
         };
@@ -626,9 +724,11 @@ impl SettingsStore {
                 Saved::No(MutationError::Conflict { current_revision })
             };
         }
-        // An older revision can't have the account, because its ID is new.
+        // A later document can prove this save succeeded by retaining one of its fresh IDs.
         let newer = self.settings_in(&row).filter(|settings| {
-            account.is_some_and(|account| settings.instances.contains_key(account))
+            row.revision > revision
+                && (account.is_some_and(|account| settings.instances.contains_key(account))
+                    || introduced.iter().any(|r| settings.secrets().contains(r)))
         });
         match newer {
             Some(newer) => Saved::Yes {

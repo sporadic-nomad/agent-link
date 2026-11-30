@@ -1,0 +1,72 @@
+//! A private store instance. The provider may block for an OS prompt.
+use super::*;
+use keyring_core::{CredentialStore, Entry, Error};
+
+pub(super) struct Keychain {
+    service: String,
+    open: fn() -> keyring_core::Result<Arc<CredentialStore>>,
+}
+impl Keychain {
+    pub(super) fn new(service: String) -> Self {
+        Self {
+            service,
+            open: || Ok(apple_native_keyring_store::keychain::Store::new()?),
+        }
+    }
+    fn entry(&self, id: &SecretId) -> Result<Entry, SecretError> {
+        let store = (self.open)().map_err(|_| SecretError::Unavailable)?;
+        Entry::new_in_store(&store, &self.service, id.as_str())
+            .map_err(|_| SecretError::Unavailable)
+    }
+}
+fn read(entry: &Entry) -> Result<SecretValue, SecretError> {
+    entry
+        .get_password()
+        .map(SecretValue::new)
+        .map_err(|e| match e {
+            Error::NoEntry => SecretError::Missing,
+            _ => SecretError::Unavailable,
+        })
+}
+fn write(entry: &Entry, value: &SecretValue) -> Result<(), SecretError> {
+    entry
+        .set_password(value.expose())
+        .map_err(|_| SecretError::Unavailable)
+}
+fn delete(entry: &Entry) -> Result<(), SecretError> {
+    match entry.delete_credential() {
+        Ok(()) | Err(Error::NoEntry) => Ok(()),
+        Err(_) => Err(SecretError::Unavailable),
+    }
+}
+impl SecretStore for Keychain {
+    fn put(&self, id: &SecretId, v: &SecretValue) -> Result<(), SecretError> {
+        write(&self.entry(id)?, v)
+    }
+    fn get(&self, id: &SecretId) -> Result<SecretValue, SecretError> {
+        read(&self.entry(id)?)
+    }
+    fn delete(&self, id: &SecretId) -> Result<(), SecretError> {
+        delete(&self.entry(id)?)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn private_mock_entry_handles_values_missing_and_deletion() {
+        // The core mock retains values on the entry itself.
+        let backend = Keychain {
+            service: "test".into(),
+            open: || Ok(keyring_core::mock::Store::new()?),
+        };
+        let entry = backend.entry(&SecretId::new("one").unwrap()).unwrap();
+        assert_eq!(read(&entry).unwrap_err(), SecretError::Missing);
+        write(&entry, &SecretValue::new("private")).unwrap();
+        assert_eq!(read(&entry).unwrap().expose(), "private");
+        delete(&entry).unwrap();
+        delete(&entry).unwrap();
+        assert_eq!(read(&entry).unwrap_err(), SecretError::Missing);
+    }
+}

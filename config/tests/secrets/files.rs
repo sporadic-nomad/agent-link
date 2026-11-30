@@ -1,0 +1,134 @@
+//! Inspect real temporary files across the staging and deletion crash boundaries.
+use super::*;
+use std::fs;
+
+#[test]
+fn interrupted_file_publication_is_invisible_and_recovery_removes_staging_bytes() {
+    let app = App::new(true);
+    let active = app.set(MARKER);
+    let r = reference("interrupted");
+    drop(app.repo.reserve_secret(&r, app.clock.now()).unwrap());
+    let folder = app._dir.path().join("secrets");
+    let staging = folder.join("secret-interrupted.pending");
+    let final_path = folder.join(format!("secret-{}.plaintext", active.id));
+    fs::copy(&final_path, &staging).unwrap();
+    assert_eq!(app.store.read_secret(&r).unwrap_err(), SecretError::Missing);
+    assert!(app.backend.put(&r.id, &SecretValue::new("retry")).is_err());
+    app.clock.advance(600);
+    app.store.start_secret_recovery();
+    app.drain();
+    assert!(!staging.exists());
+    assert_eq!(fs::read_to_string(final_path).unwrap(), MARKER);
+    app.backend.delete(&r.id).unwrap();
+}
+#[cfg(unix)]
+#[test]
+fn plaintext_requires_private_modes_and_refuses_folder_staging_and_destination_links() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
+    let app = App::new(true);
+    let r = app.set(MARKER);
+    let root = app._dir.path().canonicalize().unwrap();
+    let folder = root.join("secrets");
+    let path = folder.join(format!("secret-{}.plaintext", r.id));
+    assert_eq!(folder.metadata().unwrap().mode() & 0o777, 0o700);
+    assert_eq!(path.metadata().unwrap().mode() & 0o777, 0o600);
+    let set_mode = |p: &std::path::Path, mode| {
+        fs::set_permissions(p, fs::Permissions::from_mode(mode)).unwrap()
+    };
+    set_mode(&path, 0o644);
+    assert_eq!(
+        app.backend.get(&r.id).unwrap_err(),
+        SecretError::Unavailable
+    );
+    set_mode(&path, 0o600);
+    set_mode(&folder, 0o755);
+    assert_eq!(
+        app.backend.get(&r.id).unwrap_err(),
+        SecretError::Unavailable
+    );
+    set_mode(&folder, 0o700);
+    let target = root.join("untouched");
+    fs::rename(&path, &target).unwrap();
+    symlink(&target, &path).unwrap();
+    assert!(app.backend.get(&r.id).is_err());
+    assert!(app.backend.delete(&r.id).is_err());
+    assert!(
+        app.backend
+            .put(&r.id, &SecretValue::new("changed"))
+            .is_err()
+    );
+    fs::remove_file(&path).unwrap();
+    let staging = folder.join(format!("secret-{}.pending", r.id));
+    symlink(&target, &staging).unwrap();
+    assert!(
+        app.backend
+            .put(&r.id, &SecretValue::new("changed"))
+            .is_err()
+    );
+    assert!(app.backend.delete(&r.id).is_err());
+    let alias = root.join("alias");
+    symlink(&folder, &alias).unwrap();
+    for folder in [alias.clone(), alias.join("."), alias.join("nested")] {
+        let backend = SecretBackendConfig::PlaintextFile { folder }.store();
+        assert!(
+            backend
+                .put(&reference("another").id, &SecretValue::new("other"))
+                .is_err()
+        );
+    }
+    assert_eq!(fs::read_to_string(target).unwrap(), MARKER);
+}
+
+#[cfg(not(all(target_os = "macos", feature = "keychain")))]
+#[test]
+fn unsupported_keychain_never_falls_back_and_ordinary_settings_save() {
+    let mut app = App::new(false);
+    let mut config = app.store.host().config().clone();
+    config.secret_backend = SecretBackendConfig::OsKeychain {
+        service: "offline-test".into(),
+    };
+    let host = Host::new(config, DriverRegistry::builtin()).unwrap();
+    app.store = SettingsStore::new(host, app.repo.clone());
+    let initial = app.repo.row();
+    assert_eq!(
+        app.change(env("API", true, json!({"op":"set","value":MARKER})))
+            .unwrap_err(),
+        MutationError::SecretStoreUnavailable
+    );
+    assert_eq!(app.repo.row(), initial);
+    app.change(json!({"type":"set_instance_display_name","instance_id":"claude","value":"Name"}))
+        .unwrap();
+    assert!(!app._dir.path().join("secrets").exists());
+}
+
+#[cfg(windows)]
+#[test]
+fn plaintext_refuses_a_directory_or_file_readable_by_everyone() {
+    let app = App::new(true);
+    let r = app.set(MARKER);
+    let folder = app._dir.path().join("secrets");
+    let file = folder.join(format!("secret-{}.plaintext", r.id));
+    let grant_read = |path: &std::path::Path| {
+        // Well-known Everyone SID is independent of the OS language.
+        assert!(
+            std::process::Command::new("icacls.exe")
+                .arg(path)
+                .args(["/grant", "*S-1-1-0:(R)"])
+                .status()
+                .unwrap()
+                .success()
+        );
+    };
+    grant_read(&file);
+    assert_eq!(
+        app.backend.get(&r.id).unwrap_err(),
+        SecretError::Unavailable
+    );
+    grant_read(&folder);
+    assert_eq!(
+        app.backend
+            .put(&reference("unused").id, &SecretValue::new(MARKER))
+            .unwrap_err(),
+        SecretError::Unavailable
+    );
+}

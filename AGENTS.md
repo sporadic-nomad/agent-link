@@ -43,8 +43,8 @@ optional display snapshots are fenced to output but are not parser checkpoints.
 The separate `agent-link-config` crate (`config/`) holds agent settings for a host's UI.
 For now, it describes each driver (`DriverRegistry`), checks the host's roles, accounts
 folder and secret store (`Host`), and loads and changes the saved settings in a repository
-that the host implements (`SettingsStore`). It starts nothing, creates only new accounts'
-folders and uses only `agent-link`'s `agent` feature. Like the core, it must stay generic: hosts supply every
+that the host implements (`SettingsStore`). It creates private account folders and manages versioned secrets. Its worker starts lazily.
+Use the repository's journal guards across engines, and call `start_secret_recovery()` at host startup. It uses only `agent-link`'s `agent` feature. Like the core, it must stay generic: hosts supply every
 role, label, folder and service name. It can't be published until an `agent-link` release
 has the APIs it uses.
 

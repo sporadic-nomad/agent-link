@@ -1,11 +1,10 @@
 //! Environment variables, drivers' own fields and secrets, and problems that were already
-//! saved. Until there's a secret store, nothing can write or remove a secret.
+//! saved.
 
 use agent_link_config::{DriverProblem, MAX_ENVIRONMENT, MAX_VALUE_BYTES};
 
 use super::*;
-
-const NO_STORE: MutationError = MutationError::SecretStoreUnavailable;
+use agent_link_config::{SecretError, SecretRef, SecretValue, SystemSecretClock};
 
 fn keep() -> Value {
     json!({ "op": "keep" })
@@ -56,6 +55,21 @@ fn with_fields(fields: Value) -> Engine {
     Engine::with(|saved| saved["instances"]["robot"]["driver_fields"] = fields)
 }
 
+/// Populate the backend for references already present in an imported fixture.
+fn seed_secrets(engine: &mut Engine, ids: &[&str]) -> Vec<SecretRef> {
+    let backend = common::secret_store::memory();
+    engine.store = engine
+        .store
+        .clone()
+        .with_secret_store(backend.clone(), Arc::new(SystemSecretClock));
+    ids.iter()
+        .map(|id| {
+            let r: SecretRef = serde_json::from_value(secret(id)["reference"].clone()).unwrap();
+            backend.put(&r.id, &SecretValue::new(PRIVATE)).unwrap();
+            r
+        })
+        .collect()
+}
 fn bad_env(problem: impl Into<ChangeProblem>) -> MutationError {
     rejected("robot", "environment", problem)
 }
@@ -271,12 +285,11 @@ fn variables_that_the_app_manages_are_refused() {
 // Secrets in variables
 
 #[test]
-fn changes_that_write_or_remove_a_secret_variable_need_a_store() {
+fn secret_variable_mutations_commit_through_the_store() {
     let entries = json!([
         entry("PLAIN", plain(PRIVATE)),
         entry("SECRET", secret("secret-1")),
     ]);
-    let engine = with_env(entries);
     for mutation in [
         // Writing a new one, and moving a plain one to the store.
         env("robot", "NEW", true, to(PRIVATE)),
@@ -290,8 +303,9 @@ fn changes_that_write_or_remove_a_secret_variable_need_a_store() {
         remove_env("SECRET"),
         json!({ "type": "reset_instance", "instance_id": "robot" }),
     ] {
-        assert_eq!(engine.refuse(mutation.clone()), NO_STORE, "{mutation}");
+        with_env(entries.clone()).change(mutation);
     }
+    let engine = with_env(entries);
     // Other changes still work.
     engine.change(rename("robot", "Name"));
     engine.change(env("robot", "PLAIN", false, to("other")));
@@ -324,24 +338,31 @@ fn a_kept_secret_stays_the_same_and_never_becomes_plain() {
 fn a_secret_that_is_still_used_elsewhere_is_not_removed() {
     // One is used by an MCP server, one by an unknown driver, and one by another instance.
     let shared = [("A", "files-key"), ("B", "gone-key"), ("C", "account-key")];
-    let engine = Engine::with(|saved| {
+    let mut engine = Engine::with(|saved| {
         let entries = shared.map(|(name, id)| entry(name, secret(id)));
         saved["instances"]["robot"]["environment"] = json!(entries);
         let account = json!([entry("KEY", secret("account-key"))]);
         saved["instances"][ACCOUNT]["environment"] = account;
     });
+    let references = seed_secrets(&mut engine, &shared.map(|(_, id)| id));
     for (name, _) in shared {
         engine.change(remove_env(name));
     }
+    for r in references {
+        assert_eq!(engine.store.read_secret(&r).unwrap().expose(), PRIVATE);
+    }
+    assert!(engine.repository.journal_rows().is_empty());
     // The same ID in another store is another secret.
     let mut other_store = secret("files-key");
     other_store["reference"]["backend"] = json!("plaintext_file");
+    let retired: SecretRef = serde_json::from_value(other_store["reference"].clone()).unwrap();
     let engine = with_env(json!([entry("A", other_store)]));
-    assert_eq!(engine.refuse(remove_env("A")), NO_STORE);
+    engine.change(remove_env("A"));
+    assert_eq!(engine.repository.journal_rows(), vec![retired]);
 }
 
 #[test]
-fn removing_an_account_with_a_secret_needs_a_store() {
+fn removing_an_account_retires_secrets_including_unknown_fields() {
     for (place, saved) in [
         ("environment", json!([entry("KEY", secret("secret-1"))])),
         ("driver_fields", json!({ "token": secret("secret-1") })),
@@ -350,11 +371,17 @@ fn removing_an_account_with_a_secret_needs_a_store() {
     ] {
         // Even if this version doesn't know the driver.
         for account in [ACCOUNT, "gone_fedcba9876543210"] {
-            let engine = Engine::with(|document| {
+            let mut engine = Engine::with(|document| {
                 document["instances"][account][place] = saved.clone();
             });
             let remove = json!({ "type": "remove_instance", "instance_id": account });
-            assert_eq!(engine.refuse(remove), NO_STORE, "{account}");
+            let references = seed_secrets(&mut engine, &["secret-1"]);
+            engine.change(remove);
+            assert_eq!(
+                engine.store.read_secret(&references[0]).unwrap_err(),
+                SecretError::Missing
+            );
+            assert!(engine.repository.journal_rows().is_empty());
         }
     }
 }
@@ -437,11 +464,14 @@ fn only_the_drivers_own_fields_can_change() {
 }
 
 #[test]
-fn changes_that_write_or_remove_a_secret_field_need_a_store() {
+fn secret_driver_fields_are_written_kept_replaced_and_cleared() {
     let engine = Engine::new();
     for (instance, key) in [("robot", "token"), ("cursor", "api_key")] {
-        let error = engine.refuse(field(instance, key, to(PRIVATE)));
-        assert_eq!(error, NO_STORE, "{instance}");
+        engine.change(field(instance, key, to(PRIVATE)));
+        let saved = engine.instance(instance);
+        assert!(!saved.to_string().contains(PRIVATE));
+        let r = serde_json::from_value(saved["driver_fields"][key]["reference"].clone()).unwrap();
+        assert_eq!(engine.store.read_secret(&r).unwrap().expose(), PRIVATE);
     }
 
     let engine = with_fields(json!({ "token": secret("secret-1") }));
@@ -450,7 +480,13 @@ fn changes_that_write_or_remove_a_secret_field_need_a_store() {
         clear_field("robot", "token"),
         json!({ "type": "reset_instance", "instance_id": "robot" }),
     ] {
-        assert_eq!(engine.refuse(mutation.clone()), NO_STORE, "{mutation}");
+        let mut engine = with_fields(json!({ "token": secret("secret-1") }));
+        let references = seed_secrets(&mut engine, &["secret-1"]);
+        engine.change(mutation);
+        assert_eq!(
+            engine.store.read_secret(&references[0]).unwrap_err(),
+            SecretError::Missing
+        );
     }
     engine.change(field("robot", "token", keep()));
     let saved = engine.instance("robot");
@@ -463,7 +499,7 @@ fn a_plain_value_in_a_secret_field_can_be_cleared_or_moved() {
     engine.change(rename("robot", "Name"));
     // Both of these would put it in the store, and neither keeps it as it is.
     for value in [keep(), to("other")] {
-        assert_eq!(engine.refuse(field("robot", "token", value)), NO_STORE);
+        with_fields(json!({ "token": plain(PRIVATE) })).change(field("robot", "token", value));
     }
     engine.change(clear_field("robot", "token"));
     assert_eq!(engine.instance("robot")["driver_fields"], json!({}));
@@ -483,8 +519,8 @@ fn a_secret_in_an_ordinary_field_cannot_be_kept_as_plain() {
     let expected = rejected("robot", "driver_fields", ChangeProblem::SecretNeedsValue);
     assert_eq!(error, expected);
     // These would remove the secret.
-    assert_eq!(engine.refuse(field("robot", "note", to("text"))), NO_STORE);
-    assert_eq!(engine.refuse(clear_field("robot", "note")), NO_STORE);
+    engine.change(field("robot", "note", to("text")));
+    with_fields(json!({ "note": secret("secret-1") })).change(clear_field("robot", "note"));
 }
 
 // Problems that were already saved

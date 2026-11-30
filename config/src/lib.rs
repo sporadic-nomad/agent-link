@@ -1,8 +1,7 @@
 //! Agent settings for applications built on [`agent_link`].
 //!
 //! For now, this crate describes agents, checks the host's configuration, and loads and
-//! changes the saved settings. It can't keep secrets or launch anything yet, and it starts
-//! no processes.
+//! changes the saved settings. It stores versioned secrets and starts no processes.
 //!
 //! - [`DriverRegistry`] describes each agent: what it supports on each [`Transport`], how to
 //!   sign in, whether extra accounts are possible, and its own form fields
@@ -22,9 +21,14 @@
 //!   breaks one.
 //! - [`SettingsStore::mutate`] makes one [change](SettingsMutation) and saves it, unless
 //!   another engine has changed the settings since the user saw them. **A change checks
-//!   only what it changes**, so saved problems can be fixed one at a time. Until there's a
-//!   secret store, it can't write or remove a secret. It creates the folder of each new
+//!   only what it changes**, so saved problems can be fixed one at a time.
+//!   It creates the folder of each new
 //!   account just before the save, and keeps it even if the save fails.
+//! - Secret changes reserve a fresh ID, write through the serialized [`SecretStore`]
+//!   worker, then commit the reference and journal together. Call
+//!   [`SettingsStore::start_secret_recovery`] at host startup to reclaim crash leftovers.
+//!   The optional `keychain` feature enables macOS Keychain. Plaintext requires an
+//!   explicitly configured directory.
 //! - [`account_decision`] decides which CLI versions allow extra accounts. **Use it for
 //!   every later action too**, because a new version can have a known problem. It never
 //!   blocks main accounts, finding the program or checking its version.
@@ -82,6 +86,8 @@ mod id;
 mod instance;
 mod mutation;
 mod repository;
+mod secret_worker;
+mod secrets;
 mod settings;
 mod store;
 
@@ -108,9 +114,13 @@ pub use mutation::{
     SettingsMutation, ValueChange,
 };
 pub use repository::{
-    CommitOutcome, RepositoryError, SettingsCommit, SettingsRepository, StoredSettings,
+    CleanupClaim, CleanupScope, CommitOutcome, RepositoryError, ReserveError, SettingsCommit,
+    SettingsRepository, StoredSettings,
 };
 pub use settings::{AgentSettings, McpServerConfig, McpTransport, SCHEMA_VERSION};
 pub use store::{
     LoadError, LoadedSettings, LockReason, LockedSettings, SettingsStore, UpgradeStep,
 };
+
+pub use secret_worker::{SecretClock, SystemSecretClock};
+pub use secrets::{SecretError, SecretStore, SecretValue};

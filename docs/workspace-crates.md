@@ -12,7 +12,7 @@ They are excluded from the published `agent-link` package on crates.io and do no
 
 ## `agent-link-config` (`config/`)
 
-Agent settings for a host application. For now, it describes agents, checks the host's configuration, and loads and changes the saved settings. It can't keep secrets or launch anything yet, and it starts no processes.
+Agent settings for a host application. For now, it describes agents, checks the host's configuration, and loads and changes the saved settings. It stores versioned secrets and starts no processes.
 
 ```toml
 [dependencies]
@@ -81,7 +81,7 @@ All settings are one JSON document (`AgentSettings`) in one row, next to its rev
 - **Nothing is lost.** Settings for unknown drivers and fields are kept, and `AgentInstanceConfig::driver` returns `None` for an unknown driver, so that instance is unavailable. A document is locked if saving it would change it, for example because a key is repeated or a field is missing or unknown. Only fields in `driver_fields` can be unknown. Numbers are kept as 64-bit integers or floats, so others are rounded.
 - **A newly registered driver** gets its built-in instance when the settings are loaded, and `LoadedSettings::Ready` lists it in `added`. `SettingsStore::json_to_save` checks a change and returns the text to save. It leaves out each added instance until it changes or a saved role uses it. So new drivers can't put other changes over a limit, and a full document still loads. **Never save any other text.**
 - **Roles:** use `AgentSettings::instance_for`. It returns the assigned instance or the host's default. A role that follows another one uses its current instance. Saved roles that the host doesn't have are kept.
-- **Secrets:** a `StoredValue` is either a plain value or a `SecretRef`, so a secret entry has no place for its value. Each reference has the secret's ID and its store. Nothing reads or writes secrets yet.
+- **Secrets:** a `StoredValue` is either a plain value or a `SecretRef`, so a secret entry has no place for its value. Each reference has the secret's ID and its store.
 - **MCP servers** can be in the document, but nothing uses them yet. Only the document's own rules apply to them, not `agent-link`'s limits.
 
 `AgentSettings::check` has the rules for the whole document, and every load, upgrade and save uses them. The limits include their exact value:
@@ -131,7 +131,7 @@ All settings are one JSON document (`AgentSettings`) in one row, next to its rev
 | Variables | `set_instance_env { instance_id, name, new_name?, secret, value }` and `remove_instance_env { instance_id, name }` |
 | Driver fields | `set_instance_driver_field { instance_id, key, value }` and `clear_instance_driver_field { instance_id, key }`. The driver decides whether a field is secret |
 
-For variables and driver fields, `value` is `{ "op": "keep" }` or `{ "op": "set", "value": ... }`. `keep` needs a saved value. It can make a plain value secret, but never the other way. **There's no secret store yet, so a change that would write or remove a secret returns `SecretStoreUnavailable`.** Keeping or renaming a secret works, and so do changes that don't touch secrets. MCP servers can't be changed yet.
+For variables and driver fields, `value` is `{ "op": "keep" }` or `{ "op": "set", "value": ... }`. `keep` needs a saved value. It can make a plain value secret, but never the other way. Keeping or renaming a secret preserves its reference. Each replacement gets a fresh ID. MCP servers can't be changed yet.
 
 **The context holds what the host finds out first**, because a change never starts a process or reads the app's environment. `MutationContext::new` takes the home folder and a way to read inherited variables. Add `with_cli_version` for a new account, and `with_model_efforts` for a model or effort. **The version must be the driver's default program's**, because that's what the new account uses. The efforts must come from the changed instance's own model list.
 
@@ -147,6 +147,17 @@ For variables and driver fields, `value` is `{ "op": "keep" }` or `{ "op": "set"
 - **Shared config folders:** no other instance of the same driver can use the same real folder, even one that's off. **A folder can have more than one real path**, which `canonicalize` doesn't change. Examples are a bind mount on Linux, and `/Users` and `/System/Volumes/Data/Users` on macOS. So on Unix, two paths are also the same if their nearest existing parts have the same device and inode, and the rest of each path is the same. Other platforms compare only the real paths. **This has been tested with real folders only on macOS.** A built-in instance without one uses its default: the folder in its inherited variable, or else the driver's default folder. A `~` in that variable counts as the home folder, because some agents expand it. If neither folder is known, it isn't compared. **A login shell's startup files can still set another folder, which isn't known here.** Broken links are followed too, because the folder could come back, such as when a disk is mounted. This also applies to resets, but resetting an instance that has no saved folder doesn't change its folder, so it isn't compared. A reset restores an extra account's own folder, even if it's missing, or the agent's default for a built-in instance. **These checks can become outdated, so check the folder again before each launch.**
 
 **If a save's result is unknown, it's never sent again.** The row is read once more, following the rules for unknown saves [above](#saved-settings). If that doesn't show what happened, the result is `UnknownResult`. Load the settings and let the user decide. After any other error, the change wasn't saved and never will be.
+
+### Decision: versioned secrets
+
+Replacing a credential in place could break the saved settings if the next document commit fails. Each replacement therefore gets 128 random bits in a fresh ID, even when the value is identical. Settings and journal rows carry only references. A reference records its backend. `SettingsStore::read_secret` reports `WrongBackend` with that backend when the operator changes stores.
+
+- Implement the secret operations on `SettingsRepository` before accepting secret mutations. `reserve_secret` inserts a pending ID and returns a guard that excludes cleanup across engines. A lost insertion result prevents the backend write. Release the guard when that write returns, including after a caller timeout. Use ownership that the OS releases on process exit. Never hold a database transaction or settings mutex across a credential call.
+- `commit_secrets` checks the expected revision and every new pending ID, consumes the reservations, saves the new document and marks retired references deleting in one transaction. `CommitOutcome::Unknown` triggers a reload. The request is never replayed.
+- Share one `SettingsStore` or its clones per settings service. Its worker serializes backend calls and admits up to 32 concurrent requests. A caller times out after 30 seconds. The worker retains ownership of a slow call until it actually returns.
+- Successful saves schedule deletion of their retired versions. Failed saves schedule cleanup of their own reservations. Call `start_secret_recovery()` once at startup for a sweep and further sweeps after saves, at most once per minute. Recovery can take over pending rows at ten minutes and retry deleting rows. The repository claims rows exclusively at a checked revision. Cleanup reloads the document before deletion and leaves uncertain, referenced or unavailable entries for retry.
+- Enable the config crate's optional `keychain` feature for macOS Keychain. A host may select the explicitly unencrypted plaintext backend on any supported platform. It stages each value in the configured private folder, syncs and renames it. Journal cleanup removes interrupted staging files too. Use a host-controlled path without symbolic links. Unix requires mode `0700` on the folder and `0600` on files. Windows creates and checks owner-only DACLs and rejects reparse points. Unsupported Keychain builds report an unavailable store and continue to accept ordinary settings changes.
+
 
 ### Extra Accounts
 

@@ -194,9 +194,10 @@ format. Versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   makes one change from JSON, and saves it only if the revision hasn't changed. It creates
   a private folder for each new account, and keeps it even if the save fails. On Unix, it
   refuses an accounts folder that other users can change, or replace through its path.
-  `account_decision` decides which CLI versions allow extra accounts. The crate can't keep
-  secrets or launch anything yet, and MCP is off, so changes that write or remove a secret
-  fail. **It can't be published until an `agent-link` release has the APIs it uses.**
+  `account_decision` decides which CLI versions allow extra accounts. Versioned secrets use
+  macOS Keychain with the optional `keychain` feature or an explicitly configured
+  private plaintext directory. The repository journal supports crash recovery, timed-out
+  writes and cleanup of retired versions. **It can't be published until an `agent-link` release has the APIs it uses.**
   [Guide](docs/workspace-crates.md#agent-link-config-config)
 - `AgentProfile::default_config_dir` gives the config folder that the CLI uses if
   `config_dir_env` isn't set, as a path in the home folder. Claude, Codex and Pi have one,

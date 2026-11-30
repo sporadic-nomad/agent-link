@@ -39,6 +39,7 @@ def main():
         run(*command, "--", "-D", "warnings")
     # On its own, so it can't rely on `agent-link` features that other packages turn on.
     run("cargo", "clippy", "--locked", "-p", "agent-link-config", "--all-targets", "--no-default-features", "--", "-D", "warnings")
+    run("cargo", "clippy", "--locked", "-p", "agent-link-config", "--all-targets", "--features", "keychain", "--", "-D", "warnings")
     run("cargo", "package", "--locked", "--list", "--allow-dirty", "-p", "agent-link-config")
     run("cargo", "clippy", "--locked", "-p", "agent-link-supervisor", "--lib", "--no-default-features", "--", "-D", "warnings")
     run("cargo", "clippy", "--locked", "-p", "agent-link-supervisor", "--lib", "--no-default-features", "--features", "codex", "--", "-D", "warnings")
@@ -52,6 +53,7 @@ def main():
     run("cargo", "doc", "--locked", "-p", "agent-link", "--no-deps", "--no-default-features", "--features", "turns", env=env)
     run("cargo", "doc", "--locked", "--workspace", "--no-deps", "--all-features", env=env)
     if not args.skip_tests:
+        run("cargo", "test", "--locked", "-p", "agent-link-config", "--no-default-features", "--test", "secrets", "--", "--test-threads=1")
         run_tests()
 
 

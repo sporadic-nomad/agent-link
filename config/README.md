@@ -3,7 +3,7 @@
 Agent settings for applications built on
 [`agent-link`](https://github.com/sporadic-nomad/agent-link). **For now, this crate
 describes agents, checks the host's configuration, and loads and changes the saved
-settings.** It can't keep secrets or launch anything yet, and it starts no processes.
+settings and their versioned secrets.** It starts no processes.
 
 - **`DriverRegistry`** describes the six built-in agents and any that the host adds: what
   each one supports in app sessions and terminals, how to sign in, whether extra accounts
@@ -17,7 +17,10 @@ settings.** It can't keep secrets or launch anything yet, and it starts no proce
   locked and never replaced.
 - **`SettingsStore::mutate`** makes one change, given as JSON, and saves it only if the
   settings haven't changed in the meantime. It also creates the private folder of each new
-  account. Until there's a secret store, it can't write or remove a secret.
+  account. Secret changes use the repository journal and the host's chosen backend.
+  Enable the optional `keychain` feature for macOS Keychain. A plaintext store requires
+  an explicitly configured private directory. Call `start_secret_recovery()` at startup
+  to reclaim versions left by interrupted saves.
 - **`account_decision`** decides which CLI versions allow extra accounts, using the
   profile's test results. It never affects main accounts.
 

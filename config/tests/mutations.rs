@@ -116,6 +116,13 @@ fn host(accounts_root: &Path, drivers: DriverRegistry) -> Host {
     Host::new(config, drivers).unwrap()
 }
 
+fn test_store(host: Host, repository: Arc<MemoryRepository>) -> SettingsStore {
+    SettingsStore::new(host, repository).with_secret_store(
+        common::secret_store::memory(),
+        Arc::new(agent_link_config::SystemSecretClock),
+    )
+}
+
 fn new_instance(driver: &str) -> Value {
     serde_json::to_value(AgentInstanceConfig::new(driver)).unwrap()
 }
@@ -213,7 +220,7 @@ impl Engine {
         let drivers = drivers();
         let context = MutationContext::new(&drivers, Some(home), |_| None).with_cli_version(PASSED);
         let host = host(&folder.join("accounts"), drivers);
-        let store = SettingsStore::new(host, repository.clone());
+        let store = test_store(host, repository.clone());
         let engine = Self {
             _temp: None,
             folder: folder.to_owned(),
@@ -256,7 +263,7 @@ impl Engine {
         Self {
             _temp: None,
             folder: self.folder.clone(),
-            store: SettingsStore::new(host, repository.clone()),
+            store: test_store(host, repository.clone()),
             repository,
             context,
         }
@@ -266,7 +273,7 @@ impl Engine {
     #[cfg(unix)]
     fn set_root(&mut self, root: &str) {
         let host = host(Path::new(root), drivers());
-        self.store = SettingsStore::new(host, self.repository.clone());
+        self.store = test_store(host, self.repository.clone());
     }
 
     /// Changes the saved document, as an earlier save. It must still load.
@@ -737,6 +744,8 @@ fn a_request_cannot_be_copied_or_saved() {
     assert_not_impl!(MutationRequest: serde::Serialize);
     assert_not_impl!(SettingsMutation: Clone);
     assert_not_impl!(SettingsMutation: serde::Serialize);
+    assert_not_impl!(agent_link_config::SecretValue: Clone);
+    assert_not_impl!(agent_link_config::SecretValue: serde::Serialize);
     assert_not_impl!(ValueChange: Clone);
     assert_not_impl!(ValueChange: serde::Serialize);
 }

@@ -114,6 +114,10 @@ gate; its bounded fanout unit tests and serial native PTY fence test require no 
 
 The `tools` feature adds optional `tempfile` (3.10+ for permission-aware directory
 creation), `serde_json` and `url` (HTTP endpoint syntax validation) dependencies.
+For config secret changes, run the `secrets` test target with both `--all-features` and
+`--no-default-features`. The macOS Rust 1.85 CI job checks both Keychain feature states.
+Use the mock Keychain entry or temporary plaintext folder for tests.
+
 Keep the URL parser's transitive dependencies compatible with Rust 1.85 when updating
 the lockfile. Its launch tests are offline:
 

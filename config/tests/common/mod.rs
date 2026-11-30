@@ -3,6 +3,7 @@
 #![allow(dead_code, reason = "each test target uses only some of these helpers")]
 
 pub mod repository;
+pub mod secret_store;
 
 use std::path::Path;
 use std::sync::Arc;

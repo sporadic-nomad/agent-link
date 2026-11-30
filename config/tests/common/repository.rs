@@ -3,9 +3,12 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard};
 
+use agent_link_config::ReserveError;
 use agent_link_config::{
-    CommitOutcome, RepositoryError, SettingsCommit, SettingsRepository, StoredSettings,
+    CleanupClaim, CleanupScope, CommitOutcome, RepositoryError, SecretBackendKind, SecretRef,
+    SettingsCommit, SettingsRepository, StoredSettings,
 };
+use std::time::SystemTime;
 
 /// What goes wrong with one write.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -18,12 +21,30 @@ pub enum Fault {
     UnknownSaved,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JournalFault {
+    ReserveUnknown,
+    ClaimUnknown,
+    FinishUnknown,
+    Reserve,
+    Claim,
+    Finish,
+}
+
 type Hook = Box<dyn FnOnce() + Send>;
 
+struct JournalRow {
+    deleting: bool,
+    created: SystemTime,
+    owner: std::sync::Weak<()>,
+}
 #[derive(Default)]
 struct State {
     row: Option<StoredSettings>,
     loads: usize,
+    journal: BTreeMap<SecretRef, JournalRow>,
+    journal_faults: VecDeque<JournalFault>,
+    sweeps: usize,
     /// Every write tried, as the revision it expects (`None` for the first) and its JSON.
     writes: Vec<(Option<u64>, String)>,
     /// What each of the next loads returns instead of the row. `None` means the row.
@@ -66,6 +87,15 @@ impl MemoryRepository {
         row.map(|row| (row.revision, row.json))
     }
 
+    pub fn journal_rows(&self) -> Vec<SecretRef> {
+        self.state().journal.keys().cloned().collect()
+    }
+    pub fn next_journal_fault(&self, fault: JournalFault) {
+        self.state().journal_faults.push_back(fault);
+    }
+    pub fn sweeps(&self) -> usize {
+        self.state().sweeps
+    }
     pub fn loads(&self) -> usize {
         self.state().loads
     }
@@ -100,7 +130,13 @@ impl MemoryRepository {
         self.0.lock().unwrap()
     }
 
-    fn write(&self, expected: Option<u64>, json: &str) -> Result<CommitOutcome, RepositoryError> {
+    fn write(
+        &self,
+        expected: Option<u64>,
+        json: &str,
+        introduced: &[SecretRef],
+        retired: &[SecretRef],
+    ) -> Result<CommitOutcome, RepositoryError> {
         // Hooks use this repository too, so nothing can be locked here.
         let hook = self.state().hooks.pop_front();
         if let Some(hook) = hook {
@@ -116,6 +152,25 @@ impl MemoryRepository {
         }
         if state.row.as_ref().map(|row| row.revision) != expected {
             return Ok(CommitOutcome::Conflict);
+        }
+        if introduced
+            .iter()
+            .any(|r| !state.journal.get(r).is_some_and(|row| !row.deleting))
+        {
+            return Ok(CommitOutcome::Conflict);
+        }
+        for r in introduced {
+            state.journal.remove(r);
+        }
+        for r in retired {
+            state.journal.insert(
+                r.clone(),
+                JournalRow {
+                    deleting: true,
+                    created: SystemTime::UNIX_EPOCH,
+                    owner: Default::default(),
+                },
+            );
         }
         state.row = Some(StoredSettings {
             revision: expected.map_or(1, |revision| revision + 1),
@@ -148,12 +203,103 @@ impl SettingsRepository for MemoryRepository {
     }
 
     fn initialize(&self, json: &str) -> Result<CommitOutcome, RepositoryError> {
-        self.write(None, json)
+        self.write(None, json, &[], &[])
     }
 
     fn commit(&self, commit: SettingsCommit<'_>) -> Result<CommitOutcome, RepositoryError> {
         let shown = format!("{commit:?}");
         assert!(shown.contains("expected_revision") && !shown.contains("schema_version"));
-        self.write(Some(commit.expected_revision), commit.json)
+        self.write(Some(commit.expected_revision), commit.json, &[], &[])
+    }
+    fn reserve_secret(
+        &self,
+        r: &SecretRef,
+        now: SystemTime,
+    ) -> Result<Box<dyn Send>, ReserveError> {
+        let mut state = self.state();
+        state.fail_at(JournalFault::Reserve)?;
+        if state.journal.contains_key(r) {
+            return Err(RepositoryError::Unavailable.into());
+        }
+        let guard = Arc::new(());
+        state.journal.insert(
+            r.clone(),
+            JournalRow {
+                created: now,
+                deleting: false,
+                owner: Arc::downgrade(&guard),
+            },
+        );
+        if state.fail_at(JournalFault::ReserveUnknown).is_err() {
+            return Err(ReserveError::Unknown);
+        }
+        Ok(Box::new(guard))
+    }
+    fn commit_secrets(
+        &self,
+        commit: SettingsCommit<'_>,
+        introduced: &[SecretRef],
+        retired: &[SecretRef],
+    ) -> Result<CommitOutcome, RepositoryError> {
+        self.write(
+            Some(commit.expected_revision),
+            commit.json,
+            introduced,
+            retired,
+        )
+    }
+    fn claim_secret_cleanup(
+        &self,
+        revision: u64,
+        backend: SecretBackendKind,
+        scope: &CleanupScope,
+    ) -> Result<Vec<CleanupClaim>, RepositoryError> {
+        let mut state = self.state();
+        state.fail_at(JournalFault::Claim)?;
+        if state.row.as_ref().map(|r| r.revision) != Some(revision) {
+            return Ok(vec![]);
+        }
+        if matches!(scope, CleanupScope::Recovery { .. }) {
+            state.sweeps += 1;
+        }
+        let mut claims = vec![];
+        for (r, row) in &mut state.journal {
+            if r.backend != backend || row.owner.upgrade().is_some() {
+                continue;
+            }
+            let eligible = match scope {
+                CleanupScope::Reservations(ids) => ids.contains(r),
+                CleanupScope::Retired(ids) => row.deleting && ids.contains(r),
+                CleanupScope::Recovery { pending_through } => {
+                    row.deleting || pending_through.is_some_and(|limit| row.created <= limit)
+                }
+            };
+            if eligible {
+                row.deleting = true;
+                let guard = Arc::new(());
+                row.owner = Arc::downgrade(&guard);
+                claims.push(CleanupClaim::new(r.clone(), Box::new(guard)));
+            }
+        }
+        state.fail_at(JournalFault::ClaimUnknown)?;
+        Ok(claims)
+    }
+    fn finish_secret_cleanup(&self, claim: &CleanupClaim) -> Result<(), RepositoryError> {
+        let mut state = self.state();
+        state.fail_at(JournalFault::Finish)?;
+        let row = state.journal.get(claim.reference()).unwrap();
+        assert!(row.deleting && row.owner.upgrade().is_some());
+        state.journal.remove(claim.reference());
+        state.fail_at(JournalFault::FinishUnknown)
+    }
+}
+impl State {
+    fn fail_at(&mut self, step: JournalFault) -> Result<(), RepositoryError> {
+        if self.journal_faults.front() == Some(&step) {
+            self.journal_faults.pop_front();
+            Err(RepositoryError::Unavailable)
+        } else {
+            Ok(())
+        }
     }
 }

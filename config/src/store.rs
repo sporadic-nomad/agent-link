@@ -38,7 +38,9 @@ pub(crate) const fn current_version(upgrades: &[UpgradeStep]) -> u32 {
 const MAX_SAVES: usize = 3;
 
 /// One host's saved settings. Several engines can share a repository.
+#[derive(Clone)]
 pub struct SettingsStore {
+    pub(crate) worker: Arc<crate::secret_worker::Worker>,
     host: Host,
     pub(crate) repository: Arc<dyn SettingsRepository>,
     upgrades: Vec<UpgradeStep>,
@@ -127,7 +129,12 @@ impl SettingsStore {
     /// The settings in `repository`, checked against the host's drivers. This doesn't read
     /// anything yet.
     pub fn new(host: Host, repository: Arc<dyn SettingsRepository>) -> Self {
+        let worker = crate::secret_worker::Worker::new(
+            host.config().secret_backend.store(),
+            Arc::new(crate::SystemSecretClock),
+        );
         Self {
+            worker: Arc::new(worker),
             host,
             repository,
             upgrades: UPGRADES.to_vec(),

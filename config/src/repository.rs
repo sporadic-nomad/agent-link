@@ -1,6 +1,7 @@
 //! Where the host keeps the saved document. This crate never opens a database itself.
 
-use std::fmt;
+use crate::{SecretBackendKind, SecretRef};
+use std::{fmt, time::SystemTime};
 
 /// One row that holds the settings document, which several engines can share.
 ///
@@ -28,6 +29,47 @@ pub trait SettingsRepository: Send + Sync {
     /// revision, or there's no row, this changes nothing and returns
     /// [`Conflict`](CommitOutcome::Conflict).
     fn commit(&self, commit: SettingsCommit<'_>) -> Result<CommitOutcome, RepositoryError>;
+    /// Atomically inserts a fresh pending row for this ID. Report a lost insertion result as [`ReserveError::Unknown`].
+    /// The guard excludes cleanup by *all* engines until the backend write has stopped.
+    /// Process exit releases it. Never return an open database transaction or settings lock.
+    fn reserve_secret(
+        &self,
+        _reference: &SecretRef,
+        _now: SystemTime,
+    ) -> Result<Box<dyn Send>, ReserveError> {
+        Err(RepositoryError::Unavailable.into())
+    }
+
+    /// In one transaction check the revision and all introduced pending IDs, write the
+    /// document, consume those IDs and mark the retired references deleting. A missing or
+    /// claimed reservation is a conflict. An ambiguous transaction returns Unknown.
+    /// Legacy hosts can still commit ordinary changes through `commit`.
+    fn commit_secrets(
+        &self,
+        _commit: SettingsCommit<'_>,
+        _introduced: &[SecretRef],
+        _retired: &[SecretRef],
+    ) -> Result<CommitOutcome, RepositoryError> {
+        Err(RepositoryError::Unavailable)
+    }
+
+    /// At the checked revision, claim only eligible rows in the selected backend, skipping
+    /// active writes and existing owners. Transition them to deleting before returning.
+    /// A claim guard provides exclusive ownership across engines, independent of any DB
+    /// transaction. Dropping it or a crash leaves unfinished deleting rows retryable.
+    fn claim_secret_cleanup(
+        &self,
+        _revision: u64,
+        _backend: SecretBackendKind,
+        _scope: &CleanupScope,
+    ) -> Result<Vec<CleanupClaim>, RepositoryError> {
+        Ok(Vec::new())
+    }
+
+    /// Remove only this owner's deleting row after successful, idempotent backend deletion.
+    fn finish_secret_cleanup(&self, _claim: &CleanupClaim) -> Result<(), RepositoryError> {
+        Err(RepositoryError::Unavailable)
+    }
 }
 
 /// The saved row. `Debug` hides the JSON.
@@ -111,4 +153,48 @@ pub enum RepositoryError {
     /// The store doesn't work, for example because the database can't be opened.
     #[error("the agent settings store isn't available")]
     Unavailable,
+}
+
+/// Which journal rows a cleanup may claim. All three scopes exclude active operations.
+#[derive(Debug)]
+pub enum CleanupScope {
+    /// Only these fresh IDs of an unsuccessful request. No minimum age.
+    Reservations(Vec<SecretRef>),
+    /// Only these replaced IDs already marked deleting. No minimum age.
+    Retired(Vec<SecretRef>),
+    /// All deleting rows and pending rows created on or before the cutoff.
+    Recovery {
+        /// Absent when the cutoff precedes the Unix epoch.
+        pending_through: Option<SystemTime>,
+    },
+}
+
+/// A durable deleting row and its transient exclusive ownership.
+pub struct CleanupClaim {
+    reference: SecretRef,
+    _owner: Box<dyn Send>,
+}
+impl CleanupClaim {
+    /// Wraps a repository-specific guard which releases ownership on drop.
+    pub fn new(reference: SecretRef, owner: Box<dyn Send>) -> Self {
+        Self {
+            reference,
+            _owner: owner,
+        }
+    }
+    /// The only backend entry this claim authorizes deleting.
+    pub fn reference(&self) -> &SecretRef {
+        &self.reference
+    }
+}
+
+/// Outcome of an unsuccessful reservation. An uncertain insertion never authorizes a write.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum ReserveError {
+    /// Nothing was inserted, including on an ID collision.
+    #[error(transparent)]
+    Failed(#[from] RepositoryError),
+    /// The caller lost the result of inserting its freshly generated ID.
+    #[error("the secret reservation result is unknown")]
+    Unknown,
 }

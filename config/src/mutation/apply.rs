@@ -23,6 +23,7 @@ use crate::host::Host;
 use crate::id::{InstanceId, RoleId};
 use crate::instance::{AgentInstanceConfig, NamedValue, StoredValue};
 use crate::settings::AgentSettings;
+use crate::{SecretBackendKind, SecretRef, SecretValue};
 
 type Result<T = (), E = MutationError> = std::result::Result<T, E>;
 
@@ -32,6 +33,7 @@ pub(super) struct Change<'a> {
     pub context: &'a MutationContext,
     pub account_ids: fn() -> Option<u64>,
     pub settings: AgentSettings,
+    pub write: Option<SecretWrite>,
     /// A new account, whose folder doesn't exist yet.
     pub created_instance: Option<InstanceId>,
     pub kept_folders: Vec<String>,
@@ -415,6 +417,7 @@ impl<'a> Change<'a> {
         secret: bool,
         value: ValueChange,
     ) -> Result {
+        let backend = self.host.config().secret_backend.kind();
         let field = "environment";
         let drivers = self.host.drivers();
         let (_, instance) = self.instance(id)?;
@@ -442,17 +445,19 @@ impl<'a> Change<'a> {
 
         let check =
             |value: &Value| check_text_json(value).map_err(|problem| invalid(id, field, problem));
-        let value = new_value(old, value, secret, check)?;
+        let (value, write) = new_value(old, value, secret, backend, check)?;
         let value = value.ok_or_else(|| rejected(id, field, ChangeProblem::SecretNeedsValue))?;
         let entry = NamedValue::new(name, value);
         match found {
             Some(found) => instance.environment[found] = entry,
             None => instance.environment.push(entry),
         }
+        self.write = write;
         Ok(())
     }
 
     fn set_field(&mut self, id: &InstanceId, key: String, value: ValueChange) -> Result {
+        let backend = self.host.config().secret_backend.kind();
         let name = "driver_fields";
         let drivers = self.host.drivers();
         let (driver, instance) = self.instance(id)?;
@@ -472,10 +477,11 @@ impl<'a> Change<'a> {
             }
             Ok(())
         };
-        let value = new_value(old, value, field.secret, check)?;
+        let (value, write) = new_value(old, value, field.secret, backend, check)?;
         let value = value.ok_or_else(|| rejected(id, name, ChangeProblem::SecretNeedsValue))?;
         instance.driver_fields.insert(key.clone(), value);
         let checked = instance.check_field(&key, drivers);
+        self.write = write;
         checked.map_err(|problem| rejected(id, name, problem))
     }
 }
@@ -487,27 +493,43 @@ fn find_variable(variables: &[NamedValue], name: &str) -> Option<usize> {
     variables.position(|variable| variable_key(&variable.name) == key)
 }
 
-/// The value to save, or `None` if a secret would become plain without a new value. `check`
-/// sees every value that would be plain, or would go to the store.
-///
-/// **There's no store yet**, so a value that would go there is an error. Removing a secret
-/// is found later, by comparing the whole documents.
+/// Sensitive material held only during preparation and the backend write.
+pub(super) struct SecretWrite {
+    pub reference: SecretRef,
+    pub value: SecretValue,
+}
+
+/// Prepare the reference in memory so the whole document can be checked before I/O.
 fn new_value(
     old: Option<StoredValue>,
     change: ValueChange,
     secret: bool,
+    backend: SecretBackendKind,
     check: impl Fn(&Value) -> Result,
-) -> Result<Option<StoredValue>> {
+) -> Result<(Option<StoredValue>, Option<SecretWrite>)> {
     let value = match (change, old) {
-        (ValueChange::Set { value }, _) => value,
-        (ValueChange::Keep {}, Some(StoredValue::Plain { value })) => value,
-        (ValueChange::Keep {}, kept) => return Ok(kept.filter(|_| secret)),
+        (ValueChange::Set { value }, _)
+        | (ValueChange::Keep {}, Some(StoredValue::Plain { value })) => value,
+        (ValueChange::Keep {}, kept) => return Ok((kept.filter(|_| secret), None)),
     };
     check(&value)?;
-    if secret {
-        return Err(MutationError::SecretStoreUnavailable);
+    if !secret {
+        return Ok((Some(StoredValue::Plain { value }), None));
     }
-    Ok(Some(StoredValue::Plain { value }))
+    let Value::String(text) = value else {
+        return Err(MutationError::InvalidRequest);
+    };
+    let reference = crate::secrets::new_reference(backend)?;
+    let stored = StoredValue::Secret {
+        reference: reference.clone(),
+    };
+    Ok((
+        Some(stored),
+        Some(SecretWrite {
+            reference,
+            value: SecretValue::new(text),
+        }),
+    ))
 }
 
 /// Models are only for agents that can use one in at least one kind of launch.
