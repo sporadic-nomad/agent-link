@@ -213,7 +213,7 @@ format. Versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   [Details and limits](docs/permissions-and-probes.md#automatic-updates)
 - `ClaudeSession::spawn_resumed` lets hosts choose when a resumed session's ID is checked,
   with the new `claude::ResumeCheck`. **The strict check is still the default, and sends
-  nothing before the expected ID arrives.**
+  no message or interrupt before the expected ID arrives.**
   - `ResumeCheck::AfterFirstInput` is for sessions where Claude reports its ID only after
     the first message, as 2.1.332 does with `--safe-mode`. It accepts one message, then
     refuses other messages and interrupts until the expected ID arrives. An ID that arrives

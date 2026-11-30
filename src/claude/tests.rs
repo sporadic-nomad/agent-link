@@ -615,40 +615,50 @@ fn an_id_after_the_first_messages_deadline_is_too_late() {
         Err(Failure::Protocol)
     );
 
-    // Silence ends the session too, even after stdin fails.
+    // Silence ends the session too, even after stdin fails, and the message is sent once.
     for stdin_failed in [false, true] {
-        let silent = send_then_expire();
-        let soon = Instant::now() + Duration::from_millis(100);
-        lock(&silent.state).unchecked_until = Some(soon);
+        let silent = checked_after_input(Limits::default());
+        let ticket = message(&silent).unwrap();
+        // It can't pass until this test says so, however slowly the loop runs.
+        let later = Instant::now() + Duration::from_secs(60);
+        lock(&silent.state).unchecked_until = Some(later);
         let (tx, rx) = crossbeam_channel::bounded(1);
-        if stdin_failed {
-            tx.send(RpcEvent::StdinError {
-                id: silent.generation,
-                kind: std::io::ErrorKind::BrokenPipe,
-            })
-            .unwrap();
-        }
-        let sent = AtomicBool::new(false);
-        std::thread::scope(|scope| {
+        let sends = std::sync::atomic::AtomicUsize::new(0);
+        let (written, event, failure, draining) = std::thread::scope(|scope| {
             scope.spawn(|| {
                 run_loop(Arc::clone(&silent), rx, |_, _| {
-                    sent.store(true, Ordering::Release);
-                    Err(Error::Closed)
+                    sends.fetch_add(1, Ordering::AcqRel);
+                    Ok(RpcWriteReceipt::finished_for_test(RpcWriteOutcome::Written))
                 })
             });
+            // Once it's written, the message's own deadline no longer applies.
+            let written = ticket.wait_until(deadline());
+            if stdin_failed {
+                let _ = tx.send(RpcEvent::StdinError {
+                    id: silent.generation,
+                    kind: std::io::ErrorKind::BrokenPipe,
+                });
+                let by = deadline();
+                while !lock(&silent.state).draining && Instant::now() < by {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            }
+            lock(&silent.state).unchecked_until = Some(Instant::now());
             let event = silent.events.recv_until(deadline());
             let (failure, draining) = {
                 let state = lock(&silent.state);
                 (state.snapshot.failure, state.draining)
             };
-            // Ends the loop if the deadline didn't, so that this test can't hang.
+            // Ends the loop before anything is checked, so that this test can't hang.
             silent.stop(Failure::Closed);
-            assert!(event.is_none());
-            assert_eq!(failure, Some(Failure::Deadline));
-            assert_eq!(draining, stdin_failed);
+            (written, event, failure, draining)
         });
-        assert!(!sent.load(Ordering::Acquire), "nothing is left to send");
         drop(tx);
+        assert!(matches!(written.as_deref(), Some(Outcome::Written)));
+        assert!(event.is_none());
+        assert_eq!(failure, Some(Failure::Deadline));
+        assert_eq!(draining, stdin_failed);
+        assert_eq!(sends.load(Ordering::Acquire), 1);
     }
 
     // An ID in time ends the limit.

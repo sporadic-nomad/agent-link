@@ -449,8 +449,9 @@ result??;
     `session/resume` (no new-session fallback), cooperative `session/cancel` and
     single-use permission tokens (`Permission::request()`).
   - `claude` ([guide](docs/rpc-and-native-adapters.md#claude-stream-json-claude)): persistent custom stream-json control sessions
-    where turn results never close stdin and strict `--resume=ID` refuses user input until
-    matching provider identity is observed.
+    where turn results never close stdin. By default, strict `--resume=ID` refuses user
+    input until matching provider identity is observed. `ClaudeSession::spawn_resumed` can
+    check it after the first message instead.
   - All three adapters emit `portable::EventV1` alongside optional native envelopes
     (retained by default; configurable via `spawn_with_options`), expose immutable native
     details and deadlines (`Approval::request()` in Codex; `request()` and `deadline()` in

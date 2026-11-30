@@ -351,8 +351,8 @@ Enable `claude` (implies `rpc`, adds `serde_json`). Implements Claude's persiste
 different ID ends the session with `Failure::Protocol`, whenever it arrives.
 
 - **`ResumeCheck::BeforeInput` (strict):** the default, and what `spawn` and
-  `spawn_with_options` always use. Nothing is sent before the expected ID arrives. It has no
-  time limit, so the host must set its own.
+  `spawn_with_options` always use. No message or interrupt is sent before the expected ID
+  arrives. It has no time limit, so the host must set its own.
 - **`ResumeCheck::AfterFirstInput`:** accepts one message before the ID arrives. Until the
   expected ID arrives, a second message or an interrupt returns `Error::InvalidInput`. A
   message that is refused for another reason, such as its size, doesn't count. If the ID
@@ -396,7 +396,7 @@ The native adapters have pinned synthetic protocol and offline pipe coverage. Th
 | --- | --- | --- |
 | Codex | [Provenance](../tests/fixtures/codex-app-server/provenance.json) and [v2 projections](../tests/fixtures/codex-app-server/v2.json), revision `b1573f102413e96a6481087922bf425231222dee` | Authored protocol projections and fake-peer lifecycle tests; no complete upstream schema or live-turn claim. `model/list` uses the [made-up 0.172.0 sample](../tests/fixtures/model-lookup/README.md) instead, whose format comes from a live lookup. |
 | ACP | [Stable-v1 projections](../tests/fixtures/acp/stable-v1.json), schema crate 1.17.0 and Rust SDK 5.2.0 | Supported methods, routing, modes and config options, permissions, and failure paths against an offline peer. |
-| Claude | [Fixture provenance](../tests/fixtures/claude-stream-json/README.md), Python SDK 0.2.182 / bundled CLI pin 2.1.325 | Synthetic control envelopes and persistent fake-peer sessions. The order of a resumed session's ID was [checked live](agent-launch-validation.md#claude-sessions) with 2.1.332, but `ResumeCheck::AfterFirstInput` has only been tested with a fake peer that follows it. |
+| Claude | [Fixture provenance](../tests/fixtures/claude-stream-json/README.md), Python SDK 0.2.182 / bundled CLI pin 2.1.325 | Synthetic control envelopes and persistent fake-peer sessions. When a resumed session reports its ID was [checked live](agent-launch-validation.md#claude-sessions) with 2.1.332 on macOS arm64. With `--safe-mode`, it was after the first message. With normal settings, the check saw only a hook's early ID and sent no message. `ResumeCheck::AfterFirstInput` has only been tested with a fake peer. |
 
 Profile screen captures and the [permission launch checks](permission-validation.md) provide separate operation-scoped evidence. A successful launch or probe does not certify native turn handling.
 

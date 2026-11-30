@@ -194,8 +194,8 @@ fn an_id_that_never_arrives_fails_at_the_first_messages_deadline() {
     assert_eq!(resumed.input(), ["initialize", "user"]);
 }
 
-/// Every way to start a strict session refuses input in the recorded order, so nothing is
-/// sent. It still works if the ID arrives first.
+/// Every way to start a strict session refuses input in the recorded order, so no message
+/// or interrupt is sent. It still works if the ID arrives first.
 #[test]
 fn strict_resume_is_the_default_and_sends_nothing_before_the_id() {
     type Start = fn(RpcSpawnSpec) -> agent_link::Result<(ClaudeSession, Events)>;
