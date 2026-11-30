@@ -23,7 +23,8 @@
 //! With steering on, the profile can leave a kind of dialog to the user
 //! (`leaves_dialog_to_user`). It never gets a key, and it's **pending** until it ends:
 //! - Found on the screen: until it leaves the screen. Each check that still shows it clears
-//!   its raw output, so that it can't be found there afterwards. A newer dialog stays.
+//!   its raw output, so that it can't be found there afterwards. A newer dialog stays if
+//!   it's complete, but part of one is lost.
 //! - Found only in the raw output: until the composer or another dialog appears, or the
 //!   agent exits. Nothing else can show that it's gone.
 //!
@@ -47,7 +48,7 @@ mod tests;
 use std::hash::{Hash, Hasher};
 use std::time::{Duration, Instant};
 
-use pending::{OldMatches, Pending};
+use pending::{OldMatches, Pending, Shown};
 use rolling::{RollingText, Utf8Stream};
 
 use super::{AgentProfile, AgentState, Dialog, DialogKind, ScreenState, Timing, TrustKey};
@@ -118,8 +119,8 @@ pub(crate) struct StartupGate {
     dialog_watch_until: Option<Instant>,
     decoder: Utf8Stream,
     output: RollingText,
-    /// Where `output` ended at the last check.
-    checked: u64,
+    /// What the last check's screen showed.
+    checked: Shown,
     /// The dialog left to the user that hasn't ended yet. Only with steering on.
     pending: Option<Pending>,
     /// Which matches in `output` are older than a dialog that ended.
@@ -176,7 +177,7 @@ impl StartupGate {
             dialog_watch_until: None,
             decoder: Utf8Stream::default(),
             output: RollingText::new(cap),
-            checked: 0,
+            checked: Shown::default(),
             pending: None,
             old: OldMatches::default(),
             unread: 0,
@@ -270,6 +271,7 @@ impl StartupGate {
         self.ready_evidence = false;
         self.decoder.reset();
         self.output.clear();
+        self.checked = Shown::default();
         self.pending = None;
         self.old.clear();
         self.last_screen = ScreenState::Unknown;
@@ -353,6 +355,7 @@ impl StartupGate {
             let text = self.decoder.decode(bytes);
             self.output.push(&text);
         }
+        self.checked.chunk_read(&self.output);
         self.old.chunk_read(&self.output);
         if self.ready {
             return;
@@ -389,7 +392,7 @@ impl StartupGate {
         } else {
             self.evaluate_startup(screen, profile, now);
         }
-        self.checked = self.output.end();
+        self.checked = Shown::now(&self.output, self.unread);
         if self.profile_failed {
             // Nothing can tell any more when a dialog is gone, so only the timers are left.
             self.last_screen = ScreenState::Unknown;
@@ -518,8 +521,8 @@ impl StartupGate {
             return;
         }
         if first_on_screen {
-            // What the last check had read is older than this dialog.
-            self.output.drop_before(self.checked);
+            // What the last check's screen already showed is older than this dialog.
+            self.output.drop_before(self.checked.end());
         }
         let newer = self
             .dialog_in_output(profile)

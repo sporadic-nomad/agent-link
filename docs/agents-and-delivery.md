@@ -180,15 +180,21 @@ agent.trust = TrustPolicy { pre_trust: PreTrust::Off, steer_dialogs: true };
 `DialogKind::Trust` to the user, or `None` if it has no such copy. **Of the built-ins, only
 Claude has one.** It still accepts the warning if the original profile does, so
 `ClaudeProfile::accepting_bypass_warning(false)` still leaves both to the user. Without a
-copy, turn steering off instead.
+copy, turn steering off instead. **If your own profile wraps the copy, it must pass
+`leaves_dialog_to_user` on.** Otherwise, the default `false` applies, and the trust dialog
+gets automatic keys.
 
 With steering on:
 
 - The dialog never gets an automatic key, whatever key the profile suggests, and even if
   its selection can't be read. If `leaves_dialog_to_user` panics, no key is sent, and
   readiness falls back to the timers, as after any other profile panic.
-- The agent isn't ready while the dialog is open, even after `trust_watch` ends.
-  `blocking()` still ends at its normal time, so the user can answer.
+- The agent isn't ready while the gate knows that the dialog is open, even after
+  `trust_watch` ends. `blocking()` still ends at its normal time, so the user can answer.
+  **There are two exceptions.** After a profile panic, the timers can make the agent ready
+  while the dialog is still open. They also can if it was on the screen but can't be read
+  there any more, for example because the terminal is now very small. The gate then treats
+  it as over.
 - When the dialog is over, `trust_watch` and all key limits start again, however long it
   took. A dialog that follows within the new `trust_watch` is answered as usual. If
   nothing follows, a blank screen is ready only when the new `trust_watch` ends. The normal
@@ -197,9 +203,19 @@ With steering on:
   output stays open until the composer or a different dialog appears, or the agent
   exits,** because nothing else shows that it's gone. If neither is recognised, the agent
   never becomes ready. Right after readiness, only the screen is checked, as for other dialogs.
-- Old output never counts as a new dialog or hides a newer one, even if both are in the
-  same output. If a newer dialog is found only in the raw output while this one is still on
-  the screen, it's answered once this one is gone.
+- Once a dialog is over, its old output doesn't count as a new dialog or hide a newer one,
+  even if both are in the same output. If a complete newer dialog of another kind is found
+  only in the raw output while this one is still on the screen, it's answered once this one
+  is gone. Two cases that rely only on raw output aren't covered:
+  - **A newer dialog can be missed.** While this one is on the screen, each check clears
+    the raw output unless it holds a complete newer dialog. If a check finds only part of
+    one, that part is lost. If the rest can't be read without it, and the screen never
+    shows the dialog, it isn't answered. The agent can then become ready with it open.
+  - **An older dialog of another kind can look newer, and get a key once this one is
+    gone.** The gate can't tell their order if this one can be read only on the screen, and
+    the older one's output is read after the last check that didn't show this one on the
+    screen. Output that was already on that check's screen is never affected. This doesn't
+    affect Claude's copy, because its warning comes after its trust dialog.
 
 With steering off, the profile isn't asked, and every dialog is left to the user as before.
 **This has been tested only with a fake clock, recorded Claude 2.1.293 screens and a
@@ -723,7 +739,7 @@ Implement `agent::AgentProfile` (`Send + Sync`) to support another CLI or custom
   - `dialog(&self, text: &str) -> Option<Dialog>` — report startup prompts here. The startup gate can steer them using `key`. A `None` key leaves the prompt to the user. The method accepts screen text or raw rolling output, which you can normalize with `screen::normalize(text)`.
   - `input_ready(&self, screen: &str) -> bool` — recognize the ready composer; return `false` for dialogs or unreadable screens.
 - **Important defaulted methods:**
-  - `leaves_dialog_to_user(&self, kind: DialogKind) -> bool` — `true` means that the gate recognises this kind of startup dialog but never sends it a key. Always give the same answer for a kind. The default is `false`. [Rules](#leaving-a-startup-dialog-to-the-user)
+  - `leaves_dialog_to_user(&self, kind: DialogKind) -> bool` — `true` means that the gate recognises this kind of startup dialog but never sends it a key. Always give the same answer for a kind. The default is `false`, so a profile that wraps another must pass this on. [Rules](#leaving-a-startup-dialog-to-the-user)
   - `leaving_trust_to_user(&self) -> Option<Arc<dyn AgentProfile>>` — a copy that leaves only `DialogKind::Trust` to the user. The default is `None`.
   - `question_dialog(&self, screen: &str) -> bool` — recognize a question currently taking keyboard input. The default returns `false`. Claude, Codex, OpenCode and Cursor override it for the measured layouts above. Use `detect::dialog_at_bottom` with markers from a recorded version of the CLI. It skips blank rows and recognized rules or box edges below the footer. A redrawn empty composer such as `❯` closes the block.
   - `launchers(&self) -> &'static [&'static str]`

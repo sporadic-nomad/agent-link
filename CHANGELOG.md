@@ -244,12 +244,17 @@ format. Versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
     It still accepts the bypass-permissions warning if the original profile does, however
     long the user takes to answer the trust dialog.
   - A dialog left to the user never gets an automatic key, even if the profile suggests
-    one. The agent isn't ready until the dialog is over, and `blocking()` still ends at its
-    normal time. Then `trust_watch` and all key limits start again. Until the new
-    `trust_watch` ends, a blank screen isn't ready, even if an earlier dialog was answered.
+    one. **A profile that wraps another must pass `leaves_dialog_to_user` on.** The agent
+    isn't ready until the dialog is over, and `blocking()` still ends at its normal time.
+    **After a profile panic, or if the dialog can't be read on the screen any more, the
+    agent can become ready while it's still open.** When the dialog is over, `trust_watch`
+    and all key limits start again. Until the new `trust_watch` ends, a blank screen isn't
+    ready, even if an earlier dialog was answered.
   - The dialog can be on the screen or only in the raw output. **One found only in the raw
     output keeps `AgentState::TrustPrompt` until the composer or a different dialog
-    appears, or the agent exits.** Old output never counts as a new dialog or hides one.
+    appears, or the agent exits.** Once it's over, its old output doesn't count as a new
+    dialog. In rare cases that rely only on raw output, a newer dialog can be missed, or an
+    older one of another kind can get a key.
   - It hasn't been tested with a real Claude.
   [Rules and limits](docs/agents-and-delivery.md#leaving-a-startup-dialog-to-the-user)
 - Recorded how Claude 2.1.332, Codex 0.172.0, OpenCode 2.4.2, Pi 1.7.0 and Antigravity

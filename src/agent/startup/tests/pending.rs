@@ -102,8 +102,8 @@ impl Found {
     }
 }
 
-/// A launched gate that is driven as the monitor drives it: each chunk is followed by a
-/// check, and each deadline fires at its own time.
+/// A launched gate. [`draw`](Self::draw) reads one chunk and checks the screen, as the
+/// monitor does when no more chunks are queued. Each deadline fires at its own time.
 struct Session<'p> {
     gate: StartupGate,
     profile: &'p dyn AgentProfile,
@@ -174,11 +174,21 @@ impl<'p> Session<'p> {
     }
 
     fn draw_bytes(&mut self, at: u64, bytes: &[u8], screen: &str) {
-        self.wait_until(at);
-        let now = self.t0 + ms(at);
-        self.gate.on_output(bytes, now);
+        self.read(at, bytes);
         self.check(screen);
+    }
+
+    /// Reads one chunk without a check. The monitor can read several before one.
+    fn read(&mut self, at: u64, bytes: &[u8]) {
+        self.wait_until(at);
+        self.gate.on_output(bytes, self.t0 + ms(at));
         self.unread = self.unread.saturating_sub(1);
+    }
+
+    /// [`draw`](Self::draw), when the screen already shows `unread` more chunks.
+    fn draw_ahead(&mut self, at: u64, bytes: &str, screen: &str, unread: u64) {
+        self.unread = unread + 1;
+        self.draw(at, bytes, screen);
     }
 
     fn check(&mut self, screen: &str) {
@@ -347,8 +357,7 @@ fn a_raw_only_prompt_ends_with_the_agent() {
     let mut s = Session::new(&profile);
     s.show(100, Found::Raw, ON_YES);
     // Unread chunks from this launch don't make the next launch's output old.
-    s.unread = 5;
-    s.draw(200, "", UPDATE);
+    s.draw_ahead(200, "", UPDATE, 5);
     s.unread = 0;
     s.gate.leave();
     assert_eq!(s.gate.state(), AgentState::ShellOnly);
@@ -664,6 +673,38 @@ fn an_older_prompt_in_the_output_gets_no_key_afterwards() {
     s.check_ready_at_new_limit(60_000, "older update prompt");
 }
 
+/// The screen was ahead at the last check, so it already showed the chunk with the update
+/// prompt, but not the trust prompt. That chunk is older, even if it's read later, together
+/// with the one that draws the trust prompt.
+#[test]
+fn an_older_prompt_from_an_unread_chunk_gets_no_key_afterwards() {
+    let profile = Leaving::trust();
+    for trust in [Found::Screen, Found::Both] {
+        let mut s = Session::new(&profile);
+        s.draw_ahead(100, "x", LOADING, 1);
+        s.read(200, UPDATE.as_bytes());
+        s.show(200, trust, ON_YES);
+        s.draw(60_000, CLEAR, LOADING);
+        s.wait_until(60_000 + SETTLE);
+        assert_eq!(s.keys, [], "{trust:?}");
+        s.check_ready_at_new_limit(60_000, "older update prompt");
+    }
+}
+
+/// Chunks that were unread when the agent left say nothing about the next launch.
+#[test]
+fn a_relaunch_forgets_unread_chunks() {
+    let profile = Leaving::trust();
+    let mut s = Session::new(&profile);
+    s.draw_ahead(100, "x", LOADING, 5);
+    s.unread = 0;
+    s.gate.leave();
+    s.gate.launch(s.t0 + ms(200));
+    s.draw(300, &format!("{ON_YES}{BYPASS}"), ON_YES);
+    s.draw(60_000, CLEAR, LOADING);
+    s.check_warning_accepted(60_000, Found::Raw, "relaunched");
+}
+
 /// Both kinds are left to the user. An old match of one never counts as a newer prompt
 /// than the other.
 #[test]
@@ -703,8 +744,7 @@ fn unread_output_already_on_the_screen_is_old() {
         let left = |unread: u64| {
             let mut s = Session::new(&profile);
             s.show(100, found, ON_NO);
-            s.unread = unread;
-            s.draw(60_000, "x", LOADING);
+            s.draw_ahead(60_000, "x", LOADING, unread);
             s
         };
         // Two more chunks were already on the screen, and the first one redraws the prompt.

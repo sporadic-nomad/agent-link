@@ -1268,6 +1268,24 @@ mod profile_isolation {
         }
     }
 
+    /// Whether Enter was typed before this call. A marker is written now, so it's echoed
+    /// after any key. The child shows `ready`, and an echoed `\r` returns to its first
+    /// column, where the marker overwrites the `r`. This reads the screen, because disposal
+    /// closes the events.
+    fn enter_was_typed(term: &crate::Terminal) -> bool {
+        term.write(b"!").unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let text = term.screen().unwrap().text();
+            match text.trim_end() {
+                "!eady" => return true,
+                "ready!" => return false,
+                _ => assert!(Instant::now() < deadline, "no marker: {text:?}"),
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
     /// The question is asked outside the controller's lock, and an answer that is out of
     /// date when it arrives is ignored.
     #[test]
@@ -1282,7 +1300,7 @@ mod profile_isolation {
                 let (entered_tx, entered) = bounded(1);
                 let (resume, resumed) = bounded(1);
                 let resume = Resume(resume);
-                let (term, ctl, events) = controller_for(Arc::new(BlockedAnswer {
+                let (term, ctl, _events) = controller_for(Arc::new(BlockedAnswer {
                     leaves,
                     entered: entered_tx,
                     resume: resumed,
@@ -1292,7 +1310,6 @@ mod profile_isolation {
                     std::thread::spawn(move || ctl.evaluate_gate(false))
                 };
                 entered.recv_timeout(Duration::from_secs(5)).unwrap();
-                let before = ctl.term().output_chunks();
                 match change {
                     Change::None => {}
                     Change::Relaunch => ctl.update_quietly(|st, now| st.launch(now)),
@@ -1302,17 +1319,8 @@ mod profile_isolation {
                 drop(resume);
                 let case = format!("{change:?}, leaves {leaves}");
                 assert_eq!(worker.join().unwrap(), change == Change::None, "{case}");
-                if change == Change::None && !leaves {
-                    let echoed = events.recv_timeout(Duration::from_secs(5)).unwrap();
-                    assert!(matches!(echoed, Event::Output { bytes, .. } if bytes == b"\r"));
-                } else {
-                    std::thread::sleep(Duration::from_millis(100));
-                    assert_eq!(
-                        ctl.term().output_chunks(),
-                        before,
-                        "a key was typed, {case}"
-                    );
-                }
+                let typed = change == Change::None && !leaves;
+                assert_eq!(enter_was_typed(&term), typed, "{case}");
                 if change == Change::None {
                     let state = ctl.read(CtlState::agent_state);
                     assert_eq!(state, AgentState::TrustPrompt, "{case}");
@@ -1327,9 +1335,9 @@ mod profile_isolation {
     #[test]
     fn the_gate_knows_how_far_ahead_the_screen_is() {
         let (term, ctl, _events) = controller_for(Arc::new(LeavesDialog));
-        let shows = |want: bool| {
+        let shows = |done: fn(&str) -> bool| {
             let deadline = Instant::now() + Duration::from_secs(5);
-            while term.screen().unwrap().text().contains("DIALOG") != want {
+            while !done(&term.screen().unwrap().text()) {
                 assert!(Instant::now() < deadline, "the screen never changed");
                 std::thread::sleep(Duration::from_millis(5));
             }
@@ -1337,9 +1345,13 @@ mod profile_isolation {
             ctl.read(CtlState::agent_state)
         };
         term.write(b"DIALOG").unwrap();
-        assert_eq!(shows(true), AgentState::TrustPrompt);
-        term.write(b"\x1b[2J\x1b[H").unwrap();
-        assert_eq!(shows(false), AgentState::Starting);
+        let state = shows(|text| text.contains("DIALOG"));
+        assert_eq!(state, AgentState::TrustPrompt);
+        // The X comes last, so nothing is still on its way once it's on the screen, however
+        // the echo is split.
+        term.write(b"\x1b[2J\x1b[HX").unwrap();
+        let state = shows(|text| text.contains('X') && !text.contains("DIALOG"));
+        assert_eq!(state, AgentState::Starting);
         let shown = ctl.term().output_chunks();
         assert!(shown >= 3, "{shown}");
         let next = || {

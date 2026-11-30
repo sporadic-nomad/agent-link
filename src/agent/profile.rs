@@ -669,10 +669,12 @@ pub trait AgentProfile: Send + Sync {
     /// Whether this kind of startup dialog is always left to the user. With
     /// [`TrustPolicy::steer_dialogs`] on, the startup gate still recognises the dialog, but
     /// never sends it a key, whatever key [`dialog`](Self::dialog) suggests. The agent isn't
-    /// ready until the dialog is gone, however long that takes. Its startup limits then
-    /// start again, so a dialog that follows can still be answered. With steering off, the
-    /// gate doesn't ask, because it answers nothing. Always give the same answer for a kind.
-    /// Default: `false`.
+    /// ready until the dialog is over, however long that takes. Its startup limits then
+    /// start again, so a dialog that follows can still be answered. The agent can still
+    /// become ready with the dialog open after a profile panic, or if the dialog can't be
+    /// read on the screen any more. With steering off, the gate doesn't ask, because it
+    /// answers nothing. Always give the same answer for a kind. Default: `false`, so **a
+    /// profile that wraps another must pass this on**.
     fn leaves_dialog_to_user(&self, _kind: DialogKind) -> bool {
         false
     }

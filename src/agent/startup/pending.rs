@@ -19,14 +19,43 @@ pub(super) struct Pending {
     pub(super) on_screen: bool,
 }
 
+/// The end of the output that the screen showed at a check. The screen can be ahead of the
+/// gate, so this moves on as the gate reads the chunks that were already on it.
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct Shown {
+    /// A [`RollingText`] position.
+    end: u64,
+    /// Chunks that the screen already showed, but the gate hasn't read yet.
+    unread: u64,
+}
+
+impl Shown {
+    /// `unread` is how many chunks the screen is ahead now.
+    pub(super) fn now(output: &RollingText, unread: u64) -> Self {
+        Self {
+            end: output.end(),
+            unread,
+        }
+    }
+
+    /// One chunk was read, and `output` includes it.
+    pub(super) fn chunk_read(&mut self, output: &RollingText) {
+        if self.unread > 0 {
+            self.unread -= 1;
+            self.end = output.end();
+        }
+    }
+
+    pub(super) fn end(&self) -> u64 {
+        self.end
+    }
+}
+
 /// Where the old matches of one kind end.
 #[derive(Clone, Copy, Debug)]
 struct Old {
     kind: DialogKind,
-    /// A [`RollingText`] position.
-    end: u64,
-    /// Chunks that the screen already showed then, but the gate hadn't read. They're old too.
-    unread: u64,
+    shown: Shown,
 }
 
 /// Where the old matches end, with at most one entry for each kind.
@@ -37,25 +66,21 @@ impl OldMatches {
     /// A prompt of this kind ended. `unread` is how many chunks the screen is ahead.
     pub(super) fn ended(&mut self, kind: DialogKind, output: &RollingText, unread: u64) {
         self.0.retain(|old| old.kind != kind);
-        self.0.push(Old {
-            kind,
-            end: output.end(),
-            unread,
-        });
+        let shown = Shown::now(output, unread);
+        self.0.push(Old { kind, shown });
     }
 
     /// One chunk was read, and `output` includes it.
     pub(super) fn chunk_read(&mut self, output: &RollingText) {
-        for old in self.0.iter_mut().filter(|old| old.unread > 0) {
-            old.unread -= 1;
-            old.end = output.end();
+        for old in &mut self.0 {
+            old.shown.chunk_read(output);
         }
     }
 
     /// Where the old matches of this kind end.
     pub(super) fn end(&self, kind: DialogKind) -> Option<u64> {
         let old = self.0.iter().find(|old| old.kind == kind)?;
-        Some(old.end)
+        Some(old.shown.end())
     }
 
     pub(super) fn clear(&mut self) {
