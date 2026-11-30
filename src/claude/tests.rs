@@ -628,8 +628,14 @@ fn an_id_after_the_first_messages_deadline_is_too_late() {
             })
             .unwrap();
         }
+        let sent = AtomicBool::new(false);
         std::thread::scope(|scope| {
-            scope.spawn(|| run_loop(Arc::clone(&silent), rx, |_, _| Err(Error::Closed)));
+            scope.spawn(|| {
+                run_loop(Arc::clone(&silent), rx, |_, _| {
+                    sent.store(true, Ordering::Release);
+                    Err(Error::Closed)
+                })
+            });
             let event = silent.events.recv_until(deadline());
             let (failure, draining) = {
                 let state = lock(&silent.state);
@@ -641,6 +647,7 @@ fn an_id_after_the_first_messages_deadline_is_too_late() {
             assert_eq!(failure, Some(Failure::Deadline));
             assert_eq!(draining, stdin_failed);
         });
+        assert!(!sent.load(Ordering::Acquire), "nothing is left to send");
         drop(tx);
     }
 
