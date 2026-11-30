@@ -18,8 +18,14 @@ include = ["/src/**", "/tests/**", "/Cargo.toml", "/README.md", "/LICENSE", "!**
 [dependencies]
 # `agent`: profiles, launch builders and the environment name check.
 agent-link = { version = "0.3.1", path = "..", default-features = false, features = ["agent"] }
+# Random IDs for new accounts. `agent-link` uses the same version; MSRV 1.85.
+getrandom = "0.4"
 serde = { version = "1", features = ["derive"] }
 # The saved document, and field defaults and visibility rules. Without `float_roundtrip`, a
 # number in an unknown driver's settings can change each time they're loaded and saved.
 serde_json = { version = "1", features = ["float_roundtrip"] }
 thiserror = "2"
+
+[dev-dependencies]
+# Private folders for the account and config folder tests.
+tempfile = "3"

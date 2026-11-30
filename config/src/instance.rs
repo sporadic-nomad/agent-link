@@ -165,7 +165,7 @@ impl fmt::Debug for StoredValue {
 
 /// Where a secret is. Changing its value creates a new reference, so saved settings never
 /// point to a value that they weren't saved with.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SecretRef {
     /// Its ID in that store.
@@ -176,7 +176,7 @@ pub struct SecretRef {
 
 /// A kind of secret store. [`SecretBackendConfig`](crate::SecretBackendConfig) also says
 /// which service or folder the host uses.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SecretBackendKind {
     /// The operating system's keychain.

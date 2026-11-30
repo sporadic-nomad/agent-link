@@ -38,6 +38,9 @@ pub const MAX_ENVIRONMENT: usize = 100;
 /// The most MCP servers in a document.
 pub const MAX_MCP_SERVERS: usize = 64;
 
+/// The only model option.
+pub(crate) const EFFORT: &str = "effort";
+
 /// Why a document can't be used. It holds only valid IDs, and never a value.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 #[error("{place}: {problem}")]
@@ -63,6 +66,8 @@ pub enum SettingsPlace {
         /// The field.
         field: &'static str,
     },
+    /// An instance as a whole, and not one of its fields.
+    WholeInstance(InstanceId),
     /// A field of an MCP server or its transport.
     McpServer {
         /// The server.
@@ -78,6 +83,7 @@ impl fmt::Display for SettingsPlace {
             Self::Document => f.write_str("the settings"),
             Self::Role(id) => write!(f, "the {id} role"),
             Self::Instance { id, field } => write!(f, "{field} of the {id} instance"),
+            Self::WholeInstance(id) => write!(f, "the {id} instance"),
             Self::McpServer { id, field } => write!(f, "{field} of the {id} MCP server"),
         }
     }
@@ -273,7 +279,7 @@ fn is_account(id: &InstanceId, driver_id: &str) -> Result<bool> {
 }
 
 /// Checks NUL and the size limit. The text can be blank.
-fn check_value(text: &str) -> Result {
+pub(crate) fn check_value(text: &str) -> Result {
     if text.contains('\0') {
         return Err(Problem::Nul);
     }
@@ -343,7 +349,7 @@ fn check_folder(folder: &str) -> Result {
 
 fn check_model_options(instance: &AgentInstanceConfig) -> Result {
     for (option, value) in &instance.model_options {
-        if option != "effort" {
+        if option != EFFORT {
             return Err(Problem::UnknownOption);
         }
         check_text(value)?;
@@ -402,11 +408,16 @@ pub(crate) fn is_variable(name: &str) -> bool {
 /// Checks a variable's or header's value.
 fn check_text_value(value: &StoredValue) -> Result {
     match value {
-        StoredValue::Plain {
-            value: Value::String(text),
-        } => check_value(text),
-        StoredValue::Plain { .. } => Err(Problem::NotText),
+        StoredValue::Plain { value } => check_text_json(value),
         StoredValue::Secret { .. } => Ok(()),
+    }
+}
+
+/// Checks a variable's or header's value, even one that will be a secret.
+pub(crate) fn check_text_json(value: &Value) -> Result {
+    match value {
+        Value::String(text) => check_value(text),
+        _ => Err(Problem::NotText),
     }
 }
 
@@ -423,7 +434,7 @@ fn check_field(key: &str, value: &StoredValue) -> Result {
 
 /// Checks NUL, nesting and the size limit in any JSON, including its keys. Nothing looks
 /// deeper than the nesting limit, so a deeper value can't overflow the stack.
-fn check_json(value: &Value) -> Result {
+pub(crate) fn check_json(value: &Value) -> Result {
     /// `levels` is how many more lists and objects can be inside each other.
     fn check_inside(value: &Value, levels: usize) -> Result {
         let deeper = || levels.checked_sub(1).ok_or(Problem::TooDeep);

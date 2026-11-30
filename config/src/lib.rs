@@ -1,7 +1,7 @@
 //! Agent settings for applications built on [`agent_link`].
 //!
-//! For now, this crate describes agents, checks the host's configuration, and loads the
-//! saved settings. It can't change them, keep secrets or launch anything yet, and it starts
+//! For now, this crate describes agents, checks the host's configuration, and loads and
+//! changes the saved settings. It can't keep secrets or launch anything yet, and it starts
 //! no processes.
 //!
 //! - [`DriverRegistry`] describes each agent: what it supports on each [`Transport`], how to
@@ -20,11 +20,19 @@
 //!   fields accept, never lock settings. They're for changes and launches, and
 //!   [`driver_problems`](AgentInstanceConfig::driver_problems) names each setting that
 //!   breaks one.
+//! - [`SettingsStore::mutate`] makes one [change](SettingsMutation) and saves it, unless
+//!   another engine has changed the settings since the user saw them. **A change checks
+//!   only what it changes**, so saved problems can be fixed one at a time. Until there's a
+//!   secret store, it can't write or remove a secret. It creates the folder of each new
+//!   account, and never deletes one that has anything in it.
+//! - [`account_decision`] decides which CLI versions allow extra accounts. **Use it for
+//!   every later action too**, because a new version can have a known problem. It never
+//!   blocks main accounts, finding the program or checking its version.
 //!
 //! This crate's errors never repeat labels, paths, values or invalid IDs, and `Debug` output
 //! hides saved values. **Serde's errors can repeat values, even secrets** that are in the
 //! wrong place. If you read any of these types yourself, never log or return its errors. A
-//! load doesn't.
+//! load doesn't, and neither does [`MutationRequest::from_json`].
 //!
 //! ```
 //! use agent_link_config::{
@@ -64,6 +72,7 @@
 #[doc = include_str!("../README.md")]
 struct Readme;
 
+mod accounts;
 mod check;
 mod driver;
 mod driver_check;
@@ -71,10 +80,12 @@ mod field;
 mod host;
 mod id;
 mod instance;
+mod mutation;
 mod repository;
 mod settings;
 mod store;
 
+pub use accounts::{AccountAction, AccountBlock, AccountDecision, FolderProblem, account_decision};
 pub use check::{
     InvalidSettings, MAX_DOCUMENT_BYTES, MAX_ENVIRONMENT, MAX_INSTANCES, MAX_MCP_SERVERS,
     MAX_VALUE_BYTES, MAX_VALUE_DEPTH, SettingsPlace, SettingsProblem,
@@ -92,6 +103,10 @@ pub use field::{
 pub use host::{Host, HostConfig, HostError, RoleDefault, RoleDescriptor, SecretBackendConfig};
 pub use id::{InstanceId, InvalidId, MAX_DRIVER_ID, McpServerId, RoleId, SecretId};
 pub use instance::{AgentInstanceConfig, NamedValue, SecretBackendKind, SecretRef, StoredValue};
+pub use mutation::{
+    ChangeProblem, MissingItem, MutationContext, MutationError, MutationOutcome, MutationRequest,
+    SettingsMutation, ValueChange,
+};
 pub use repository::{
     CommitOutcome, RepositoryError, SettingsCommit, SettingsRepository, StoredSettings,
 };

@@ -42,9 +42,9 @@ optional display snapshots are fenced to output but are not parser checkpoints.
 
 The separate `agent-link-config` crate (`config/`) holds agent settings for a host's UI.
 For now, it describes each driver (`DriverRegistry`), checks the host's roles, accounts
-folder and secret store (`Host`), and loads the saved settings from a repository that the
-host implements (`SettingsStore`). It starts nothing, reads no files and uses only
-`agent-link`'s `agent` feature. Like the core, it must stay generic: hosts supply every
+folder and secret store (`Host`), and loads and changes the saved settings in a repository
+that the host implements (`SettingsStore`). It starts nothing, creates only new accounts'
+folders and uses only `agent-link`'s `agent` feature. Like the core, it must stay generic: hosts supply every
 role, label, folder and service name. It can't be published until an `agent-link` release
 has the APIs it uses.
 
@@ -83,8 +83,8 @@ does not share the daemon mutation IPC. Supervisor builds require a C compiler f
 - Cursor's built-in profile is work in progress. Authenticated `--force` startup/composer
   validation is follow-up work before removing that label, not a publication gate.
 - In `agent-link-config`, anything that a profile knows comes from the profile.
-  `Driver::builtin` adds only what it can't say: form fields, Cursor's untested mark, and
-  no terminal model for OpenCode. Efforts come from `AgentProfile::efforts`, which the
+  `Driver::builtin` adds only what it can't say: form fields, Cursor's untested mark, no
+  terminal model for OpenCode, and default config folders. Efforts come from `AgentProfile::efforts`, which the
   built-ins' launch checks also use. Never copy them. Errors must never repeat a host's
   labels, paths, values or invalid IDs, and `Debug` output must hide saved values.
 - `agent-link-config` locks saved settings that break any rule in `config/src/check.rs`,
@@ -97,6 +97,17 @@ does not share the daemon mutation IPC. Supervisor builds require a C compiler f
   A driver's own rules, such as its fields, managed variables, config folder and app
   sessions, go in `config/src/driver_check.rs`. They apply only to changes and launches of
   that instance or role, and can change without a new schema version.
+- **A change checks only what it changes** (`config/src/mutation/apply.rs`), so saved
+  problems can be fixed one at a time. Never use `driver_problems` there. It can look at
+  files, but `accounts::create` makes a new account's folder only after the whole document
+  has passed its checks. Never follow a link at the end of a path: remove any `/` or `/.`
+  there first (`without_end`), and keep the saved text as it is. Only certain proof that an
+  account wasn't saved allows its folder to be removed, and only if it's empty. Only
+  `account_decision` may decide what separation evidence allows.
+- **Types that can hold a secret**, such as `SettingsMutation`, have no `Clone` or
+  `Serialize`, and their `Debug` hides values. Read requests only with
+  `MutationRequest::from_json`. In JSON enums with a tag, never use a unit variant, because
+  Serde ignores its unknown fields.
 
 For releases read [release preparation](CONTRIBUTING.md#release-preparation)
 for packaging and publication work.
@@ -180,7 +191,7 @@ that merely reproduce an implementation expression or unnecessarily expose priva
 | Application tool attachment/configuration | `src/tools/tests.rs`, `tests/tool_attachments.rs`; affected native adapter tests for MCP admission |
 | Async adapters or cancellation | `tests/tokio_api.rs` and async module tests |
 | README and runnable examples | `tests/readme.rs`, `tests/example_behaviors.rs` and the compiled examples |
-| Driver descriptions, form fields, host configuration or saved settings | `cargo test --locked -p agent-link-config --all-features -- --test-threads=1` (`config/tests/document.rs` has the exact saved format) |
+| Driver descriptions, form fields, host configuration, saved settings, changes or account rules | `cargo test --locked -p agent-link-config --all-features -- --test-threads=1` (`config/tests/document.rs` has the exact saved format, and `config/tests/mutations.rs` the exact form of each change) |
 | HTTP/SSE presentation | `cargo test --locked -p agent-link-http --all-features -- --test-threads=1`; offline bounded socket fixtures |
 | Local daemon/IPC | `cargo test --locked -p agent-link-daemon --all-features -- --test-threads=1`; offline bounded IPC/process fixtures |
 | Durable supervision, ownership or persistence | `cargo test --locked -p agent-link-supervisor --all-features -- --test-threads=1`; isolated ledger and crash/launcher fixtures |

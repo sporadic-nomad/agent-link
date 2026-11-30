@@ -12,7 +12,7 @@ They are excluded from the published `agent-link` package on crates.io and do no
 
 ## `agent-link-config` (`config/`)
 
-Agent settings for a host application. For now, it describes agents, checks the host's configuration, and loads the saved settings. It can't change them, keep secrets or launch anything yet, and it starts no processes.
+Agent settings for a host application. For now, it describes agents, checks the host's configuration, and loads and changes the saved settings. It can't keep secrets or launch anything yet, and it starts no processes.
 
 ```toml
 [dependencies]
@@ -37,8 +37,9 @@ agent-link-config = { path = "../agent-link/config" }
 - **`untested`** is set if the host says so, or if the profile's `compatibility()` has no evidence. Evidence covers only what it records, so `false` doesn't mean that everything was tested.
 - **If a profile refuses the model name `model`**, for example because it needs `provider/model`, set another one to try with `Driver::with_sample_model`.
 - **A profile can't say that it has no terminal,** because the default `launch()` always works. Use `Driver::without_terminal` for an agent that only runs over stdio.
+- **A profile can't say what its default config folder is.** `Driver::with_default_config_dir` sets it, as a path in the home folder. The built-ins set it for Claude (`.claude`), Codex (`.codex`) and Pi (`.pi/agent`). It only stops an extra account from sharing the main account's folder, **so set it for every agent that can have extra accounts.**
 - **MCP is off everywhere for now.**
-- **`accounts`** means that the profile has a config folder variable and a passing [separation test](permissions-and-probes.md#profile-facts) on this operating system and architecture. No built-in has one yet. The installed version must be allowed too, which this crate doesn't check yet.
+- **`accounts`** means that the profile has a config folder variable and a passing [separation test](permissions-and-probes.md#profile-facts) on this operating system and architecture. No built-in has one yet. The installed version must be allowed too. See [Extra Accounts](#extra-accounts).
 
 ### Form Fields
 
@@ -114,6 +115,59 @@ All settings are one JSON document (`AgentSettings`) in one row, next to its rev
 - **For a change,** check only the setting that's changing. Then problems can be fixed one at a time, and they never stop other changes. Also use `final_env::check_name` when a variable is added or changed, because its list can grow too. Launches with a `FinalEnv` check it again. Before changing a field, make sure that the driver has it.
 - **For a launch,** there must be no `driver_problems`. It names each variable or field with a problem, but never shows its value. Terminals don't need `check_app_sessions`. Also check the arguments with `check_user_args`.
 - **If a secret field has a plain value,** never show or use it. It can be replaced, cleared or moved to the secret store.
+
+### Changing Settings
+
+`SettingsStore::mutate` takes a `MutationRequest` and a `MutationContext`. It loads the settings, makes one change to a copy, checks the whole copy, and saves it once. Repository calls and folder checks can block.
+
+**Read requests only with `MutationRequest::from_json`.** A request is `{ "expected_revision": 3, "mutation": { "type": ..., ... } }`. Unknown fields, missing fields, wrong types and lists in place of objects are refused, and the error never repeats any of them. Serde alone accepts more, and its errors can repeat a secret. Fields marked `?` are optional, so they can be missing or `null`.
+
+| What | Changes |
+| --- | --- |
+| Roles | `assign_role { role_id, instance_id? }`. Without an instance, the role uses the host's default |
+| Instances | `set_instance_enabled { instance_id, enabled }`, `create_instance { driver_id, display_name, accent_color? }`, `remove_instance { instance_id }` for extra accounts, and `reset_instance { instance_id }` for built-in instances |
+| Simple settings | `set_instance_display_name`, `set_instance_accent_color`, `set_instance_program`, `set_instance_config_dir`, `set_instance_extra_args` and `set_instance_credential_inheritance`, all with `{ instance_id, value? }`. Without a value, the setting goes back to its default |
+| Models | `set_instance_model { instance_id, value? }`, `set_instance_model_option { instance_id, option, value? }`, `add_custom_model { instance_id, model }` and `remove_custom_model { instance_id, model }` |
+| Variables | `set_instance_env { instance_id, name, new_name?, secret, value }` and `remove_instance_env { instance_id, name }` |
+| Driver fields | `set_instance_driver_field { instance_id, key, value }` and `clear_instance_driver_field { instance_id, key }`. The driver decides whether a field is secret |
+
+For variables and driver fields, `value` is `{ "op": "keep" }` or `{ "op": "set", "value": ... }`. `keep` needs a saved value. It can make a plain value secret, but never the other way. **There's no secret store yet, so a change that would write or remove a secret returns `SecretStoreUnavailable`.** Keeping or renaming a secret works, and so do changes that don't touch secrets. MCP servers can't be changed yet.
+
+**The context holds what the host finds out first**, because a change never starts a process or reads the app's environment. `MutationContext::new` takes the home folder and a way to read inherited variables. Add `with_cli_version` for a new account, and `with_model_efforts` for a model or effort. **The version must be the driver's default program's**, because that's what the new account uses. The efforts must come from the changed instance's own model list.
+
+- **Revisions:** if the saved revision isn't the expected one, nothing changes, and `Conflict` has the current one. Locked settings always return `Locked`.
+- **Each change checks only what it changes.** So saved problems never stop other changes, and can be fixed one at a time. The whole document must still be valid.
+- **Names, colors, programs, models and efforts** are saved without the spaces around them. Other text is saved exactly, except for a `~` at the start of a config folder. Blank text is refused in these settings, so use `null` to clear one. A variable's value can be blank.
+- **Roles:** an instance that a role uses can't be turned off or removed until each of those roles has another choice. It doesn't matter if the role is assigned it, has it as the default, or follows another role. `InUse` lists the roles. A role can only use an instance that's on, available and able to run app sessions, even when it goes back to its default.
+- **Removing an account** keeps its folder and login, and `kept_folder` says where they are. It also clears saved roles that use it and that the host doesn't have, because nobody can see those. **Resetting a built-in instance** turns it on and clears its settings, but roles still use it.
+- **Unavailable instances never change,** and can't be removed. A field that the driver doesn't have can't be set or cleared, so a newer release's fields stay. Resetting or removing an available instance still clears them.
+- **Models:** at least one kind of launch must be able to use a model. A different model keeps the effort only if a launch offers it and the model is known to support it. An effort needs a model. If it isn't known which efforts the model supports, any effort that a launch offers can be chosen. Otherwise, agents that don't report efforts could never have one. Clearing the model clears the effort. Removing a custom model doesn't change the current one.
+- **Variables:** adding, renaming or changing one refuses names that a shell can't keep (`final_env::check_name`), for every agent and on every platform. Loads never check this, so a saved one can still be renamed or removed.
+- **Config folders:** a `~` at the start is replaced once, and the rest of the text is saved exactly. The folder must exist, and its path must be absolute without `..`. It can't be a link, the home folder or a filesystem root. Links are allowed only earlier in the path.
+- **Shared config folders:** no other instance of the same driver can use the same real folder, even one that's off. A built-in instance without one uses its default: the folder in its inherited variable, or else the driver's default folder. If neither is known, it isn't compared. **A login shell's startup files can still set another folder, which isn't known here.** This also applies to resets. A reset restores an extra account's own folder, even if it's missing, or the agent's default for a built-in instance. **These checks can become outdated, so check the folder again before each launch.**
+
+**If a save's result is unknown, it's never sent again.** The row is read once more, following the rules for unknown saves [above](#saved-settings). If that doesn't show what happened, the result is `UnknownResult`. Load the settings and let the user decide. After any other error, the change wasn't saved and never will be.
+
+### Extra Accounts
+
+`account_decision` takes a profile's `separation_evidence()`, the platform and the installed version, and starts nothing. `DriverRegistry::account_decision` uses a driver's evidence and platform. `AgentInstanceConfig::account_decision` returns `None` for a built-in instance, **because the rule never applies to main accounts.**
+
+| Decision | When |
+| --- | --- |
+| `Tested` | This exact version passed on this platform |
+| `Untested` | It's later than the first version that passed here, and has no known problem. **Show a warning** |
+| `Blocked(KnownProblem)` | It has a known problem on any platform, even if it passed. A problem's range includes both ends, or has no end |
+| `Blocked(TooOld)` | It's older than the first version that passed here |
+| `Blocked(UnreadableVersion)` | It's missing, or it isn't two or more numbers with dots between them. **That includes pre-releases.** This can be temporary, so check the version again before blocking anything |
+| `Blocked(NoEvidence)` | Nothing has passed on this platform, or the config folder can't be chosen |
+
+Versions are compared as numbers, and missing ones count as 0. Evidence that can't be read never allows more. A pass counts for nothing, and a known problem covers every version on the side that can't be read. **A block stops everything except `FindProgram` and `CheckVersion`**, so a fixed version can be noticed. Use `AccountDecision::allows` for each action. **No built-in agent has evidence yet, so none of them can have extra accounts.**
+
+A new account is on, and no role uses it. Its ID is its driver's ID, `_` and 16 random hex digits. Its folder is the accounts folder plus that ID.
+
+- **The folder is created just before the save.** Nothing can already be at its path, not even a broken link. If a removed account's folder is still there, its ID can't be used again.
+- **On Unix, a missing accounts folder and the new one are created with `0700`.** If the new one's permissions aren't exactly that, it's removed and nothing is saved. The accounts folder can't be a link, and its permissions can't let other users change it. Access control lists aren't checked. **Other platforms don't check permissions**, and new folders get them from the folder above.
+- **If it's certain that the save failed, the new folder is removed, but only if it's empty.** On Unix, this never follows or removes a link. If the result is still unknown, the folder stays.
 
 Test command:
 ```sh

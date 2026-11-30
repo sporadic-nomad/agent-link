@@ -1,0 +1,354 @@
+//! Which CLI versions allow extra accounts, and the folders that instances use.
+//!
+//! [`account_decision`] is the only place that decides what the evidence allows. It's pure,
+//! so a UI, a change and a launch always agree. The folder checks look at the real files,
+//! but never change any. Only [`create`] and [`remove_if_empty`] do.
+
+use std::fs::{self, DirBuilder};
+use std::io::ErrorKind;
+use std::path::{Component, Path, PathBuf, is_separator};
+
+use agent_link::agent::SeparationEvidence;
+
+use crate::driver::{DriverRegistry, Platform};
+use crate::id::InstanceId;
+use crate::instance::AgentInstanceConfig;
+
+/// Whether extra accounts are allowed. Get one from [`account_decision`], or for one
+/// instance from [`AgentInstanceConfig::account_decision`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AccountDecision {
+    /// This exact version passed on this platform.
+    Tested,
+    /// Allowed, because an earlier version passed and this one has no known problem.
+    /// **Show a warning** on each account, and before creating one.
+    Untested,
+    /// Not allowed. See [`allows`](Self::allows) for what still is.
+    Blocked(AccountBlock),
+}
+
+/// Why extra accounts aren't allowed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum AccountBlock {
+    /// No version has passed on this platform, or the agent's config folder can't be
+    /// chosen.
+    #[error("this agent's accounts haven't been shown to stay separate on this platform")]
+    NoEvidence,
+    /// The version is missing, isn't just numbers, or is a pre-release. **This can be
+    /// temporary, so check the version again before blocking anything.**
+    #[error("the installed version can't be read")]
+    UnreadableVersion,
+    /// It's older than the first version that passed on this platform.
+    #[error("the installed version is older than the first one that passed")]
+    TooOld,
+    /// Accounts are known to share a login in this version, even if it passed.
+    #[error("accounts can share a login in the installed version")]
+    KnownProblem,
+}
+
+/// Something to do with an extra account.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AccountAction {
+    /// Find its program, without starting it.
+    FindProgram,
+    /// Run `--version`.
+    CheckVersion,
+    /// Create it.
+    Create,
+    /// Start signing in.
+    SignIn,
+    /// Check if it's signed in.
+    CheckSignIn,
+    /// Look up its models.
+    ListModels,
+    /// Open it in a terminal.
+    OpenTerminal,
+    /// Use it in an app session.
+    StartAppSession,
+}
+
+impl AccountDecision {
+    /// Whether an extra account can do this now. Finding the program and checking its
+    /// version are always allowed, so a fixed version can be noticed.
+    ///
+    /// This is only about versions. Every process also needs the account's folder to exist.
+    pub fn allows(self, action: AccountAction) -> bool {
+        matches!(
+            action,
+            AccountAction::FindProgram | AccountAction::CheckVersion
+        ) || !matches!(self, Self::Blocked(_))
+    }
+}
+
+/// Decides whether extra accounts are allowed, from a profile's
+/// [`separation_evidence`](agent_link::agent::AgentProfile::separation_evidence) and the
+/// installed CLI's version, such as `1.2.3`. **It never applies to main accounts.**
+///
+/// - Only passes on this platform count. The lowest version that passed and later ones are
+///   allowed, but only versions that passed are [`Tested`](AccountDecision::Tested).
+/// - A known problem counts on every platform, and always blocks, even a version that
+///   passed.
+/// - A version is two or more numbers with dots between them. Missing numbers count as 0,
+///   so `2.3` is `2.3.0`. Anything else is unreadable. **That includes pre-releases**,
+///   because nothing shows if they have the same problems as their release.
+/// - Evidence that can't be read never allows more. A pass counts for nothing. A known
+///   problem covers every version on the side that can't be read. If its last version is
+///   before its first, it has no end.
+pub fn account_decision(
+    evidence: &[SeparationEvidence],
+    platform: Platform,
+    cli_version: Option<&str>,
+) -> AccountDecision {
+    use AccountDecision::{Blocked, Tested, Untested};
+
+    let passed = evidence.iter().filter_map(|evidence| match evidence {
+        SeparationEvidence::Passed {
+            cli_version,
+            os,
+            arch,
+            ..
+        } if Platform::new(os, arch) == platform => Version::parse(cli_version),
+        _ => None,
+    });
+    let passed: Vec<_> = passed.collect();
+    let Some(first) = passed.iter().min() else {
+        return Blocked(AccountBlock::NoEvidence);
+    };
+    let Some(version) = cli_version.and_then(Version::parse) else {
+        return Blocked(AccountBlock::UnreadableVersion);
+    };
+    if evidence.iter().any(|it| is_known_problem(it, &version)) {
+        Blocked(AccountBlock::KnownProblem)
+    } else if version < *first {
+        Blocked(AccountBlock::TooOld)
+    } else if passed.contains(&version) {
+        Tested
+    } else {
+        Untested
+    }
+}
+
+fn is_known_problem(evidence: &SeparationEvidence, version: &Version) -> bool {
+    let SeparationEvidence::KnownProblem {
+        first_version,
+        last_version,
+        ..
+    } = evidence
+    else {
+        return false;
+    };
+    let first = Version::parse(first_version);
+    let last = last_version.and_then(Version::parse);
+    let last = last.filter(|last| first.as_ref().is_none_or(|first| first <= last));
+    first.is_none_or(|first| first <= *version) && last.is_none_or(|last| *version <= last)
+}
+
+/// A release's version, as numbers. Zeros at the end are dropped, so that equal versions
+/// are equal, and the rest are in order.
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+struct Version(Vec<u64>);
+
+impl Version {
+    fn parse(text: &str) -> Option<Self> {
+        let numbers = text.split('.').map(|number| {
+            // `parse` also allows a `+`.
+            let is_number = number.bytes().all(|b| b.is_ascii_digit());
+            number.parse().ok().filter(|_| is_number)
+        });
+        let mut numbers: Vec<u64> = numbers.collect::<Option<_>>()?;
+        if numbers.len() < 2 {
+            return None;
+        }
+        while numbers.last() == Some(&0) {
+            numbers.pop();
+        }
+        Some(Self(numbers))
+    }
+}
+
+impl DriverRegistry {
+    /// The [decision](account_decision) for a driver's extra accounts, including new ones.
+    /// A driver has no evidence if it's unknown, or if its config folder can't be chosen.
+    pub fn account_decision(&self, driver_id: &str, cli_version: Option<&str>) -> AccountDecision {
+        let profile = self.profile(driver_id);
+        let evidence = profile
+            .filter(|profile| profile.config_dir_env().is_some())
+            .map_or(&[][..], |profile| profile.separation_evidence());
+        account_decision(evidence, self.platform(), cli_version)
+    }
+}
+
+impl AgentInstanceConfig {
+    /// The [decision](account_decision) for this account. **`None` means that it's a
+    /// built-in instance, so the rule never blocks it.** `id` is always this instance's ID,
+    /// and the version is its own program's.
+    pub fn account_decision(
+        &self,
+        id: &InstanceId,
+        drivers: &DriverRegistry,
+        cli_version: Option<&str>,
+    ) -> Option<AccountDecision> {
+        let is_account = id.as_str() != self.driver_id;
+        is_account.then(|| drivers.account_decision(&self.driver_id, cli_version))
+    }
+}
+
+/// What's wrong with a folder. It never holds a path.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum FolderProblem {
+    /// The home folder isn't known, so `~` can't be expanded, and nothing can be compared
+    /// with it.
+    #[error("the home folder isn't known")]
+    HomeUnknown,
+    /// It isn't an absolute path, or has `..` in it.
+    #[error("it must be an absolute path without `..`")]
+    NotAbsolute,
+    /// It doesn't exist.
+    #[error("the folder doesn't exist")]
+    Missing,
+    /// It isn't a folder.
+    #[error("it isn't a folder")]
+    NotFolder,
+    /// It's a symbolic link.
+    #[error("it can't be a link")]
+    Link,
+    /// It's the home folder.
+    #[error("it can't be the home folder")]
+    Home,
+    /// It's a filesystem root.
+    #[error("it can't be a filesystem root")]
+    Root,
+    /// Another instance of the same driver uses it.
+    #[error("another instance of this agent uses the same folder")]
+    Shared,
+    /// A new account's path, or its ID, is already used. Nothing there was changed.
+    #[error("the new account's path is already used")]
+    Exists,
+    /// The accounts folder is a link, or other users can change it.
+    #[error("the accounts folder is a link, or other users can change it")]
+    UnsafeRoot,
+    /// A new folder didn't get its private permissions. An example is a disk that doesn't
+    /// support them.
+    #[error("the new account's folder isn't private")]
+    NotPrivate,
+    /// It can't be checked or created.
+    #[error("the folder can't be used")]
+    Unavailable,
+}
+
+/// Checks a folder that the operator chose. Returns the exact text to save, where only a
+/// `~` at the start has been replaced. The caller also checks that it isn't shared.
+pub(crate) fn check_chosen(text: &str, home: Option<&Path>) -> Result<String, FolderProblem> {
+    let home = home.ok_or(FolderProblem::HomeUnknown)?;
+    let text = expand(text, home)?;
+    let path = Path::new(&text);
+    if !path.is_absolute() || path.components().any(|it| it == Component::ParentDir) {
+        return Err(FolderProblem::NotAbsolute);
+    }
+    let path = without_end(path);
+    let about = path
+        .symlink_metadata()
+        .map_err(|error| match error.kind() {
+            ErrorKind::NotFound | ErrorKind::NotADirectory => FolderProblem::Missing,
+            _ => FolderProblem::Unavailable,
+        })?;
+    if about.is_symlink() {
+        return Err(FolderProblem::Link);
+    }
+    if !about.is_dir() {
+        return Err(FolderProblem::NotFolder);
+    }
+    let real = path
+        .canonicalize()
+        .map_err(|_| FolderProblem::Unavailable)?;
+    if real.parent().is_none() {
+        return Err(FolderProblem::Root);
+    }
+    if real == real_path(home) {
+        return Err(FolderProblem::Home);
+    }
+    Ok(text)
+}
+
+/// Replaces a `~` at the start, alone or before a separator. Then `~name` isn't absolute,
+/// so it's refused later.
+fn expand(text: &str, home: &Path) -> Result<String, FolderProblem> {
+    let rest = text.strip_prefix('~');
+    let Some(rest) = rest.filter(|rest| rest.is_empty() || rest.starts_with(is_separator)) else {
+        return Ok(text.to_owned());
+    };
+    // With a separator at the start, `join` would replace the home folder.
+    let path = home.join(rest.trim_start_matches(is_separator));
+    let text = path.into_os_string().into_string();
+    text.map_err(|_| FolderProblem::HomeUnknown)
+}
+
+/// The same path without any `/` or `/.` at the end. **With one, the system follows a
+/// link**, even when asked not to.
+fn without_end(path: &Path) -> PathBuf {
+    path.components().collect()
+}
+
+/// Where a path really leads, to compare two of them. If some of it doesn't exist or can't
+/// be read, the rest is added as it is. **So another instance's broken folder never stops a
+/// change.** If the disk ignores case, what exists gets its real case, which has only been
+/// tested on macOS. What doesn't exist keeps the case that was written.
+pub(crate) fn real_path(path: &Path) -> PathBuf {
+    // Not recursive, because a long path could overflow the stack.
+    let mut existing = path.ancestors().filter_map(|existing| {
+        let real = existing.canonicalize().ok()?;
+        Some(real.join(path.strip_prefix(existing).ok()?))
+    });
+    existing.next().unwrap_or_else(|| path.to_owned())
+}
+
+/// Creates a new account's folder, and the accounts folder if it's missing. Only this user
+/// can open either one. **On other platforms than Unix, they get the permissions of the
+/// folder above, and nothing checks them.**
+///
+/// The new folder's path can't exist, not even as a broken link. If this fails, nothing is
+/// left there.
+pub(crate) fn create(root: &Path, folder: &Path) -> Result<(), FolderProblem> {
+    let mut builder = DirBuilder::new();
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+    builder
+        .recursive(true)
+        .create(root)
+        .map_err(|_| FolderProblem::Unavailable)?;
+    // Anyone who can change this folder could replace the new one.
+    if !is_folder(&without_end(root), |mode| mode & 0o022 == 0) {
+        return Err(FolderProblem::UnsafeRoot);
+    }
+    let created = builder.recursive(false).create(folder);
+    created.map_err(|error| match error.kind() {
+        ErrorKind::AlreadyExists => FolderProblem::Exists,
+        _ => FolderProblem::Unavailable,
+    })?;
+    // The umask can remove permissions, and some disks don't have any.
+    if !is_folder(folder, |mode| mode & 0o777 == 0o700) {
+        remove_if_empty(folder);
+        return Err(FolderProblem::NotPrivate);
+    }
+    Ok(())
+}
+
+/// Whether this is a folder and not a link, and its permissions pass. Only Unix checks
+/// those.
+fn is_folder(path: &Path, has_mode: impl Fn(u32) -> bool) -> bool {
+    path.symlink_metadata().is_ok_and(|about| {
+        #[cfg(unix)]
+        let mode = std::os::unix::fs::MetadataExt::mode(&about);
+        #[cfg(not(unix))]
+        let mode = 0o700;
+        about.is_dir() && has_mode(mode)
+    })
+}
+
+/// Removes a new account's folder after its save failed. If it isn't empty, it stays, and
+/// its path is never used again. On Unix, this never follows or removes a link.
+pub(crate) fn remove_if_empty(folder: &Path) {
+    // Whatever goes wrong, the folder stays, and that's safe.
+    let _ = fs::remove_dir(folder);
+}

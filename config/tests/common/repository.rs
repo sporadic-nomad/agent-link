@@ -1,6 +1,6 @@
 //! A settings row in memory. It can fail, lose results and let another engine go first.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use agent_link_config::{
@@ -32,6 +32,8 @@ struct State {
     faults: VecDeque<Option<Fault>>,
     /// Run just before each of the next writes, like another engine.
     hooks: VecDeque<Hook>,
+    /// Run just before the load with this number, counting from 1.
+    load_hooks: BTreeMap<usize, Hook>,
 }
 
 #[derive(Default)]
@@ -52,6 +54,11 @@ impl MemoryRepository {
     pub fn put(&self, revision: u64, json: impl Into<String>) {
         let json = json.into();
         self.state().row = Some(StoredSettings { revision, json });
+    }
+
+    /// Removes the row without checks. This isn't recorded as a write.
+    pub fn remove(&self) {
+        self.state().row = None;
     }
 
     pub fn row(&self) -> Option<(u64, String)> {
@@ -80,6 +87,13 @@ impl MemoryRepository {
     /// Queues something to run just before one more write.
     pub fn before_write(&self, hook: impl FnOnce() + Send + 'static) {
         self.state().hooks.push_back(Box::new(hook));
+    }
+
+    /// Queues something to run just before a later load. The next one is 1.
+    pub fn before_load(&self, later: usize, hook: impl FnOnce() + Send + 'static) {
+        let mut state = self.state();
+        let number = state.loads + later;
+        state.load_hooks.insert(number, Box::new(hook));
     }
 
     fn state(&self) -> MutexGuard<'_, State> {
@@ -116,8 +130,17 @@ impl MemoryRepository {
 
 impl SettingsRepository for MemoryRepository {
     fn load(&self) -> Result<Option<StoredSettings>, RepositoryError> {
+        // As for writes, nothing can be locked while a hook runs.
+        let hook = {
+            let mut state = self.state();
+            state.loads += 1;
+            let number = state.loads;
+            state.load_hooks.remove(&number)
+        };
+        if let Some(hook) = hook {
+            hook();
+        }
         let mut state = self.state();
-        state.loads += 1;
         match state.load_errors.pop_front().flatten() {
             Some(error) => Err(error),
             None => Ok(state.row.clone()),

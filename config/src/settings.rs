@@ -10,7 +10,7 @@ use crate::check::{self, InvalidSettings};
 use crate::driver::DriverRegistry;
 use crate::host::{Host, RoleDefault};
 use crate::id::{InstanceId, McpServerId, RoleId};
-use crate::instance::{AgentInstanceConfig, NamedValue};
+use crate::instance::{AgentInstanceConfig, NamedValue, SecretRef, StoredValue};
 use crate::store;
 
 /// The document version that this release reads and saves. Older ones are upgraded, and
@@ -69,6 +69,24 @@ impl AgentSettings {
             }
         }
         added
+    }
+
+    /// Every secret that the document uses, including MCP servers' and unknown drivers'.
+    pub(crate) fn secrets(&self) -> BTreeSet<&SecretRef> {
+        let instances = self.instances.values();
+        let variables = instances.clone().flat_map(|it| &it.environment);
+        let servers = self.mcp_servers.values();
+        let servers = servers.flat_map(|server| match &server.transport {
+            McpTransport::Stdio { environment, .. } => environment,
+            McpTransport::Http { headers, .. } => headers,
+        });
+        let named = variables.chain(servers).map(|entry| &entry.value);
+        let fields = instances.flat_map(|it| it.driver_fields.values());
+        let secrets = named.chain(fields).filter_map(|value| match value {
+            StoredValue::Secret { reference } => Some(reference),
+            StoredValue::Plain { .. } => None,
+        });
+        secrets.collect()
     }
 
     /// Checks the whole document, as every load, upgrade and save does. It doesn't look at

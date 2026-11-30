@@ -40,8 +40,10 @@ const MAX_SAVES: usize = 3;
 /// One host's saved settings. Several engines can share a repository.
 pub struct SettingsStore {
     host: Host,
-    repository: Arc<dyn SettingsRepository>,
+    pub(crate) repository: Arc<dyn SettingsRepository>,
     upgrades: Vec<UpgradeStep>,
+    /// Random bits for a new account's ID, or `None` if there aren't any.
+    pub(crate) account_ids: fn() -> Option<u64>,
 }
 
 /// What a load found.
@@ -129,6 +131,7 @@ impl SettingsStore {
             host,
             repository,
             upgrades: UPGRADES.to_vec(),
+            account_ids: random_bits,
         }
     }
 
@@ -138,6 +141,15 @@ impl SettingsStore {
     #[must_use]
     pub fn with_upgrades(mut self, upgrades: Vec<UpgradeStep>) -> Self {
         self.upgrades = upgrades;
+        self
+    }
+
+    /// Replaces the random numbers for new accounts' IDs. **This is only for this crate's
+    /// tests.** In an app, IDs that can be guessed or repeated aren't safe.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn with_account_ids(mut self, account_ids: fn() -> Option<u64>) -> Self {
+        self.account_ids = account_ids;
         self
     }
 
@@ -247,6 +259,14 @@ impl SettingsStore {
         }
     }
 
+    /// The settings in a row that another engine saved, if they can be used. This saves
+    /// nothing, so a later load still does any upgrade.
+    pub(crate) fn settings_in(&self, row: &StoredSettings) -> Option<AgentSettings> {
+        let (mut settings, _) = self.decode(row).ok()?;
+        settings.add_builtins(self.host.drivers());
+        Some(settings)
+    }
+
     /// Returns the current document, and the text to save if it had to be upgraded.
     ///
     /// The version comes first, because nothing else in a newer document can be relied on.
@@ -305,6 +325,12 @@ impl SettingsStore {
         let json = check::to_json(&settings, &BTreeSet::new(), version).ok()?;
         Some((settings, (found < version).then_some(json)))
     }
+}
+
+fn random_bits() -> Option<u64> {
+    let mut bits = [0; 8];
+    getrandom::fill(&mut bits).ok()?;
+    Some(u64::from_ne_bytes(bits))
 }
 
 /// The only part of a document that every release can read. Later ones can't change it.

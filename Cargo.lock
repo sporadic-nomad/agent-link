@@ -34,8 +34,10 @@ name = "agent-link-config"
 version = "0.1.0"
 dependencies = [
  "agent-link",
+ "getrandom 0.4.2",
  "serde",
  "serde_json",
+ "tempfile",
  "thiserror 2.0.18",
 ]
 
