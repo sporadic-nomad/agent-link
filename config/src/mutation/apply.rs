@@ -117,7 +117,16 @@ impl<'a> Change<'a> {
             M::SetInstanceExtraArgs {
                 instance_id: id,
                 value,
-            } => self.instance(&id)?.1.extra_args = value,
+            } => {
+                let drivers = self.host.drivers();
+                let (driver, instance) = self.instance(&id)?;
+                crate::check::check_optional(&value)
+                    .map_err(|why| invalid(&id, "extra_args", why))?;
+                let profile = drivers.profile(&driver.id).expect("registered driver");
+                crate::resolve::extra_args(driver, profile.as_ref(), value.as_deref(), None)
+                    .map_err(|why| rejected(&id, "extra_args", why))?;
+                instance.extra_args = value;
+            }
             M::SetInstanceCredentialInheritance {
                 instance_id: id,
                 value,

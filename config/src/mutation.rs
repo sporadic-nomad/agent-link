@@ -471,6 +471,9 @@ pub enum MissingItem {
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
 pub enum ChangeProblem {
+    /// User arguments could not be split or conflict with a managed option.
+    #[error(transparent)]
+    Arguments(#[from] crate::ArgumentProblem),
     /// This version doesn't know the instance's driver. Its settings are kept, but they
     /// can't change, and roles can't use it. An extra account can still be removed.
     #[error("this version doesn't know its agent")]

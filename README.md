@@ -67,7 +67,7 @@ for cursor scope and file-log lifetimes.
 The workspace also contains four separate crates. None has been published, and all of them
 leave core dependencies, default features and Drop behavior unchanged.
 `agent-link-config` holds [agent settings and versioned secrets](docs/workspace-crates.md#agent-link-config-config).
-Its settings store can retire a credential while the secret backend is busy.
+It resolves roles and layered overrides into launch records and redacted previews. Its settings store can retire a credential while the secret backend is busy.
 For `agent-link-supervisor`, `agent-link-daemon` and `agent-link-http`, see *Optional
 presentation and supervision layers* below. Default Cargo commands select `agent-link`;
 shared static/full and MSRV gates include all five workspace packages.

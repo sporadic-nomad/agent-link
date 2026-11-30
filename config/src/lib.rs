@@ -1,7 +1,7 @@
 //! Agent settings for applications built on [`agent_link`].
 //!
 //! For now, this crate describes agents, checks the host's configuration, and loads and
-//! changes the saved settings. It stores versioned secrets and starts no processes.
+//! changes the saved settings. It stores versioned secrets and resolves launches without starting a process.
 //!
 //! - [`DriverRegistry`] describes each agent: what it supports on each [`Transport`], how to
 //!   sign in, whether extra accounts are possible, and its own form fields
@@ -29,6 +29,9 @@
 //!   [`SettingsStore::start_secret_recovery`] at host startup to reclaim crash leftovers.
 //!   The optional `keychain` feature enables macOS Keychain. Plaintext requires an
 //!   explicitly configured directory.
+//! - [`resolve`] applies saved and one-time choices to one selected instance. The result
+//!   carries a [`ConversationBinding`], a launch fingerprint, a record and a redacted
+//!   preview. Account admission and runtime folder checks precede any later secret read.
 //! - [`account_decision`] decides which CLI versions allow extra accounts. **Use it for
 //!   every later action too**, because a new version can have a known problem. It never
 //!   blocks main accounts, finding the program or checking its version.
@@ -86,6 +89,7 @@ mod id;
 mod instance;
 mod mutation;
 mod repository;
+mod resolve;
 mod secret_worker;
 mod secrets;
 mod settings;
@@ -116,6 +120,10 @@ pub use mutation::{
 pub use repository::{
     CleanupClaim, CleanupScope, CommitOutcome, RepositoryError, ReserveError, SettingsCommit,
     SettingsRepository, StoredSettings,
+};
+pub use resolve::{
+    ArgumentProblem, ArgvChip, ChipRemoval, ConversationBinding, LaunchOverrides, LaunchPatch,
+    LaunchPreview, LaunchRecord, LaunchStatus, LaunchTarget, ResolveError, ResolvedLaunch, resolve,
 };
 pub use settings::{AgentSettings, McpServerConfig, McpTransport, SCHEMA_VERSION};
 pub use store::{

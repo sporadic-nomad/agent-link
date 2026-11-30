@@ -8,6 +8,12 @@ format. Versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### Added
 
+- `agent-link-config::resolve` resolves layered launch settings, account decisions and
+  conversation bindings without accessing a CLI or a secret store. Extra-argument edits
+  and launches share quoting and conflict checks. Registered profiles can report a
+  displayable conflict using `Error::ManagedArgument`.
+  [Launch resolution](docs/workspace-crates.md#launch-resolution)
+
 - Built-in Google Antigravity CLI profile (`antigravity`, launcher `agy`). Use
   `AcpClient` with `agy acp` for structured prompts and exact-session restore,
   or `Terminal` for a user-operated raw PTY. The installation probe leaves

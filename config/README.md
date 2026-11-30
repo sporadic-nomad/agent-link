@@ -3,7 +3,7 @@
 Agent settings for applications built on
 [`agent-link`](https://github.com/sporadic-nomad/agent-link). **For now, this crate
 describes agents, checks the host's configuration, and loads and changes the saved
-settings and their versioned secrets.** It starts no processes.
+settings and their versioned secrets, and resolves launch settings.** It starts no processes.
 
 - **`DriverRegistry`** describes the six built-in agents and any that the host adds: what
   each one supports in app sessions and terminals, how to sign in, whether extra accounts
@@ -22,6 +22,10 @@ settings and their versioned secrets.** It starts no processes.
   an explicitly configured private directory. Call `start_secret_recovery()` at startup
   to reclaim versions left by interrupted saves. Removing a secret can commit while the
   worker is busy. An unsupported backend leaves retired references journaled for later cleanup.
+- **`resolve`** takes loaded settings, a role or pinned instance, a transport, ordered
+  overrides and known status by instance. Its result exposes a redacted command preview,
+  a persistable launch record, a conversation binding and a launch fingerprint. It needs
+  no secret store, filesystem or running CLI.
 - **`account_decision`** decides which CLI versions allow extra accounts, using the
   profile's test results. It never affects main accounts.
 

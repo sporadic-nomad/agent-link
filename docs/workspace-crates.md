@@ -12,7 +12,7 @@ They are excluded from the published `agent-link` package on crates.io and do no
 
 ## `agent-link-config` (`config/`)
 
-Agent settings for a host application. For now, it describes agents, checks the host's configuration, and loads and changes the saved settings. It stores versioned secrets and starts no processes.
+Agent settings for a host application. For now, it describes agents, checks the host's configuration, and loads and changes the saved settings. It stores versioned secrets and resolves launch settings without starting a process.
 
 ```toml
 [dependencies]
@@ -115,6 +115,17 @@ All settings are one JSON document (`AgentSettings`) in one row, next to its rev
 - **For a change,** check only the setting that's changing. Then problems can be fixed one at a time, and they never stop other changes. Also use `final_env::check_name` when a variable is added or changed, because its list can grow too. Launches with a `FinalEnv` check it again. Before changing a field, make sure that the driver has it.
 - **For a launch,** there must be no `driver_problems`. It names each variable or field with a problem, but never shows its value. Terminals don't need `check_app_sessions`. Also check the arguments with `check_user_args`.
 - **If a secret field has a plain value,** never show or use it. It can be replaced, cleared or moved to the secret store.
+
+### Launch resolution
+
+Call `resolve` with settings from a ready load, a `LaunchTarget`, a transport, a `LaunchOverrides` and current `LaunchStatus` entries keyed by instance ID. Use `LaunchTarget::Instance` for a pinned conversation. Resolution works entirely in memory. Keep registered profiles' launch and argument mappings pure.
+
+Changes apply in order. A different saved selection drops earlier model, effort and server choices, including when a role and an explicit ID lead to the same instance. A missing field inherits. A null one-time field restores the instance setting, or the original target for the instance ID. A changed model retains an earlier effort only with affirmative evidence for that model. When the effort is explicitly chosen, unknown model facts permit a transport-supported effort. An explicit empty server list selects none. MCP attachments are disabled on all transports.
+
+- Use `record()` for persistence and `preview()` for display. The record carries only the IDs, CLI version, model, effort, configured environment names and MCP IDs. The preview includes managed arguments and environment names. The model and effort chips include executable settings mutations. Extra argument words and environment values stay out of both views.
+- Compare the complete `ConversationBinding` before resuming history. Its account key covers exact folder text, effective credential inheritance, configured routing variables and routing fields. Compare `launch_key()` to detect changes that require reopening a process. Keys use SHA-256 over named, length-prefixed components in separate versioned domains. Secret inputs use their stored references.
+- For an extra account, inspect `account_decision()` and its `allows(action)` before starting anything. Show the untested warning when applicable. The result carries `peer_folders()` for a fresh filesystem check before each process, including disabled peers. A missing peer path represents the built-in instance's default in that process environment. These paths belong only to the runtime check.
+- `set_instance_extra_args` and resolution split the saved text into shell-style words without invoking a shell or expanding variables. Both call the registered profile's argument check and reserve driver field options. A host profile can return `Error::ManagedArgument` with the static option, subcommand or configuration key for a named diagnostic. Other free-form host errors can contain private values and are redacted.
 
 ### Changing Settings
 

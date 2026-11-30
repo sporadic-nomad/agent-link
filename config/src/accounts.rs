@@ -148,6 +148,11 @@ fn is_known_problem(evidence: &SeparationEvidence, version: &Version) -> bool {
 #[derive(PartialEq, Eq, PartialOrd, Ord)]
 struct Version(Vec<u64>);
 
+/// Whether a status value is a numeric release, safe to copy into launch records.
+pub(crate) fn is_version(text: &str) -> bool {
+    Version::parse(text).is_some()
+}
+
 impl Version {
     fn parse(text: &str) -> Option<Self> {
         let numbers = text.split('.').map(|number| {

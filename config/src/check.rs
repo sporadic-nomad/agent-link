@@ -298,7 +298,7 @@ fn check_text(text: &str) -> Result {
     check_value(text)
 }
 
-fn check_optional(text: &Option<String>) -> Result {
+pub(crate) fn check_optional(text: &Option<String>) -> Result {
     text.as_deref().map_or(Ok(()), check_text)
 }
 

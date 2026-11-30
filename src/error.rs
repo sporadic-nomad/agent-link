@@ -24,6 +24,11 @@ pub enum Error {
     /// The caller passed a value the crate refuses (e.g. a cwd that is not a directory).
     #[error("invalid input: {0}")]
     InvalidInput(String),
+    /// A profile refused an operator argument. Supply the fixed option, subcommand or
+    /// config key from the profile's rules. Hosts can display this name safely.
+    #[cfg(feature = "agent")]
+    #[error("extra arguments cannot use {0}")]
+    ManagedArgument(&'static str),
     /// Input exceeds a configured per-message byte limit. Nothing was queued.
     #[error("input is too large: {size} bytes exceeds the {limit}-byte limit")]
     InputTooLarge {

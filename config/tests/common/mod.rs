@@ -44,6 +44,10 @@ pub struct TestProfile {
     pub evidence: &'static [SeparationEvidence],
     /// Refused by `check_user_args` and `check_user_env`.
     pub refused: &'static [&'static str],
+    /// Optional prefix whose error deliberately repeats an operator argument.
+    pub private_arg_error: Option<&'static str>,
+    /// Like `private_arg_error`, but only while building the RPC command.
+    pub private_rpc_error: Option<&'static str>,
     /// Variables that its RPC launches always set.
     pub rpc_env: &'static [&'static str],
     /// Variables that its terminal launches always set.
@@ -168,7 +172,19 @@ impl AgentProfile for TestProfile {
     }
 
     fn check_user_args(&self, args: &[String]) -> Result<()> {
-        args.iter().try_for_each(|arg| self.check(arg))
+        for arg in args {
+            if let Some(name) = self.refused.iter().find(|name| **name == arg) {
+                return Err(Error::ManagedArgument(name));
+            }
+            if self
+                .private_arg_error
+                .is_some_and(|prefix| arg.starts_with(prefix))
+            {
+                // A third-party diagnostic can repeat the entire private argument.
+                return Err(Error::InvalidInput(format!("invalid {arg}")));
+            }
+        }
+        Ok(())
     }
 
     fn check_user_env(&self, name: &str) -> Result<()> {
@@ -182,6 +198,12 @@ impl AgentProfile for TestProfile {
     fn rpc_launch_with_options(&self, options: &RpcLaunchOptions) -> Result<RpcLaunch> {
         if !self.rpc {
             return Err(Error::Unsupported("RPC launches".into()));
+        }
+        if self
+            .private_rpc_error
+            .is_some_and(|prefix| options.extra_args.iter().any(|arg| arg.starts_with(prefix)))
+        {
+            return Err(Error::Unsupported(options.extra_args.join(" ")));
         }
         if let Some(choice) = &options.model {
             self.check_choice(choice)?;

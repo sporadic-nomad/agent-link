@@ -1,0 +1,947 @@
+//! Resolution uses only the selected account's settings and already known facts.
+mod common;
+
+use Transport::{AppSession, Terminal};
+use agent_link::agent::SeparationEvidence;
+use agent_link_config::*;
+use common::{TestProfile, repository::MemoryRepository};
+use serde_json::{Value, json};
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+const EVIDENCE: &[SeparationEvidence] = &[SeparationEvidence::passed(
+    "2.0",
+    "fixture",
+    "cpu",
+    "2026-01-01",
+)];
+const ACCOUNT: &str = "robot_0123456789abcdef";
+const OTHER: &str = "robot_fedcba9876543210";
+const PRIVATE: &str = "private-marker";
+
+fn id(s: &str) -> InstanceId {
+    InstanceId::new(s).unwrap()
+}
+fn role() -> RoleId {
+    RoleId::new("author").unwrap()
+}
+fn direct(s: &str) -> LaunchTarget {
+    LaunchTarget::Instance(id(s))
+}
+fn secret(s: &str) -> StoredValue {
+    StoredValue::Secret {
+        reference: SecretRef {
+            id: SecretId::new(s).unwrap(),
+            backend: SecretBackendKind::OsKeychain,
+        },
+    }
+}
+
+struct Fixture {
+    host: Host,
+    settings: AgentSettings,
+    status: BTreeMap<InstanceId, LaunchStatus>,
+}
+impl Fixture {
+    fn new() -> Self {
+        let mut registry = DriverRegistry::builtin_on(Platform::new("fixture", "cpu"));
+        let robot = TestProfile {
+            config_dir: Some("ROBOT_HOME"),
+            keys: &["API_KEY"],
+            routing: &["ENDPOINT"],
+            login_storage: &["LOGIN"],
+            refused: &["--owned"],
+            private_arg_error: Some("--opaque="),
+            private_rpc_error: Some("--terminal-only="),
+            evidence: EVIDENCE,
+            listed_efforts: &["deep", "brisk"],
+            ..TestProfile::full("robot")
+        };
+        registry
+            .register(
+                robot
+                    .driver()
+                    .with_field(
+                        FieldDescriptor::password(
+                            "identity",
+                            "Identity",
+                            FieldTarget::environment("IDENTITY"),
+                        )
+                        .routing(),
+                    )
+                    .with_field(FieldDescriptor::text(
+                        "detail",
+                        "Detail",
+                        FieldTarget::argument("--detail"),
+                    )),
+            )
+            .unwrap();
+        for (name, allows_args) in [("rpc_only", true), ("no_args", false)] {
+            let profile = TestProfile {
+                rpc: true,
+                overrides: agent_link::agent::RpcOverrides::default()
+                    .with_launcher(true)
+                    .with_extra_args(allows_args),
+                ..TestProfile::new(name)
+            };
+            registry
+                .register(profile.driver().without_terminal())
+                .unwrap();
+        }
+        let config = HostConfig::new(
+            vec![RoleDescriptor::new(
+                role(),
+                "Author",
+                RoleDefault::Instance(id("robot")),
+            )],
+            std::env::temp_dir().join("unused-accounts"),
+            SecretBackendConfig::OsKeychain {
+                service: "test".into(),
+            },
+        );
+        let host = Host::new(config, registry).unwrap();
+        let settings = AgentSettings::new(host.drivers());
+        Self {
+            host,
+            settings,
+            status: BTreeMap::new(),
+        }
+    }
+    fn edit(&mut self, s: &str) -> &mut AgentInstanceConfig {
+        self.settings.instances.get_mut(&id(s)).unwrap()
+    }
+    fn get(
+        &self,
+        target: LaunchTarget,
+        transport: Transport,
+        saved: &[LaunchPatch],
+        once: Option<&LaunchPatch>,
+    ) -> Result<ResolvedLaunch, ResolveError> {
+        resolve(
+            &self.host,
+            &self.settings,
+            target,
+            transport,
+            LaunchOverrides { saved, once },
+            &self.status,
+        )
+    }
+    fn launch(&self, s: &str) -> ResolvedLaunch {
+        self.get(direct(s), AppSession, &[], None).unwrap()
+    }
+    fn keys(&self, s: &str) -> (String, String) {
+        let r = self.launch(s);
+        (r.binding().account_key.clone(), r.launch_key().into())
+    }
+    fn account(&mut self, s: &str, folder: &str) {
+        let mut instance = AgentInstanceConfig::new("robot");
+        instance.config_dir = Some(folder.into());
+        self.settings.instances.insert(id(s), instance);
+    }
+}
+fn patch(model: Option<&str>, effort: Option<&str>) -> LaunchPatch {
+    LaunchPatch {
+        model: model.map(|s| Some(s.into())),
+        effort: effort.map(|s| Some(s.into())),
+        ..Default::default()
+    }
+}
+
+#[test]
+fn effort_provenance_and_exact_one_time_resets() {
+    let mut f = Fixture::new();
+    let i = f.edit("robot");
+    i.model = Some("base".into());
+    i.model_options.insert("effort".into(), "deep".into());
+    f.status.entry(id("robot")).or_default().model_efforts = BTreeMap::from([
+        ("verified".into(), vec!["deep".into()]),
+        ("limited".into(), vec!["brisk".into()]),
+    ]);
+    let reset_model = LaunchPatch {
+        model: Some(None),
+        ..Default::default()
+    };
+    let reset_effort = LaunchPatch {
+        effort: Some(None),
+        ..Default::default()
+    };
+    for (saved, once, model, effort) in [
+        (vec![], None, "base", Some("deep")),
+        (
+            vec![patch(Some("verified"), None)],
+            None,
+            "verified",
+            Some("deep"),
+        ),
+        (vec![patch(Some("unknown"), None)], None, "unknown", None),
+        (vec![patch(Some("limited"), None)], None, "limited", None),
+        (
+            vec![patch(Some("unknown"), Some("brisk"))],
+            None,
+            "unknown",
+            Some("brisk"),
+        ),
+        (
+            vec![patch(None, Some("brisk")), patch(Some("limited"), None)],
+            None,
+            "limited",
+            Some("brisk"),
+        ),
+        (
+            vec![patch(Some("unknown"), None), patch(None, Some("deep"))],
+            None,
+            "unknown",
+            Some("deep"),
+        ),
+        (
+            vec![patch(Some("verified"), None), reset_model.clone()],
+            None,
+            "verified",
+            Some("deep"),
+        ),
+        (
+            vec![patch(Some("verified"), None)],
+            Some(reset_model),
+            "base",
+            Some("deep"),
+        ),
+        (
+            vec![patch(Some("verified"), Some("deep"))],
+            Some(reset_effort),
+            "verified",
+            Some("deep"),
+        ),
+    ] {
+        let r = f
+            .get(direct("robot"), AppSession, &saved, once.as_ref())
+            .unwrap();
+        assert_eq!(
+            (r.record().model.as_deref(), r.record().effort.as_deref()),
+            (Some(model), effort)
+        );
+    }
+    for saved in [
+        vec![patch(Some("limited"), Some("deep"))],
+        vec![patch(Some("limited"), None), patch(None, Some("deep"))],
+        vec![patch(Some("unknown"), Some("invalid"))],
+    ] {
+        assert!(matches!(
+            f.get(direct("robot"), AppSession, &saved, None),
+            Err(ResolveError::UnsupportedEffort)
+        ));
+    }
+}
+
+#[test]
+fn changing_saved_selection_clears_earlier_fields_even_when_role_uses_same_id() {
+    let mut f = Fixture::new();
+    f.edit("robot").model = Some("base".into());
+    let saved = LaunchPatch {
+        mcp_servers: Some(Some(vec![McpServerId::new("missing").unwrap()])),
+        ..patch(Some("previous"), Some("deep"))
+    };
+    let explicit = LaunchPatch {
+        instance_id: Some(Some(id("robot"))),
+        ..Default::default()
+    };
+    let back = LaunchPatch {
+        instance_id: Some(None),
+        ..Default::default()
+    };
+    let target = LaunchTarget::Role(role());
+    for (layers, once, expected) in [
+        (vec![saved.clone(), explicit.clone()], None, "base"),
+        (vec![explicit.clone(), saved.clone()], Some(back), "base"),
+        (
+            vec![saved.clone()],
+            Some(LaunchPatch {
+                model: Some(Some("new".into())),
+                ..explicit.clone()
+            }),
+            "new",
+        ),
+        (
+            vec![
+                explicit.clone(),
+                patch(Some("previous"), None),
+                explicit.clone(),
+            ],
+            None,
+            "previous",
+        ),
+        (
+            vec![saved],
+            Some(LaunchPatch {
+                mcp_servers: Some(Some(vec![])),
+                ..Default::default()
+            }),
+            "previous",
+        ),
+    ] {
+        let r = f
+            .get(target.clone(), AppSession, &layers, once.as_ref())
+            .unwrap();
+        assert_eq!(r.record().model.as_deref(), Some(expected));
+        assert!(r.record().mcp_server_ids.is_empty());
+    }
+    let missing = LaunchPatch {
+        mcp_servers: Some(Some(vec![McpServerId::new("missing").unwrap()])),
+        ..Default::default()
+    };
+    assert!(
+        f.get(
+            target.clone(),
+            AppSession,
+            std::slice::from_ref(&missing),
+            None
+        )
+        .is_err()
+    );
+    let reset = LaunchPatch {
+        mcp_servers: Some(None),
+        ..Default::default()
+    };
+    assert!(f.get(target, AppSession, &[missing], Some(&reset)).is_ok());
+}
+
+#[test]
+fn selection_and_transport_errors_never_substitute_a_different_instance() {
+    let mut f = Fixture::new();
+    for agent in [
+        "claude",
+        "codex",
+        "opencode",
+        "pi",
+        "antigravity",
+        "cursor",
+        "robot",
+    ] {
+        assert!(f.get(direct(agent), Terminal, &[], None).is_ok());
+        assert_eq!(
+            f.get(direct(agent), AppSession, &[], None).is_ok(),
+            agent != "cursor"
+        );
+    }
+    f.settings.roles.insert(role(), id("cursor"));
+    assert!(
+        f.get(LaunchTarget::Role(role()), Terminal, &[], None)
+            .is_err()
+    );
+    assert!(
+        f.get(direct("cursor"), Terminal, &[LaunchPatch::default()], None)
+            .is_err()
+    );
+    f.settings
+        .instances
+        .insert(id("lost"), AgentInstanceConfig::new("lost"));
+    f.edit("claude").enabled = false;
+    for (agent, reason) in [
+        ("gone", "instance"),
+        ("lost", "driver"),
+        ("claude", "disabled"),
+    ] {
+        f.settings.roles.insert(role(), id(agent));
+        for target in [direct(agent), LaunchTarget::Role(role())] {
+            assert!(
+                f.get(target, AppSession, &[], None)
+                    .unwrap_err()
+                    .to_string()
+                    .contains(reason)
+            );
+        }
+    }
+    assert!(
+        f.get(
+            LaunchTarget::Role(RoleId::new("absent").unwrap()),
+            AppSession,
+            &[],
+            None
+        )
+        .is_err()
+    );
+    f.edit("opencode").model = Some("private-marker".into());
+    assert!(f.get(direct("opencode"), Terminal, &[], None).is_err());
+    f.status.entry(id("robot")).or_default().installed = Some(false);
+    assert!(f.get(direct("robot"), AppSession, &[], None).is_err());
+}
+
+#[test]
+fn saved_driver_problems_name_every_setting_and_stay_local() {
+    let mut f = Fixture::new();
+    f.account(ACCOUNT, "/unread/account");
+    let i = f.edit(ACCOUNT);
+    i.environment = ["LOGIN", "ROBOT_HOME"]
+        .map(|k| NamedValue::new(k, StoredValue::plain(PRIVATE)))
+        .into();
+    i.driver_fields
+        .insert("identity".into(), StoredValue::plain(PRIVATE));
+    f.settings.roles.insert(role(), id(ACCOUNT));
+    for target in [LaunchTarget::Role(role()), direct(ACCOUNT)] {
+        let err = f.get(target, Terminal, &[], None).unwrap_err();
+        for key in ["LOGIN", "ROBOT_HOME", "identity"] {
+            assert!(err.to_string().contains(key));
+        }
+        assert!(!format!("{err:?}{err}").contains(PRIVATE));
+    }
+    f.edit("robot")
+        .environment
+        .push(NamedValue::new("LOGIN", StoredValue::plain(PRIVATE)));
+    assert!(f.get(direct("robot"), Terminal, &[], None).is_ok());
+    for (agent, var) in [
+        ("robot", "ROBOT_HOME"),
+        ("claude", "CLAUDE_CODE_AUTO_COMPACT_WINDOW"),
+        ("cursor", "CURSOR_API_KEY"),
+        ("robot", "SHLVL"),
+    ] {
+        f.edit(agent).environment = vec![NamedValue::new(var, StoredValue::plain(PRIVATE))];
+        let err = f.get(direct(agent), Terminal, &[], None).unwrap_err();
+        assert!(err.to_string().contains(var));
+        assert!(!err.to_string().contains(PRIVATE));
+    }
+}
+
+#[derive(Default)]
+struct NeverSecrets(std::sync::atomic::AtomicUsize);
+impl SecretStore for NeverSecrets {
+    fn get(&self, _: &SecretId) -> Result<SecretValue, SecretError> {
+        self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        panic!("unexpected secret read")
+    }
+    fn put(&self, _: &SecretId, _: &SecretValue) -> Result<(), SecretError> {
+        self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        panic!("unexpected secret write")
+    }
+    fn delete(&self, _: &SecretId) -> Result<(), SecretError> {
+        self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        panic!("unexpected secret deletion")
+    }
+}
+
+#[test]
+fn argument_conflicts_reject_both_the_launch_and_the_edit_without_writing() {
+    let mut f = Fixture::new();
+    for (agent, args, name) in [
+        ("claude", "'private-marker", "quot"),
+        ("robot", "\"private-marker", "quot"),
+        ("claude", "--model=private-marker", "--model"),
+        (
+            "codex",
+            "-c 'model_provider=private-marker'",
+            "model_provider",
+        ),
+        ("claude", "'--autocompact'=private-marker", "--autocompact"),
+        ("claude", "--autocompact private-marker", "--autocompact"),
+        ("robot", "--detail=private-marker", "--detail"),
+        ("robot", "--owned", "--owned"),
+        ("robot", "--opaque=private-marker", "extra arguments"),
+    ] {
+        f.edit(agent).extra_args = Some(args.into());
+        let err = f.get(direct(agent), Terminal, &[], None).unwrap_err();
+        assert!(err.to_string().contains(name), "{err}");
+        assert!(!format!("{err:?}{err}").contains(PRIVATE));
+        let repo = MemoryRepository::with_row(9, serde_json::to_string(&f.settings).unwrap());
+        let store = SettingsStore::new(f.host.clone(), repo.clone()).with_secret_store(
+            Arc::new(NeverSecrets::default()),
+            Arc::new(SystemSecretClock),
+        );
+        let ctx = MutationContext::new(f.host.drivers(), None, |_| None);
+        let change = |value: Value| {
+            MutationRequest::from_json(json!({"expected_revision":9,"mutation":{
+            "type":"set_instance_extra_args","instance_id":agent,"value":value}}))
+            .unwrap()
+        };
+        let before = repo.row();
+        let err = store.mutate(change(json!(args)), &ctx).unwrap_err();
+        assert!(err.to_string().contains(name), "{err}");
+        assert!(!format!("{err:?}{err}").contains(PRIVATE));
+        assert_eq!(repo.row(), before);
+        // Repair this setting even if a different instance has a saved problem.
+        store.mutate(change(Value::Null), &ctx).unwrap();
+    }
+}
+
+#[test]
+fn quoted_words_records_previews_and_chips_are_independent_of_secret_storage() {
+    let mut f = Fixture::new();
+    let i = f.edit("claude");
+    i.program = Some("chosen-cli".into());
+    i.extra_args = Some("--add-dir 'private-marker folder'".into());
+    i.environment = vec![
+        NamedValue::new("VISIBLE_NAME", StoredValue::plain(PRIVATE)),
+        NamedValue::new("TOKEN", secret("secret_ref")),
+    ];
+    i.driver_fields
+        .insert("auto_compact_window".into(), StoredValue::plain("100000"));
+    f.status.entry(id("claude")).or_default().cli_version = Some("1.2.3".into());
+    for transport in [AppSession, Terminal] {
+        for (model, effort, kinds) in [
+            (None, None, vec![]),
+            (Some("sample"), None, vec!["set_instance_model"]),
+            (
+                Some("sample"),
+                Some("high"),
+                vec!["set_instance_model", "set_instance_model_option"],
+            ),
+        ] {
+            let i = f.edit("claude");
+            i.model = model.map(String::from);
+            i.model_options = effort
+                .map(|e| ("effort".into(), e.into()))
+                .into_iter()
+                .collect();
+            let repo = MemoryRepository::with_row(3, serde_json::to_string(&f.settings).unwrap());
+            let secrets = Arc::new(NeverSecrets::default());
+            let store = SettingsStore::new(f.host.clone(), repo)
+                .with_secret_store(secrets.clone(), Arc::new(SystemSecretClock));
+            let LoadedSettings::Ready { settings, .. } = store.load().unwrap() else {
+                panic!("expected ready settings")
+            };
+            let r = resolve(
+                &f.host,
+                &settings,
+                direct("claude"),
+                transport,
+                LaunchOverrides::default(),
+                &f.status,
+            )
+            .unwrap();
+            assert_eq!(r.extra_args(), ["--add-dir", "private-marker folder"]);
+            assert_eq!(
+                serde_json::to_value(r.record()).unwrap(),
+                json!({
+                "instance_id":"claude","driver_id":"claude","cli_version":"1.2.3","model":model,"effort":effort,
+                "env_keys":["TOKEN","VISIBLE_NAME"],"mcp_server_ids":[]})
+            );
+            assert_eq!(secrets.0.load(std::sync::atomic::Ordering::SeqCst), 0);
+            let preview = r.preview();
+            assert_eq!(preview.program, "chosen-cli");
+            assert!(preview.args.iter().any(|a| a == "--autocompact"));
+            assert!(preview.env_keys.iter().any(|k| k == "TOKEN"));
+            let shown = format!("{r:?} {} {}", json!(preview), json!(r.record()));
+            for hidden in [PRIVATE, "--add-dir", "secret_ref"] {
+                assert!(!shown.contains(hidden));
+            }
+            assert_eq!(preview.chips.len(), kinds.len());
+            for (chip, kind) in preview.chips.iter().zip(kinds) {
+                assert!(!chip.text.is_empty() && !chip.tooltip.is_empty());
+                let mutation = json!(&chip.remove);
+                let mut expected = json!({"type":kind,"instance_id":"claude","value":null});
+                if kind == "set_instance_model_option" {
+                    expected["option"] = json!("effort");
+                }
+                assert_eq!(mutation, expected);
+                let request =
+                    MutationRequest::from_json(json!({"expected_revision":3,"mutation":mutation}))
+                        .unwrap();
+                // Each chip is independently executable at the original revision.
+                let repo = MemoryRepository::with_row(3, serde_json::to_string(&settings).unwrap());
+                let store = SettingsStore::new(f.host.clone(), repo);
+                let outcome = store
+                    .mutate(
+                        request,
+                        &MutationContext::new(f.host.drivers(), None, |_| None),
+                    )
+                    .unwrap();
+                let changed = &outcome.settings.instances[&id("claude")];
+                assert!(changed.model_options.is_empty());
+                assert_eq!(changed.model.is_none(), kind == "set_instance_model");
+            }
+        }
+    }
+    f.edit("robot").extra_args =
+        Some(r#"--flag a' b'" c" "" escaped\ space 'literal $HOME' tail\ "#.into());
+    assert_eq!(
+        f.launch("robot").extra_args(),
+        [
+            "--flag",
+            "a b c",
+            "",
+            "escaped space",
+            "literal $HOME",
+            "tail "
+        ]
+    );
+}
+
+#[test]
+fn account_decisions_and_peer_paths_are_scoped_to_the_selected_instance() {
+    let mut f = Fixture::new();
+    f.account(ACCOUNT, "/exact/./account/");
+    f.account(OTHER, "/private-marker/off/");
+    f.edit(OTHER).enabled = false;
+    f.edit("claude").config_dir = Some("/other-driver/".into());
+    for (version, decision) in [
+        (Some("2.0"), AccountDecision::Tested),
+        (Some("2.1"), AccountDecision::Untested),
+        (Some("1.9"), AccountDecision::Blocked(AccountBlock::TooOld)),
+        (
+            None,
+            AccountDecision::Blocked(AccountBlock::UnreadableVersion),
+        ),
+    ] {
+        f.status.entry(id(ACCOUNT)).or_default().cli_version = version.map(String::from);
+        let r = f.launch(ACCOUNT);
+        assert_eq!(r.account_decision(), Some(decision));
+        assert!(decision.allows(AccountAction::CheckVersion));
+        assert_eq!(
+            r.account_decision()
+                .unwrap()
+                .allows(AccountAction::StartAppSession),
+            !matches!(decision, AccountDecision::Blocked(_))
+        );
+        assert_eq!(
+            r.peer_folders(),
+            [None, Some("/private-marker/off/".into())]
+        );
+        assert!(!format!("{r:?} {} {}", json!(r.record()), json!(r.preview())).contains(PRIVATE));
+    }
+    let before = f.keys(ACCOUNT);
+    f.edit("robot").config_dir = Some("/main/./".into());
+    f.edit(OTHER).config_dir = Some("/another//folder/".into());
+    assert_eq!(before, f.keys(ACCOUNT));
+    assert_eq!(
+        f.launch(ACCOUNT).peer_folders(),
+        [Some("/main/./".into()), Some("/another//folder/".into())]
+    );
+    assert!(f.launch("robot").peer_folders().is_empty());
+    assert_eq!(f.launch("robot").account_decision(), None);
+}
+
+#[test]
+fn keys_cover_effective_inputs_are_unambiguous_and_ignore_appearance_and_order() {
+    let mut f = Fixture::new();
+    f.edit("robot").environment = vec![
+        NamedValue::new("API_KEY", secret("first")),
+        NamedValue::new("ENDPOINT", StoredValue::plain("first")),
+    ];
+    f.edit("robot")
+        .driver_fields
+        .insert("identity".into(), secret("identity_a"));
+    let base = f.settings.clone();
+    let before = f.keys("robot");
+    for key in [&before.0, &before.1] {
+        assert_eq!(key.len(), 64);
+        assert!(key.bytes().all(|b| b.is_ascii_hexdigit()));
+    }
+    for (change, binding, launch) in [
+        ("inherit", true, true),
+        ("folder", true, true),
+        ("routing", true, true),
+        ("routing_secret", true, true),
+        ("field_secret", true, true),
+        ("api_key", false, true),
+        ("new_env", false, true),
+        ("args", false, true),
+        ("program", false, true),
+        ("model_provider", false, true),
+        ("field_arg", false, true),
+        ("appearance", false, false),
+        ("order", false, false),
+    ] {
+        f.settings = base.clone();
+        let i = f.edit("robot");
+        match change {
+            "inherit" => i.inherit_credentials = Some(false),
+            "folder" => i.config_dir = Some("/unread/./".into()),
+            "routing" => i.environment[1].value = StoredValue::plain("second"),
+            "routing_secret" => i.environment[1].value = secret("first"),
+            "field_secret" => {
+                i.driver_fields
+                    .insert("identity".into(), secret("identity_b"));
+            }
+            "api_key" => i.environment[0].value = secret("second"),
+            "new_env" => i
+                .environment
+                .push(NamedValue::new("OTHER", StoredValue::plain("first"))),
+            "args" => i.extra_args = Some("--extra".into()),
+            "program" => i.program = Some("other".into()),
+            "model_provider" => i.model = Some("vendor/new".into()),
+            "field_arg" => {
+                i.driver_fields
+                    .insert("detail".into(), StoredValue::plain("abc"));
+            }
+            "appearance" => {
+                i.display_name = Some("new name".into());
+                i.accent_color = Some("#123456".into());
+                i.custom_models.push("other".into());
+            }
+            "order" => i.environment.reverse(),
+            _ => unreachable!(),
+        }
+        let after = f.keys("robot");
+        assert_eq!(
+            (before.0 != after.0, before.1 != after.1),
+            (binding, launch),
+            "{change}"
+        );
+    }
+    f.edit("robot").model = Some("vendor/a".into());
+    let model = f.keys("robot");
+    f.edit("robot").model = Some("vendor-b/a".into());
+    let provider = f.keys("robot");
+    assert_eq!(model.0, provider.0);
+    assert_ne!(model.1, provider.1);
+    f.edit("robot")
+        .model_options
+        .insert("effort".into(), "brisk".into());
+    let effort = f.keys("robot");
+    assert_eq!(provider.0, effort.0);
+    assert_ne!(provider.1, effort.1);
+    let terminal = f.get(direct("robot"), Terminal, &[], None).unwrap();
+    assert_ne!(terminal.launch_key(), effort.1);
+    f.edit("robot").extra_args = Some("ab c".into());
+    let words = f.keys("robot");
+    f.edit("robot").extra_args = Some("a bc".into());
+    assert_ne!(words.1, f.keys("robot").1);
+    f.edit("robot").config_dir = Some("/unread/folder".into());
+    let path = f.keys("robot");
+    f.edit("robot").config_dir = Some("/unread/./folder".into());
+    assert_ne!(path.0, f.keys("robot").0);
+}
+
+#[test]
+fn profiles_check_actual_transport_arguments_and_real_field_values() {
+    let mut f = Fixture::new();
+    f.edit("robot").extra_args = Some("--terminal-only=private-marker".into());
+    assert!(f.get(direct("robot"), Terminal, &[], None).is_ok());
+    let err = f.get(direct("robot"), AppSession, &[], None).unwrap_err();
+    assert!(!format!("{err:?}{err}").contains(PRIVATE));
+    f.edit("robot").extra_args = None;
+    f.edit("robot")
+        .driver_fields
+        .insert("detail".into(), StoredValue::plain("--owned"));
+    let err = f.get(direct("robot"), Terminal, &[], None).unwrap_err();
+    assert!(err.to_string().contains("detail"));
+    assert!(!err.to_string().contains("--owned"));
+}
+
+#[test]
+fn layers_switch_to_the_new_instances_defaults_and_status() {
+    let mut f = Fixture::new();
+    f.edit("robot").model = Some("old-model".into());
+    f.edit("claude").model = Some("new-model".into());
+    f.edit("claude")
+        .model_options
+        .insert("effort".into(), "high".into());
+    for (instance, version) in [("robot", "2.0"), ("claude", "1.2.3")] {
+        f.status.entry(id(instance)).or_default().cli_version = Some(version.into());
+    }
+    let previous = patch(Some("earlier"), Some("deep"));
+    let choose = LaunchPatch {
+        instance_id: Some(Some(id("claude"))),
+        ..Default::default()
+    };
+    let selected = f
+        .get(
+            LaunchTarget::Role(role()),
+            AppSession,
+            &[previous.clone(), choose.clone()],
+            None,
+        )
+        .unwrap();
+    let record = selected.record();
+    assert_eq!(record.instance_id, id("claude"));
+    assert_eq!(
+        (
+            record.model.as_deref(),
+            record.effort.as_deref(),
+            record.cli_version.as_deref()
+        ),
+        (Some("new-model"), Some("high"), Some("1.2.3"))
+    );
+    let explicit = LaunchPatch {
+        instance_id: choose.instance_id,
+        ..patch(Some("mine"), Some("low"))
+    };
+    let selected = f
+        .get(
+            LaunchTarget::Role(role()),
+            AppSession,
+            &[previous, explicit],
+            None,
+        )
+        .unwrap();
+    assert_eq!(
+        (
+            selected.record().model.as_deref(),
+            selected.record().effort.as_deref()
+        ),
+        (Some("mine"), Some("low"))
+    );
+}
+
+#[test]
+fn resolved_environment_folder_and_keys_use_effective_account_defaults() {
+    let mut f = Fixture::new();
+    f.account(ACCOUNT, "/unread/./account/");
+    f.edit(ACCOUNT).environment = vec![NamedValue::new("API_KEY", secret("key_id"))];
+    f.edit(ACCOUNT)
+        .driver_fields
+        .insert("identity".into(), secret("identity_a"));
+    f.edit(ACCOUNT)
+        .driver_fields
+        .insert("detail".into(), StoredValue::plain("100"));
+    let result = f.launch(ACCOUNT);
+    assert_eq!(result.config_dir(), Some("/unread/./account/"));
+    assert_eq!(result.environment()["IDENTITY"], secret("identity_a"));
+    assert_eq!(result.field_args(), ["--detail", "100"]);
+    assert_eq!(
+        result.record().env_keys,
+        ["API_KEY", "IDENTITY", "ROBOT_HOME"]
+    );
+    assert!(!result.inherit_credentials());
+    assert!(f.launch("robot").inherit_credentials());
+    let before = f.keys(ACCOUNT);
+    let fields = std::mem::take(&mut f.edit(ACCOUNT).driver_fields);
+    f.edit(ACCOUNT)
+        .driver_fields
+        .extend(fields.into_iter().rev());
+    f.edit(ACCOUNT).inherit_credentials = Some(false);
+    assert_eq!(f.keys(ACCOUNT), before);
+    f.edit(ACCOUNT).inherit_credentials = Some(true);
+    let after = f.keys(ACCOUNT);
+    assert_ne!(before.0, after.0);
+    assert_ne!(before.1, after.1);
+    assert!(!result.inherit_credentials());
+    // References include their store. Different backends may have an entry with the same ID.
+    let mut replaced = secret("identity_a");
+    if let StoredValue::Secret { reference } = &mut replaced {
+        reference.backend = SecretBackendKind::PlaintextFile;
+    }
+    f.edit(ACCOUNT)
+        .driver_fields
+        .insert("identity".into(), replaced);
+    assert_ne!(after.0, f.keys(ACCOUNT).0);
+}
+
+#[test]
+fn a_dropped_effort_stays_cleared_until_a_later_layer_sets_or_resets_it() {
+    let mut f = Fixture::new();
+    f.edit("robot").model = Some("base".into());
+    f.edit("robot")
+        .model_options
+        .insert("effort".into(), "deep".into());
+    f.status
+        .entry(id("robot"))
+        .or_default()
+        .model_efforts
+        .insert("supports".into(), vec!["deep".into()]);
+    let saved = [patch(Some("unknown"), None), patch(Some("supports"), None)];
+    let result = f.get(direct("robot"), AppSession, &saved, None).unwrap();
+    assert_eq!(result.record().effort, None);
+    // Explicitly choosing the first model again is another model change. Its
+    // previously configured effort is not proof in the saved model catalogue.
+    let back = [patch(Some("supports"), None), patch(Some("base"), None)];
+    assert!(
+        f.get(direct("robot"), AppSession, &back, None)
+            .unwrap()
+            .record()
+            .effort
+            .is_none()
+    );
+    let reset = LaunchPatch {
+        effort: Some(None),
+        ..Default::default()
+    };
+    let result = f
+        .get(direct("robot"), AppSession, &saved, Some(&reset))
+        .unwrap();
+    assert_eq!(result.record().effort.as_deref(), Some("deep"));
+}
+
+#[test]
+fn chips_only_offer_mutations_that_remove_the_displayed_setting() {
+    let mut f = Fixture::new();
+    f.edit("robot").model = Some("base".into());
+    f.edit("robot")
+        .model_options
+        .insert("effort".into(), "deep".into());
+    for (layer, types) in [
+        (patch(Some("chosen"), Some("brisk")), vec![]),
+        (patch(None, Some("brisk")), vec!["set_instance_model"]),
+        // An explicitly pinned value survives clearing the identical instance setting.
+        (patch(Some("base"), Some("deep")), vec![]),
+    ] {
+        let r = f.get(direct("robot"), AppSession, &[layer], None).unwrap();
+        let found: Vec<_> = r
+            .preview()
+            .chips
+            .iter()
+            .map(|chip| json!(&chip.remove)["type"].clone())
+            .collect();
+        assert_eq!(found, types);
+    }
+}
+
+#[test]
+fn an_argument_edit_needs_a_transport_that_can_use_it() {
+    let mut f = Fixture::new();
+    for (agent, args, name) in [
+        ("no_args", "--some=private-marker", "extra arguments"),
+        ("rpc_only", "--", "--"),
+    ] {
+        f.edit(agent).extra_args = Some(args.into());
+        let err = f.get(direct(agent), AppSession, &[], None).unwrap_err();
+        assert!(err.to_string().contains(name), "{err}");
+        let repo = MemoryRepository::with_row(9, serde_json::to_string(&f.settings).unwrap());
+        let store = SettingsStore::new(f.host.clone(), repo.clone());
+        let before = repo.row();
+        let change = MutationRequest::from_json(json!({"expected_revision":9,"mutation":{
+            "type":"set_instance_extra_args","instance_id":agent,"value":args}}))
+        .unwrap();
+        let err = store
+            .mutate(
+                change,
+                &MutationContext::new(f.host.drivers(), None, |_| None),
+            )
+            .unwrap_err();
+        assert!(err.to_string().contains(name), "{err}");
+        assert!(!format!("{err:?}{err}").contains(PRIVATE));
+        assert_eq!(repo.row(), before);
+    }
+}
+
+#[test]
+fn builtin_previews_use_the_selected_transport_and_exclude_environment_values() {
+    let mut f = Fixture::new();
+    for (agent, transport, program, required_arg) in [
+        ("claude", AppSession, "claude", Some("--output-format")),
+        ("claude", Terminal, "claude", Some("bypassPermissions")),
+        ("codex", AppSession, "codex", Some("app-server")),
+        (
+            "codex",
+            Terminal,
+            "codex",
+            Some("--dangerously-bypass-approvals-and-sandbox"),
+        ),
+        ("pi", AppSession, "pi", Some("--mode")),
+        ("pi", Terminal, "pi", None),
+        ("antigravity", AppSession, "agy", Some("acp")),
+        (
+            "antigravity",
+            Terminal,
+            "agy",
+            Some("--dangerously-skip-permissions"),
+        ),
+        ("opencode", AppSession, "opencode", Some("acp")),
+        ("opencode", Terminal, "opencode", None),
+        ("cursor", Terminal, "cursor-agent", Some("--force")),
+    ] {
+        f.edit(agent).environment =
+            vec![NamedValue::new("LOCAL_NAME", StoredValue::plain(PRIVATE))];
+        let resolved = f.get(direct(agent), transport, &[], None).unwrap();
+        let preview = resolved.preview();
+        assert_eq!(preview.program, program);
+        if let Some(word) = required_arg {
+            assert!(
+                preview.args.iter().any(|a| a == word),
+                "{agent} {transport:?}"
+            );
+        } else {
+            assert!(preview.args.is_empty());
+        }
+        assert!(preview.env_keys.iter().any(|k| k == "LOCAL_NAME"));
+        assert!(!json!(preview).to_string().contains(PRIVATE));
+        assert!(preview.chips.is_empty());
+    }
+}

@@ -91,6 +91,9 @@ pub enum SignInSupport {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[non_exhaustive]
 pub struct DriverDescriptor {
+    // Only built-in argument diagnostics are audited for display.
+    #[serde(skip)]
+    pub(crate) builtin: bool,
     /// The profile's ID, which is also the ID of the driver's built-in instance.
     pub id: String,
     /// The agent's name for people.
@@ -133,6 +136,7 @@ pub struct Driver {
     fields: Vec<FieldDescriptor>,
     /// `None` means the ones that the profile lists.
     efforts: Option<Vec<String>>,
+    builtin: bool,
     sample_model: String,
     terminal: bool,
     terminal_model: bool,
@@ -146,6 +150,7 @@ impl Driver {
             profile,
             fields: Vec::new(),
             efforts: None,
+            builtin: false,
             sample_model: "model".into(),
             terminal: true,
             terminal_model: true,
@@ -204,7 +209,8 @@ impl Driver {
     /// Adds this crate's choices to a built-in profile.
     fn builtin(profile: Arc<dyn AgentProfile>) -> Self {
         let id = profile.id().to_owned();
-        let driver = Self::new(profile);
+        let mut driver = Self::new(profile);
+        driver.builtin = true;
         match id.as_str() {
             "claude" => driver.with_field(
                 FieldDescriptor::integer(
@@ -332,6 +338,7 @@ impl Driver {
                 if Platform::new(os, arch) == platform)
         });
         Ok(DriverDescriptor {
+            builtin: self.builtin,
             id: id.to_owned(),
             display_name: profile.display_name().to_owned(),
             homepage: profile.homepage().map(String::from),

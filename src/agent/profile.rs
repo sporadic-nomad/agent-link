@@ -994,6 +994,9 @@ pub trait AgentProfile: Send + Sync {
     /// check for conflicts, not a sandbox: unknown options are accepted, except Codex
     /// config keys and features. Default: accepts everything.
     ///
+    /// A registered profile can use [`Error::ManagedArgument`] to identify a conflict
+    /// with a static name. Settings hosts may redact its free-form errors.
+    ///
     /// Pass only the operator's words, already split. Arguments from the profile itself
     /// would be refused too. [`RpcLaunch::for_profile`] and
     /// [`DirectLaunchBuilder`](super::DirectLaunchBuilder) run this check on extra
