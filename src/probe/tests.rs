@@ -386,11 +386,11 @@ mod unix {
         let results = probe_agents_in(
             &[Arc::new(profile)],
             &path_only(dir.path()),
-            Duration::from_secs(2),
+            Duration::from_millis(500),
             Some("/bin/sh"),
         );
         assert_eq!(results["hangs"], result(false, None));
-        // 2 s, plus at most 2 s to reap the killed group; far from the 120 s sleep.
+        // The limit, plus at most 2 s to reap the killed group; far from the 120 s sleep.
         assert!(
             started.elapsed() < Duration::from_secs(30),
             "{:?}",
@@ -424,7 +424,8 @@ mod unix {
     }
 
     /// The command `run` starts: `/bin/sh -c <command>` (zsh and bash `-l -i -c`), `PATH` the
-    /// policy's effective one, with configured values and removals applied.
+    /// policy's effective one, with configured values and removals applied. An inherited
+    /// `SHELLOPTS` is removed, unless the policy sets it.
     #[test]
     fn the_probe_env_includes_config_and_the_spawns_path() {
         let mut env = EnvPolicy::default();
@@ -448,24 +449,30 @@ mod unix {
                 ("PATH".into(), Some("/opt/tools:/usr/bin".into())),
                 ("SECRET_TOKEN".into(), None),
                 ("CODEX_HOME".into(), Some("/elsewhere".into())),
+                ("SHELLOPTS".into(), None),
             ])
         );
 
         let zsh = Probe::new(&env, WAIT, Some("/bin/zsh")).shell_command_for("x");
         assert_eq!(zsh.get_args().collect::<Vec<_>>(), ["-l", "-i", "-c", "x"]);
 
-        // `PATH` as a spawn under the policy gets it (`EnvPolicy::apply`): a removed one
-        // with a prepend is the prepend alone; without a prepend there is none.
-        let path_of = |env: &EnvPolicy| {
+        let var_of = |env: &EnvPolicy, name: &str| {
             let cmd = Probe::new(env, WAIT, Some("/bin/sh")).shell_command_for("x");
             cmd.get_envs()
-                .find(|(k, _)| *k == "PATH")
+                .find(|(k, _)| *k == OsStr::new(name))
                 .map(|(_, v)| v.map(OsStr::to_owned))
         };
+        // With `xtrace`, Bash would print what startup files run. A policy that sets it wins.
+        let mut tracing = env.clone();
+        tracing.set("SHELLOPTS", "xtrace");
+        assert_eq!(var_of(&tracing, "SHELLOPTS"), Some(Some("xtrace".into())));
+
+        // `PATH` as a spawn under the policy gets it (`EnvPolicy::apply`): a removed one
+        // with a prepend is the prepend alone; without a prepend there is none.
         env.remove("PATH");
-        assert_eq!(path_of(&env), Some(Some("/opt/tools".into())));
+        assert_eq!(var_of(&env, "PATH"), Some(Some("/opt/tools".into())));
         env.path_prepend.clear();
-        assert_eq!(path_of(&env), Some(None), "removed");
+        assert_eq!(var_of(&env, "PATH"), Some(None), "removed");
     }
 
     /// REGRESSION ("checking installed agents takes 8 seconds and reports nothing"): every

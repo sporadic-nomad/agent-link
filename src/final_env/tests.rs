@@ -234,7 +234,7 @@ mod unix {
         let final_env = FinalEnv::new("/s3cret-path").without_inherited(["LISTED", "GONE"]);
         let program = Path::new("/my agents/agent");
         let build = |shell| {
-            let args = ["plain", "it's"];
+            let args = ["plain", "it's", "これは; touch /tmp/x"];
             final_env
                 .command(Some(shell), program, args, &policy)
                 .unwrap()
@@ -252,6 +252,11 @@ mod unix {
                 };
                 assert_eq!(flags, expected);
                 assert!(!line.contains("s3cret"), "{line}");
+                // No shell can misread ASCII, whatever its locale.
+                assert!(line.is_ascii(), "{line}");
+                for text in ["my agents", "plain", "it's", "touch"] {
+                    assert!(!line.contains(text), "{text} is in the line: {line}");
+                }
 
                 let kind = ShellKind::for_unix_shell(Path::new(shell));
                 let script = kind.quote_always(SCRIPT).unwrap();
@@ -266,19 +271,36 @@ mod unix {
                     .filter(|name| name.starts_with("AGENT_LINK_FINAL_"))
                     .collect();
                 temporary.sort_by_key(|name| rest.find(name).expect("an argument"));
-                let [key, listed, path] = temporary[..] else {
+                let [key, listed, path, program, plain, its, code] = temporary[..] else {
                     panic!("{temporary:?}");
                 };
                 // The locale's name shares their random part, and is never set here.
-                let locale = format!("{}_LOCALE", key.rsplit_once('_').unwrap().0);
+                let prefix = key.rsplit_once('_').unwrap().0;
+                let locale = format!("{prefix}_LOCALE");
                 assert_eq!(changes.get(OsStr::new(&locale)), None);
-                let its = kind.quote_always("it's").unwrap();
+                let command = [program, plain, its, code];
+                for (i, name) in command.iter().enumerate() {
+                    assert_eq!(*name, format!("{prefix}_ARG_{i}"));
+                }
+                let words = command_words_text(&command.map(String::from));
+                let lost = "?agent-link: an argument was lost}";
+                assert_eq!(
+                    words,
+                    format!(
+                        "\"${{{program}{lost}\" \"${{{plain}{lost}\" \"${{{its}{lost}\" \"${{{code}{lost}\""
+                    )
+                );
+                let words = kind.quote_always(&words).unwrap();
                 let expected = format!(
                     "'REMOVED' 'GONE' '--' 'KEY' '{key}' 'LISTED' '{listed}' 'PATH' '{path}' \
-                     '--' '{locale}' '/my agents/agent' 'plain' {its}"
+                     '--' '{locale}' {words} '{program} {plain} {its} {code}'"
                 );
                 assert_eq!(rest, expected);
                 let get = |name: &str| changes.get(OsStr::new(name)).cloned();
+                assert_eq!(get(program), set("/my agents/agent"));
+                assert_eq!(get(plain), set("plain"));
+                assert_eq!(get(its), set("it's"));
+                assert_eq!(get(code), set("これは; touch /tmp/x"));
                 assert_eq!(get(key), set("s3cret"));
                 assert_eq!(get(listed), set("s3cret too"));
                 assert_eq!(get(path), set("/s3cret-path"));
@@ -289,8 +311,8 @@ mod unix {
                 assert_eq!(get("GONE"), Some(None));
                 assert_eq!(get("PATH"), set("/prefix"));
                 assert_eq!(get("SHELLOPTS"), Some(None));
-                assert_eq!(changes.len(), 9, "{changes:?}");
-                for name in [key, listed, path] {
+                assert_eq!(changes.len(), 13, "{changes:?}");
+                for name in [key, listed, path, program, plain, its, code] {
                     assert!(shell_name(OsStr::new(name)).is_ok() && !name.ends_with("PATH"));
                     assert!(!seen.contains(&name.to_owned()), "{name} was used before");
                     seen.push(name.to_owned());
@@ -312,13 +334,65 @@ mod unix {
             .filter(|(name, _)| name.to_string_lossy().starts_with("AGENT_LINK_FINAL_"))
             .map(|(_, value)| value.clone().unwrap())
             .collect();
-        assert_eq!(temporary, ["/s3cret-path"]);
+        // The other one holds the program's path.
+        assert_eq!(temporary, ["/s3cret-path", "/my agents/agent"]);
 
         let not_utf8 = OsString::from_vec(b"/agent\xff".to_vec());
         let result = final_env.command(Some("/bin/sh"), Path::new(&not_utf8), [], &policy);
         assert!(matches!(result, Err(Error::InvalidInput(_))));
+        // Control characters are refused, as they were when arguments were on the line.
+        for (program, arg) in [("/agent\n", "x"), ("/agent", "a\nb"), ("/agent", "\u{1b}")] {
+            let result = final_env.command(Some("/bin/sh"), Path::new(program), [arg], &policy);
+            assert!(matches!(result, Err(Error::InvalidInput(_))), "{arg:?}");
+            assert!(
+                final_env
+                    .command(None, Path::new(program), [arg], &policy)
+                    .is_ok()
+            );
+        }
         let direct = final_env.command(None, Path::new(&not_utf8), [], &policy);
         assert_eq!(direct.unwrap().get_program(), not_utf8);
+    }
+
+    /// `/bin/sh` never gets `SHELLOPTS`, so the script has nothing to remove, which Bash
+    /// would refuse. A launch can remove it, as a lookup can, but never set it.
+    #[test]
+    fn shellopts_can_be_removed_but_never_set() {
+        let program = program();
+        let mut removing = EnvPolicy::default();
+        removing.remove("SHELLOPTS");
+        let plain = EnvPolicy::default();
+        let listed = || FinalEnv::new("/final").without_inherited(["SHELLOPTS"]);
+        for (policy, final_env) in [(&removing, FinalEnv::new("/final")), (&plain, listed())] {
+            for shell in ["/bin/zsh", "/bin/sh"] {
+                let command = final_env.command(Some(shell), &program, [], policy);
+                let command = command.unwrap();
+                let line = command.get_args().last().unwrap().to_str().unwrap();
+                let kind = ShellKind::for_unix_shell(Path::new(shell));
+                let script = kind.quote_always(SCRIPT).unwrap();
+                let start = format!(
+                    "exec /usr/bin/env '-u' 'SHELLOPTS' '/bin/sh' '-c' {script} 'agent-link' "
+                );
+                let rest = line.strip_prefix(&start).expect("the fixed script");
+                assert!(rest.starts_with("'--' 'PATH' "), "a removal: {rest}");
+                let removed = changes(&command).get(OsStr::new("SHELLOPTS")).cloned();
+                assert_eq!(removed, Some(None), "{shell}");
+            }
+            let direct = final_env.command(None, &program, [], policy).unwrap();
+            assert_eq!(changes(&direct).get(OsStr::new("SHELLOPTS")), Some(&None));
+        }
+        let mut setting = EnvPolicy::default();
+        setting.set("SHELLOPTS", "xtrace");
+        for final_env in [FinalEnv::new("/final"), listed()] {
+            let result = final_env.command(Some("/bin/sh"), &program, [], &setting);
+            let refused = EnvNameError::CannotSet {
+                name: "SHELLOPTS".into(),
+            };
+            assert!(
+                matches!(&result, Err(Error::EnvName(error)) if *error == refused),
+                "{result:?}"
+            );
+        }
     }
 
     /// `Command` doesn't show that its environment was cleared, so this starts one.
@@ -432,7 +506,13 @@ mod unix {
                 command.args([name, temporary.as_str()]);
                 command.env(temporary, OsStr::from_bytes(value));
             }
-            command.args(["--", "TEMPORARY_LOCALE"]).args(program);
+            command.args(["--", "TEMPORARY_LOCALE"]);
+            // The program and its arguments are never words of the line.
+            let names: Vec<String> = (0..program.len())
+                .map(|i| format!("TEMPORARY_ARG_{i}"))
+                .collect();
+            command.args([command_words_text(&names), names.join(" ")]);
+            command.envs(names.iter().zip(program));
             command
         }
     }
@@ -819,8 +899,10 @@ mod unix {
                 .windows(2)
                 .map(|pair| format!("{}{}", pair[0], pair[1])),
         );
+        // Small enough for Linux, where one argument of a process can't be over 128 KiB:
+        // the text that reads the variables is one argument.
         let chunks: Vec<Vec<String>> = texts
-            .chunks(3000)
+            .chunks(1000)
             .map(|chunk| {
                 let args = chunk.iter().enumerate();
                 let start = ["/usr/bin/env", "-0"].map(String::from);
@@ -1037,6 +1119,22 @@ mod unix {
                     "{}: {stderr}",
                     sh.path
                 );
+            }
+            // The program's path or an argument is gone, with or without a locale.
+            for lost in ["TEMPORARY_ARG_0", "TEMPORARY_ARG_1"] {
+                for locale in [None, Some("ja_JP.SJIS"), Some("/unusable")] {
+                    let mut command = sh.script(&[], &[("KEY", b"s3cret")]);
+                    if let Some(locale) = locale {
+                        command.env("LC_ALL", locale);
+                    }
+                    let output = output(command.env_remove(lost));
+                    let what = format!("{} {lost} {locale:?}", sh.path);
+                    assert_eq!(vars(&output), None, "{what}");
+                    assert_ne!(output.code, Some(0), "{what}");
+                    let stderr = stderr(&output);
+                    let message = stderr.contains("agent-link: an argument was lost");
+                    assert!(message && !stderr.contains("s3cret"), "{what}: {stderr}");
+                }
             }
             // This can't happen with the lists, but the program still mustn't start.
             if sh.kind == "bash" {

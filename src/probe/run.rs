@@ -26,16 +26,25 @@ pub(super) struct Output {
 }
 
 impl Output {
+    /// If the output was cut short, each stream ends with its last whole line. The rest
+    /// could be the start of a longer line, such as part of a version.
     fn new(captured: &Captured) -> Self {
-        fn text(bytes: &[u8]) -> String {
-            let mut s = String::from_utf8_lossy(bytes).into_owned();
+        let text = |bytes: &[u8]| {
+            let whole = match captured.cut_short {
+                true => bytes
+                    .iter()
+                    .rposition(|byte| *byte == b'\n')
+                    .map_or(0, |i| i + 1),
+                false => bytes.len(),
+            };
+            let mut s = String::from_utf8_lossy(&bytes[..whole]).into_owned();
             let mut end = s.len().min(STREAM_LIMIT);
             while !s.is_char_boundary(end) {
                 end -= 1;
             }
             s.truncate(end);
             s
-        }
+        };
         Self {
             stdout: text(&captured.stdout.bytes),
             stderr: text(&captured.stderr.bytes),
@@ -286,6 +295,7 @@ impl Probe {
             outcome: ProbeOutcome::InvalidCommand,
             output_truncated: false,
             output_lossy: false,
+            output_cut_short: false,
         };
         let command = launch.final_env.command(
             self.shell.as_deref(),
@@ -370,6 +380,18 @@ impl Probe {
         cmd
     }
 
+    /// `line` run by the login shell. An inherited `SHELLOPTS` is removed, unless `env` sets
+    /// it: with `xtrace`, Bash would print what startup files run, values included, and the
+    /// version output keeps that. A startup file can still export one.
+    fn in_login_shell(&self, env: &EnvPolicy, shell: &str, line: &str) -> Command {
+        let (program, args) = crate::shell::login_shell_argv(shell, line);
+        let mut cmd = self.command(env, program);
+        cmd.args(args);
+        #[cfg(unix)]
+        crate::agent::launch::remove_shell_options(&mut cmd, env);
+        cmd
+    }
+
     fn shown(&self, bin: &str, executable: Option<&Path>, args: &[&str]) -> String {
         if let Some(shell) = &self.shell {
             return crate::agent::launch::login_shell_command(
@@ -400,6 +422,7 @@ impl Probe {
             outcome: ProbeOutcome::NotFound,
             output_truncated: false,
             output_lossy: false,
+            output_cut_short: false,
         };
         let cmd = if let Some(shell) = &self.shell {
             let Ok(line) = crate::agent::launch::login_shell_command(
@@ -409,10 +432,7 @@ impl Probe {
                 observation.outcome = ProbeOutcome::InvalidCommand;
                 return (observation, None);
             };
-            let (program, argv) = crate::shell::login_shell_argv(shell, &line);
-            let mut cmd = self.command(env, program);
-            cmd.args(argv);
-            cmd
+            self.in_login_shell(env, shell, &line)
         } else if let Some(path) = executable {
             let mut cmd = self.command(env, path);
             cmd.args(args);
@@ -441,6 +461,7 @@ impl Probe {
                 observation.output_truncated = output.stdout.truncated || output.stderr.truncated;
                 observation.output_lossy = std::str::from_utf8(&output.stdout.bytes).is_err()
                     || std::str::from_utf8(&output.stderr.bytes).is_err();
+                observation.output_cut_short = output.cut_short;
                 (observation, Some(Output::new(&output)))
             }
             Ok(None) => {
@@ -459,13 +480,10 @@ impl Probe {
         }
     }
 
+    /// What a grouped check runs, with `command` as the line.
     #[cfg(all(test, unix))]
     pub(super) fn shell_command_for(&self, command: &str) -> Command {
-        let (program, args) =
-            crate::shell::login_shell_argv(self.shell.as_deref().unwrap(), command);
-        let mut cmd = self.command(&self.env, program);
-        cmd.args(args);
-        cmd
+        self.in_login_shell(&self.env, self.shell.as_deref().unwrap(), command)
     }
     #[cfg(all(test, unix))]
     pub(super) fn run(&self, command: &str) -> Option<(bool, String)> {
@@ -483,8 +501,9 @@ impl TargetLaunch<'_> {
 }
 
 /// Like the program lookup, this doesn't wait for a process that a startup file or the CLI
-/// left running. Otherwise, a program that the lookup found could never be checked. Windows
-/// has only [`capture`].
+/// left running. Otherwise, a program that the lookup found could never be checked. The
+/// capture says if it stopped reading early, and [`Output::new`] then drops a last line
+/// that has no ending. Windows has only [`capture`].
 fn capture_target(command: Command, timeout: Duration) -> io::Result<Option<Captured>> {
     #[cfg(unix)]
     return crate::proc::capture::capture_until_exit(command, timeout, STREAM_LIMIT);

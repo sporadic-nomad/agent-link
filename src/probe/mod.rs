@@ -20,7 +20,10 @@
 //! `inherit: false`. Unix defaults to the interactive login shell; its startup files
 //! may override environment, cwd or launcher resolution. [`probe_agents_detailed`]
 //! exposes this limitation and accepts [`ProbeOptions`] for direct resolution and an
-//! explicit cwd. Windows resolves directly (including `.cmd` shims).
+//! explicit cwd. Windows resolves directly (including `.cmd` shims). The login shell never
+//! gets an inherited `SHELLOPTS`, unless the policy sets it: with `xtrace`, Bash would print
+//! what its startup files run, values included, into the version output. Direct mode
+//! passes it on.
 //!
 //! **Bounds**: each command has a timeout and retains at most 8 KiB per output stream,
 //! draining excess bytes. Truncated/invalid UTF-8 login output is inconclusive. Commands

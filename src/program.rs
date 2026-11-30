@@ -252,7 +252,9 @@ mod unix {
     use std::process::{Command, Stdio};
 
     use super::*;
-    use crate::agent::launch::{login_shell_script, random_word, remove_shell_options};
+    use crate::agent::launch::{
+        check_script_text, login_shell_script, random_word, remove_shell_options,
+    };
     use crate::env::prepend_path;
     use crate::proc::capture::{Captured, capture_until_exit};
 
@@ -265,10 +267,15 @@ mod unix {
     pub(super) const PATH_VAR: &str = "AGENT_LINK_LOOKUP_BASE";
     /// The joined prefixes, if there are any.
     pub(super) const PREFIX_VAR: &str = "AGENT_LINK_LOOKUP_PREFIX";
+    /// The start of each program's variable, before `_` and its number.
+    pub(super) const PROGRAM_VAR: &str = "AGENT_LINK_LOOKUP_PROGRAM";
 
-    /// Arguments: the marker, then the programs. `PATH` values stay out of them, because
-    /// other processes can see arguments.
+    /// Arguments: the marker, then the name of each program's variable. `PATH` values stay
+    /// out of them, because other processes can see arguments.
     ///
+    /// - **The programs come in variables, and are read after `LC_ALL=C`.** The login shell
+    ///   runs the line, and in some locales Bash and ksh would run part of a program's name
+    ///   as code. See [`login_shell_script`].
     /// - It's one line, because quoting refuses control characters. `test` and `printf` must
     ///   be built in, as they are in every tested shell, or `PATH` could be in arguments.
     /// - `set` and `unset` are special builtins, so no function can replace them in
@@ -289,7 +296,9 @@ mod unix {
     ///   printed twice, so that text from another process can't get into one unnoticed.
     pub(super) const SCRIPT: &str = concat!(
         "set +x; set +a; LC_ALL=C; unset -f test printf; ",
-        "marker=$1; shift; final=${PATH-}; ",
+        "marker=$1; shift; ",
+        r#"for ref do eval "set -- \"\$@\" \"\${$ref-}\""; unset "$ref"; shift; done; "#,
+        "final=${PATH-}; ",
         "case ${AGENT_LINK_LOOKUP_BASE+x} in x) final=$AGENT_LINK_LOOKUP_BASE;; ",
         r#"*) case $(PATH=$marker$marker; export -p) in *"$marker$marker"*) ;; "#,
         r#"*) printf "\000%s\000no PATH\000%s\000" "$marker" "$marker"; exit 0;; "#,
@@ -338,7 +347,13 @@ mod unix {
             None => crate::shell::login_shell(),
         };
         let marker = random_word();
-        let args = std::iter::once(marker.as_str()).chain(programs.iter().copied());
+        for program in programs {
+            check_script_text(program).map_err(invalid_input)?;
+        }
+        let names: Vec<String> = (0..programs.len())
+            .map(|i| format!("{PROGRAM_VAR}_{i}"))
+            .collect();
+        let args = std::iter::once(marker.as_str()).chain(names.iter().map(String::as_str));
         let line = login_shell_script(&shell, SCRIPT, args).map_err(invalid_input)?;
         let (program, args) = crate::shell::login_shell_argv(&shell, &line);
         let prefix = (!env.path_prepend.is_empty()).then(|| env.prefixed(OsString::new()));
@@ -364,6 +379,7 @@ mod unix {
                 None => command.env_remove(name),
             };
         }
+        command.envs(names.iter().zip(programs));
         if let Some(cwd) = &options.cwd {
             command.current_dir(cwd);
         }

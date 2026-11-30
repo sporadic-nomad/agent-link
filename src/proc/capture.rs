@@ -22,6 +22,13 @@ pub(crate) struct Captured {
     pub code: Option<i32>,
     pub stdout: Stream,
     pub stderr: Stream,
+    /// The output was still open when its process group was killed, so its end can be
+    /// missing: another process may not have passed all of it on. Only
+    /// [`capture_until_exit`] sets this. A process that only keeps the output open sets it
+    /// too, because the two look the same.
+    // Read by probes only.
+    #[cfg_attr(not(feature = "probe"), allow(dead_code))]
+    pub cut_short: bool,
 }
 
 /// How much one pass reads from a stream. It's more than a pipe holds by default, so the
@@ -286,6 +293,7 @@ fn run(
                         code,
                         stdout: out.stream,
                         stderr: err.stream,
+                        cut_short: give_up.is_some(),
                     }));
                 }
                 if let Some(wait) = leftover {
@@ -344,9 +352,15 @@ mod tests {
         let output = output.unwrap().expect("finished in time");
         assert_eq!(output.code, Some(7));
         assert_eq!(output.stdout.bytes, b"done");
+        assert!(output.cut_short, "the output never closed by itself");
+
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args(["-c", "printf done"]).stdin(Stdio::null());
+        let output = capture_until_exit(cmd, Duration::from_secs(60), 100);
+        assert!(!output.unwrap().expect("finished in time").cut_short);
 
         // Probes still wait for the output to close.
-        let output = capture(leaves_a_process(":"), Duration::from_secs(1), 100);
+        let output = capture(leaves_a_process(":"), Duration::from_millis(300), 100);
         assert!(output.unwrap().is_none());
     }
 
@@ -408,7 +422,7 @@ mod tests {
         let output = capture_until_exit(cmd, Duration::from_secs(60), 100).unwrap();
         assert_eq!(output.expect("finished in time").code, Some(0));
         let (cmd, after_timeout) = start("after-timeout");
-        let output = capture(cmd, Duration::from_secs(1), 100).unwrap();
+        let output = capture(cmd, Duration::from_millis(300), 100).unwrap();
         assert!(output.is_none(), "the writer keeps the output open");
 
         let deadline = Instant::now() + Duration::from_secs(20);
@@ -425,7 +439,7 @@ mod tests {
         let mut cmd = Command::new("/bin/sh");
         cmd.args(["-c", "yes & exec yes >&2"]).stdin(Stdio::null());
         let started = Instant::now();
-        let output = capture_until_exit(cmd, Duration::from_secs(1), 100);
+        let output = capture_until_exit(cmd, Duration::from_millis(300), 100);
         assert!(output.unwrap().is_none());
         assert!(started.elapsed() < Duration::from_secs(30));
     }
@@ -442,6 +456,21 @@ mod tests {
         let output = output.expect("finished in time");
         assert_eq!(output.code, Some(0));
         assert_eq!(output.stdout.bytes, b"result");
+        assert!(!output.cut_short, "the relay closed the output itself");
+    }
+
+    /// A relay that is too slow is killed with the group, and what it hadn't passed on is
+    /// lost. The capture says so.
+    #[test]
+    fn a_relay_that_is_killed_marks_the_output_as_cut_short() {
+        let script = "exec > >(/bin/cat; /bin/sleep 300); printf 'whole\npart'";
+        let Some(cmd) = bash(script) else { return };
+        let wait = Duration::from_secs(60);
+        let output = run(cmd, wait, 100, Some(leftover(1, 60))).unwrap();
+        let output = output.expect("finished in time");
+        assert_eq!(output.code, Some(0));
+        assert_eq!(output.stdout.bytes, b"whole\npart");
+        assert!(output.cut_short);
     }
 
     /// Whichever wait the deadline falls in, the process had already finished. `sleep` has
@@ -450,10 +479,10 @@ mod tests {
     fn a_deadline_after_the_process_exits_keeps_its_output() {
         for waits in [leftover(60, 60), leftover(0, 60), leftover(60, 0)] {
             let mut output = None;
-            for seconds in [2, 15, 45] {
+            for millis in [500, 2000, 15_000, 45_000] {
                 let script = "set -m; /bin/sleep 300 & printf %s $!";
                 let Some(cmd) = bash(script) else { return };
-                let timeout = Duration::from_secs(seconds);
+                let timeout = Duration::from_millis(millis);
                 let started = Instant::now();
                 output = run(cmd, timeout, 100, Some(waits)).unwrap();
                 assert!(started.elapsed() < timeout + Duration::from_secs(30));
@@ -477,7 +506,7 @@ mod tests {
         let mut cmd = Command::new("/bin/sh");
         cmd.args(["-c", "printf early; exec /bin/sleep 300"])
             .stdin(Stdio::null());
-        let output = capture_until_exit(cmd, Duration::from_secs(1), 100);
+        let output = capture_until_exit(cmd, Duration::from_millis(300), 100);
         assert!(output.unwrap().is_none());
     }
 

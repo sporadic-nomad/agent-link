@@ -339,7 +339,11 @@ fn process_list() -> String {
 
 fn command_line(pid: u32) -> String {
     let list = process_list();
-    assert!(!list.contains(SECRET), "a value is in the process list");
+    let shown: Vec<&str> = list.lines().filter(|line| line.contains(SECRET)).collect();
+    assert!(
+        shown.is_empty(),
+        "a value is in the process list: {shown:?}"
+    );
     let mut lines = list.lines().filter_map(|line| line.trim().split_once(' '));
     let line = lines.find(|(id, _)| *id == pid.to_string());
     line.expect("the process is listed").1.trim().to_owned()
@@ -379,15 +383,15 @@ fn stop_in_step(pid: u32) -> Option<String> {
 }
 
 /// Checks every process three times: in the startup file, in the final step, and in the
-/// agent. The `PS4` here also tries to show the secret, but only in `/bin/sh`: Bash sets
-/// `POSIXLY_CORRECT` there, and not as a login shell. Each value takes time, so `extra`
-/// values make it easier to stop the step. Returns whether it was stopped.
+/// agent. The login shell has `xtrace` on, inherited or from the startup file, and the
+/// error output of every stage must not show a value. `/bin/sh` never gets `xtrace`, so the
+/// unit tests check how the script handles it. Each value takes time, so `extra` values
+/// make it easier to stop the step. Returns whether it was stopped.
 fn check_every_stage(shell: &Shell, inherited: bool, extra: usize) -> bool {
     let home = Home::new();
     let (before, go) = (home.path("before"), home.path("go"));
     let mut script = shell.export("FINAL_KEY", "from the startup file");
     script += &shell.pause(&before, &go);
-    script += &shell.export("PS4", "+ ${POSIXLY_CORRECT+$FINAL_KEY$FINAL_DIR} ");
     script += &match (shell.name, inherited) {
         (_, true) => String::new(),
         ("bash", false) => "set -x; export SHELLOPTS\n".to_owned(),
@@ -561,9 +565,13 @@ fn the_step_never_cuts_down_a_history_file() {
     }
 }
 
-/// In some locales, Bash joins or changes arguments when it expands them.
+/// In some locales, Bash joins or changes arguments when it expands them. Bash and ksh
+/// also read the last byte of some UTF-8 characters and the quote after it as one character.
+/// With the arguments in the login shell's line, the text after `あ` or `表` would then run
+/// before `exec`.
 #[test]
-fn arguments_reach_the_agent_unchanged_in_every_locale() {
+fn arguments_reach_the_agent_unchanged_and_never_run_in_any_locale() {
+    let code = "$(: > injected) #";
     let args = [
         "--append-system-prompt",
         "これはテストです",
@@ -571,14 +579,32 @@ fn arguments_reach_the_agent_unchanged_in_every_locale() {
         "don't stop' --extra-option",
         "",
         "\u{80f}x 中文 한국어 é",
+        "あ",
+        code,
+        "表",
+        code,
     ];
-    for shell in login_shells() {
-        let mut ran = 0;
-        for locale in ["ja_JP.SJIS", "ja_JP.eucJP", "en_US.UTF-8"] {
+    let locales = [
+        "ja_JP.SJIS",
+        "ja_JP.eucJP",
+        "zh_TW.Big5",
+        "zh_CN.GBK",
+        "ko_KR.eucKR",
+        "en_US.UTF-8",
+    ];
+    let shells = login_shells().into_iter().chain(installed(&["ksh"]));
+    for shell in shells {
+        let mut same = 0;
+        for locale in locales {
             for name in ["LC_ALL", "LC_CTYPE", "LANG"] {
                 for configured in [false, true] {
+                    // No startup file is known for ksh.
+                    if shell.name == "ksh" && !configured {
+                        continue;
+                    }
                     let what = format!("{} {name}={locale} {configured}", shell.path);
                     let home = Home::new();
+                    let marker = home.path("injected");
                     let mut spec = spec(&home, &shell.path);
                     spec.launch = home.agent(&args);
                     if configured {
@@ -590,18 +616,20 @@ fn arguments_reach_the_agent_unchanged_in_every_locale() {
                         let (child, events) = RpcChild::spawn(spawn).expect("spawn");
                         started(&home, &child, &events)
                     };
+                    // Without the step, the arguments are in the line. The login shell can
+                    // then fail, change them, or run the text.
                     let before = start(spec.clone().into());
+                    let _ = std::fs::remove_file(&marker);
                     let after = start(with_final(spec));
-                    // In Shift-JIS, Bash can misread its own line as a login shell, with or
-                    // without the step. Then it fails, or changes the arguments itself.
-                    let Some(before) = before.ok().filter(|before| before.args[2..] == args) else {
-                        eprintln!("skipped: the login shell misreads its line: {what}");
-                        continue;
-                    };
-                    ran += 1;
                     let after = after.unwrap_or_else(|stderr| panic!("{what}: {stderr}"));
+                    assert!(!marker.exists(), "{what}: an argument ran as code");
                     assert_eq!(after.args[2..], args, "{what}");
                     assert_eq!(after.var(name), Some(locale), "{what}");
+                    let Some(before) = before.ok().filter(|before| before.args[2..] == args) else {
+                        eprintln!("without the step, the login shell misreads its line: {what}");
+                        continue;
+                    };
+                    same += 1;
                     // No other locale variable, and nothing that held its value.
                     let mut changed = changed(&before, &after);
                     changed.remove("PATH");
@@ -609,7 +637,7 @@ fn arguments_reach_the_agent_unchanged_in_every_locale() {
                 }
             }
         }
-        assert!(ran > 0, "{}", shell.path);
+        assert!(same > 0, "{}", shell.path);
     }
 }
 
@@ -849,6 +877,39 @@ fn an_exported_shellopts_is_never_passed_on_and_nothing_else_changes() {
     }
 }
 
+/// A launch can remove `SHELLOPTS`, so it can use the same policy as its lookup. The agent
+/// never gets one, whether the login shell inherits it or a startup file exports it. Without
+/// the step, the agent gets it in both cases.
+#[test]
+fn a_launch_can_remove_shellopts_and_the_agent_never_gets_one() {
+    for shell in login_shells() {
+        for inherited in [true, false] {
+            let what = format!("{} inherited={inherited}", shell.path);
+            let home = Home::new();
+            let export = match shell.name {
+                "bash" => "export SHELLOPTS\n".to_owned(),
+                _ => shell.export("SHELLOPTS", "xtrace"),
+            };
+            home.startup(&shell, if inherited { "" } else { &export });
+            let vars = [("SHELLOPTS", "xtrace")];
+            let vars = if inherited { &vars[..] } else { &[] };
+            let login = home.inheriting(&shell, vars);
+            let mut removing = spec(&home, &login);
+            removing.env.remove("SHELLOPTS");
+            let before = run(&home, removing.clone(), &what);
+            assert!(before.var("SHELLOPTS").is_some(), "{what}");
+            let listed = FinalEnv::new(FINAL_PATH).without_inherited(["SHELLOPTS"]);
+            for spawn in [
+                with_final(removing.clone()),
+                RpcSpawn::from(spec(&home, &login)).with_final_env(listed),
+            ] {
+                let report = run(&home, spawn, &what);
+                assert_eq!(report.var("SHELLOPTS"), None, "{what}");
+            }
+        }
+    }
+}
+
 /// If Bash left POSIX mode too early, the function would replace `exec`.
 #[test]
 fn posix_mode_can_be_configured_or_removed() {
@@ -956,7 +1017,8 @@ const CANNOT_SET: [&str; 45] = [
     "ZSH_EVAL_CONTEXT",
     "ZSH_SUBSHELL",
 ];
-const CANNOT_REMOVE: [&str; 12] = [
+/// Bash can't remove `SHELLOPTS` either, but `/bin/sh` never gets one, so a launch can.
+const CANNOT_REMOVE: [&str; 11] = [
     "_",
     "BASHOPTS",
     "BASH_VERSINFO",
@@ -966,7 +1028,6 @@ const CANNOT_REMOVE: [&str; 12] = [
     "LINENO",
     "OPTIND",
     "PPID",
-    "SHELLOPTS",
     "SHLVL",
     "UID",
 ];
@@ -1020,11 +1081,15 @@ fn names_the_shell_cannot_keep_are_refused_before_anything_starts() {
         "HISTFILESIZE",
         "POSIXLY_CORRECT",
         "USERNAME",
+        "SHELLOPTS",
     ] {
         let mut spec = spec(&home, "/bin/sh");
         spec.env.set(name, "x").remove(name).remove(name);
         with_final(spec).preflight().expect(name);
     }
+    let listed = FinalEnv::new(FINAL_PATH).without_inherited(["SHELLOPTS"]);
+    let spawn = RpcSpawn::from(spec(&home, "/bin/sh")).with_final_env(listed);
+    spawn.preflight().expect("SHELLOPTS");
     for name in [
         "PATH",
         "HOME",

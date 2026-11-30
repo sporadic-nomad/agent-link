@@ -138,6 +138,12 @@ pub struct ProbeObservation {
     pub output_truncated: bool,
     /// At least one stream was invalid UTF-8; replacement was used for display only.
     pub output_lossy: bool,
+    /// Another process still had the output open after the command exited, so reading
+    /// stopped before the output closed. A startup file or the CLI left that process
+    /// running. If it was passing the output on, as `tee` does, the end can be missing. So
+    /// **a last line with no line ending isn't used**: it could be part of a version.
+    /// Only [`probe_profile_detailed`](super::probe_profile_detailed) sets this, on Unix.
+    pub output_cut_short: bool,
 }
 
 /// Context caveats that must not silently become readiness claims.
@@ -194,6 +200,10 @@ pub struct ProbeReport {
     /// Unparsed: banners and future version formats remain visible. Empty output is
     /// `None`. A login shell's own output and startup files' output are included too.
     /// This may contain sensitive CLI output; persist only with host consent.
+    ///
+    /// If the version check's [`output_cut_short`](ProbeObservation::output_cut_short) is
+    /// set, each stream ends with its last whole line. **So a version here is never cut
+    /// off, but it can be missing.**
     pub version_output: Option<String>,
     /// Attempts in order, including the login check only after a successful version.
     pub observations: Vec<ProbeObservation>,

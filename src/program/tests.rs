@@ -113,6 +113,17 @@ mod unix {
 
     const MARKER: &str = "0123456789abcdef";
 
+    /// Adds `script` and its arguments for `programs`, which it reads from variables. Call
+    /// it after `env_clear`.
+    fn look_up<'a>(command: &'a mut Command, script: &str, programs: &[&str]) -> &'a mut Command {
+        command.args(["-c", script, "agent-link", MARKER]);
+        for (i, program) in programs.iter().enumerate() {
+            let name = format!("{PROGRAM_VAR}_{i}");
+            command.arg(&name).env(name, program);
+        }
+        command
+    }
+
     fn joined(fields: &[&[u8]]) -> Vec<u8> {
         fields.join(&0)
     }
@@ -243,6 +254,8 @@ mod unix {
                 bytes: Vec::new(),
                 truncated: stderr_truncated,
             },
+            // A result is only read between its markers, so this doesn't matter.
+            cut_short: true,
         };
         let expected = reported(b"/bin/agent", b"/bin");
         assert_eq!(read(&output(Some(0), false, false), MARKER), Ok(expected));
@@ -388,8 +401,7 @@ mod unix {
         );
         for mut command in sh_commands() {
             let path = format!(":.:/missing:{}::", tools.display());
-            let output = command
-                .args(["-c", &check, "agent-link", MARKER, "missing", "agent"])
+            let output = look_up(&mut command, &check, &["missing", "agent"])
                 .env(PATH_VAR, &path)
                 .env(PREFIX_VAR, "/a:/b")
                 .output()
@@ -423,8 +435,7 @@ mod unix {
                 for mut command in sh_commands() {
                     let dir = root.path().to_str().unwrap().as_bytes();
                     let path = [b"/x", half, b":", dir].concat();
-                    let output = command
-                        .args(["-c", SCRIPT, "agent-link", MARKER, "agent"])
+                    let output = look_up(&mut command, SCRIPT, &["agent"])
                         .env("LC_ALL", locale)
                         .env(PATH_VAR, OsString::from_vec(path.clone()))
                         .env_remove(PREFIX_VAR)
@@ -444,9 +455,8 @@ mod unix {
         let agent = write_exec(root.path(), "agent");
         let dir = root.path().to_str().unwrap();
         for mut command in sh_commands() {
-            command
-                .args(["-c", SCRIPT, "agent-link", MARKER, "agent", "ls"])
-                .env_clear()
+            command.env_clear();
+            look_up(&mut command, SCRIPT, &["agent", "ls"])
                 .env("OTHER", format!("x\nexport PATH=\"{dir}\"\nPATH={MARKER}"));
             let output = command.output().unwrap();
             let result = parse(&output.stdout, MARKER);
@@ -495,9 +505,8 @@ mod unix {
             "allexport:errexit:nounset:xtrace",
         ] {
             for mut command in sh_commands() {
-                let output = command
-                    .args(["-c", SCRIPT, "agent-link", MARKER, "ls"])
-                    .env_clear()
+                command.env_clear();
+                let output = look_up(&mut command, SCRIPT, &["ls"])
                     .env("SHELLOPTS", option)
                     .output()
                     .unwrap();
@@ -523,13 +532,16 @@ mod unix {
         let agent = write_exec(&root.path().join("s3cret"), "agent");
         let path = agent.parent().unwrap().to_str().unwrap();
         for variable in [PATH_VAR, "PATH"] {
-            let output = Command::new("/bin/bash")
-                .args(["-c", SCRIPT, "agent-link", MARKER, "missing", "agent"])
-                .env("SHELLOPTS", "xtrace")
-                .env(variable, path)
-                .env(PREFIX_VAR, "/s3cret-prefix")
-                .output()
-                .unwrap();
+            let output = look_up(
+                &mut Command::new("/bin/bash"),
+                SCRIPT,
+                &["missing", "agent"],
+            )
+            .env("SHELLOPTS", "xtrace")
+            .env(variable, path)
+            .env(PREFIX_VAR, "/s3cret-prefix")
+            .output()
+            .unwrap();
             let path = format!("/s3cret-prefix:{path}");
             let expected = reported(agent.to_str().unwrap().as_bytes(), path.as_bytes());
             assert_eq!(parse(&output.stdout, MARKER), Ok(expected), "{variable}");
@@ -554,8 +566,7 @@ mod unix {
             let prefix = "/s3cret-prefix";
             for with_path_var in [true, false] {
                 for mut command in sh_commands() {
-                    command
-                        .args(["-c", SCRIPT, "agent-link", MARKER, "missing", "agent"])
+                    look_up(&mut command, SCRIPT, &["missing", "agent"])
                         .env("SHELLOPTS", "xtrace")
                         .env(if with_path_var { PATH_VAR } else { "PATH" }, path)
                         .env(PREFIX_VAR, prefix);

@@ -97,6 +97,12 @@ impl ShellKind {
     ///   interprets them even inside quotes on an interactive line. Anything else is
     ///   double-quoted: `"` becomes `\"`, backslashes before a `"` or the closing quote are
     ///   doubled.
+    ///
+    /// **No quoting is safe for text that isn't ASCII if Bash or ksh reads the line in a
+    /// locale such as Shift-JIS, Big5, GBK or EUC.** They read the last byte of some UTF-8
+    /// characters together with the closing quote, so the rest of the line can run as code.
+    /// Zsh and dash don't. A launch with a
+    /// [`FinalEnv`](crate::final_env::FinalEnv) keeps its arguments out of the line.
     pub fn quote(self, arg: &str) -> Result<String> {
         self.validate_word(arg)?;
         if is_plain(arg) && !(self == Self::Fish && arg.starts_with('%')) {
@@ -182,6 +188,12 @@ pub(crate) fn login_shell_command<'a>(
 /// are the script's `$1` and on. Every argument is quoted, because Zsh can expand a plain
 /// one as a global alias.
 ///
+/// **The line only holds ASCII text, and anything else is refused.** In locales such as
+/// Shift-JIS, Big5, GBK and EUC, Bash and ksh read the last byte of some UTF-8 characters
+/// together with the quote after it, so the rest of the line runs as code. No quoting
+/// prevents that. Pass a caller's text in a variable, and let the script read it in the `C`
+/// locale. See [`check_script_text`].
+///
 /// `env` keeps an exported `SHELLOPTS` from `/bin/sh`. If it includes `history`, Bash cuts
 /// the user's `HISTFILE` down as it starts, before the script can stop it. An interactive
 /// Bash login shell always adds `history` to it. `env` also starts `/bin/sh` under its own
@@ -197,20 +209,33 @@ pub(crate) fn login_shell_script<'a>(
     let mut line = "exec /usr/bin/env".to_owned();
     let words = ["-u", SHELL_OPTIONS, "/bin/sh", "-c", script, "agent-link"];
     for word in words.into_iter().chain(args) {
+        if !word.is_ascii() {
+            return Err(Error::InvalidInput(
+                "a login shell's line can only hold ASCII text".into(),
+            ));
+        }
         line.push(' ');
         line.push_str(&shell.quote_always(word)?);
     }
     Ok(line)
 }
 
-/// Options for every Bash that inherits it.
+/// Checks text that a [`login_shell_script`] gets through a variable instead of its line.
+/// Control characters are refused there too, as they were when the text was on the line.
 #[cfg(unix)]
-const SHELL_OPTIONS: &str = "SHELLOPTS";
+pub(crate) fn check_script_text(text: &str) -> Result<()> {
+    ShellKind::Posix.validate_word(text)
+}
+
+/// Options for every Bash that inherits it. [`login_shell_script`] never passes it to
+/// `/bin/sh`.
+#[cfg(unix)]
+pub(crate) const SHELL_OPTIONS: &str = "SHELLOPTS";
 
 /// Removes an inherited `SHELLOPTS` before a login shell starts, unless `policy` sets it.
 /// With `xtrace`, the shell would print values that a startup file uses. Use it for
 /// everything that runs a [`login_shell_script`], so that they all run startup files in the
-/// same way.
+/// same way. The grouped probes use it too. RPC launches without a `FinalEnv` don't.
 #[cfg(unix)]
 pub(crate) fn remove_shell_options(command: &mut std::process::Command, policy: &EnvPolicy) {
     if !policy.sets(OsStr::new(SHELL_OPTIONS)) {
@@ -945,6 +970,29 @@ mod tests {
             }
         }
         assert!(ShellKind::Cmd.quote_always("%PATH%").is_err());
+    }
+
+    /// In some locales, Bash and ksh run part of a line that isn't ASCII as code.
+    #[cfg(unix)]
+    #[test]
+    fn a_script_line_holds_only_ascii_text() {
+        for shell in ["/bin/bash", "/bin/zsh", "/usr/bin/fish", "/bin/sh"] {
+            let line = login_shell_script(shell, "exec \"$@\"", ["NAME_1", "--"]).unwrap();
+            assert!(
+                line.is_ascii() && line.ends_with(" 'NAME_1' '--'"),
+                "{line}"
+            );
+            for word in ["é", "これ", "a\u{a0}b", "\u{80}"] {
+                for (script, args) in [("exec", [word]), (word, ["x"])] {
+                    let result = login_shell_script(shell, script, args);
+                    assert!(matches!(result, Err(Error::InvalidInput(_))), "{word:?}");
+                }
+            }
+        }
+        check_script_text("これは 'テスト' $(x)").unwrap();
+        for text in ["a\nb", "\u{1b}", "a\tb", "\u{7f}"] {
+            assert!(check_script_text(text).is_err(), "{text:?}");
+        }
     }
 
     #[test]

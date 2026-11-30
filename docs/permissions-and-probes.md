@@ -299,7 +299,9 @@ that the lookup couldn't tell, or that the program can't be used as `PATH` is no
 **How the result is checked.** The login shell uses `exec` to run one fixed `/bin/sh`
 script, which prints the result between random markers. All other output is ignored, and
 none is ever returned, logged or included in an error. `PATH` values go through temporary
-environment variables, which the script removes, and never through arguments. Inherited
+environment variables, which the script removes, and never through arguments. The program
+names go through variables too, so the login shell's line holds only ASCII text, and no
+[locale](#keeping-the-final-environment-final_env) can make it run part of a name. Inherited
 shell functions and options, such as a function called `test` or `SHELLOPTS=xtrace`, can
 make a lookup fail, but not change the answer. `SHELLOPTS` is never passed to `/bin/sh`, or
 to the login shell unless the caller sets it. **If it includes `history`, the next Bash can
@@ -390,7 +392,7 @@ name. It never includes a value.
 | `Invalid` | With a login shell, a name that isn't only ASCII letters, digits and `_`, or that starts with a digit. Otherwise, a name that is empty or contains `=` or NUL |
 | `Duplicate` | A `FinalEnv` lists a name twice, or lists `PATH` |
 | `CannotSet` | With a login shell, setting a name that a shell manages, such as `UID`, `PPID`, `RANDOM`, `SECONDS`, `LINENO`, `OPTIND`, `SHLVL` or `IFS` |
-| `CannotRemove` | With a login shell, removing a name that is read-only in a shell, can't be unset, or is set again |
+| `CannotRemove` | With a login shell, removing a name that is read-only in a shell, can't be unset, or is set again. `SHELLOPTS` can be removed, because `/bin/sh` never gets it |
 
 The last two lists cover every shell that could be `/bin/sh`, not only this computer's. A
 few names are there because setting them does something else. When Bash sets
@@ -406,18 +408,25 @@ platform.
 cleanup and arguments don't change. Values go through temporary environment variables with
 random names. **They are never in arguments, which other processes can see. The script
 never prints them, and an inherited `SHELLOPTS=xtrace` can't show them.** The script
-removes the temporary variables. Exported functions can't change the result. If a startup
+removes the temporary variables. **The program's path and its arguments go through
+temporary variables too**, so the login shell's line holds only fixed text and names, all
+ASCII. The script reads them in the `C` locale, and doesn't start the program if one is
+gone. Until the program starts, the process list shows neither its path nor its arguments. Exported functions can't change the result. If a startup
 file loses a value, or the shell changes one, the program doesn't start, and the error
 names the variable. Each value added about 0.7 ms on an Apple silicon Mac. **This isn't
 protection against a hostile login shell or startup file.** On Windows, or without a login
 shell, the same final values are set directly.
 
-**`SHELLOPTS` is never passed on by a login-shell launch.** An inherited one is removed
-before the login shell starts, because with `xtrace`, Bash would print any value that a
-startup file uses. One that a startup file exports is removed before `/bin/sh` starts.
-Otherwise, if it includes `history`, the next Bash can cut the user's `HISTFILE` down to
-500 lines as it starts. An interactive Bash login shell always adds `history` to it.
-`find_program` does the same, unless the caller sets `SHELLOPTS`.
+**With a `FinalEnv` and a login shell, `SHELLOPTS` is never passed on.** An inherited one
+is removed before the login shell starts, because with `xtrace`, Bash would print any value
+that a startup file uses. One that a startup file exports is removed before `/bin/sh`
+starts. Otherwise, if it includes `history`, the next Bash can cut the user's `HISTFILE`
+down to 500 lines as it starts. An interactive Bash login shell always adds `history` to
+it. The launch's policy can't set `SHELLOPTS`, but it can remove it, so a launch and its
+lookup can use the same policy. `find_program` does the same, unless the caller sets
+`SHELLOPTS`. `probe_profile_detailed` uses this step. With a login shell, the grouped
+probes remove an inherited one too, unless the policy sets it, but not one that a startup
+file exports. **RPC launches without a `FinalEnv` still pass `SHELLOPTS` on, as before.**
 
 **Limits:**
 
@@ -438,11 +447,19 @@ Otherwise, if it includes `history`, the next Bash can cut the user's `HISTFILE`
   and would otherwise keep them, such as Homebrew's Bash. **To give a program one, set it in
   the launch's `EnvPolicy`.** Configured ones reach the program. Without this step, Apple's
   own login shells lose them.
-- **With Bash as the login shell and a Shift-JIS locale, Bash can misread its own launch
-  line, with or without this step.** Some characters end with a byte that makes Bash miss
-  the closing quote. The launch can then fail or use the wrong arguments, or **Bash can run
-  text from an argument as shell code.** The other login shells and locales that were
-  tested don't do this. Use a UTF-8 locale.
+- **Each argument adds about 150 bytes to the login shell's line**, for its variable's
+  name. Linux limits one argument of a process to 128 KiB, so a launch with more than about
+  800 arguments can't start there.
+- **Launches without this step still have their arguments in the login shell's line, and so
+  does a launch line typed into a terminal's shell.** With Bash or ksh, and a locale such as
+  Shift-JIS, Big5, GBK, GB2312 or EUC, the last byte of some UTF-8 characters and the
+  closing quote after it are read as one character. The launch can then fail or use the
+  wrong arguments, or **the shell can run text from an argument as code**. No quoting
+  prevents it, and a startup file can set the locale, so it can't be checked first. Zsh and
+  dash read their lines byte by byte and don't do this. On macOS, Bash 3.2, Bash 5.3 and
+  ksh 93u+ all did, and GB18030 and Big5-HKSCS were the only such locales that didn't.
+  **With this step, and in `find_program` and `probe_profile_detailed`, the line holds only
+  ASCII text, so it can't happen.** Fish wasn't tested.
 - Bash 5 doesn't start at all if `POSIXLY_CORRECT` is exported with a function named after
   a special builtin, such as `exec`. The program then doesn't start.
 - A function named `exec` in a Bash login shell can stop the launch. It can't start the
@@ -505,8 +522,8 @@ for (id, report) in &reports {
 
 ### Context Modes, Bounds, and Caveats
 
-- **`ProbeMode::LoginShell` (default):** on Unix runs through `<shell> -l -i -c` (or `<shell> -c` for `sh`); startup files may alter `PATH`, `cwd`, or env (`ContextDiagnostic::ShellMayOverrideContext`), and aliases/functions have no resolved executable path. On Windows, resolves directly on `PATH`/`PATHEXT`.
-- **`ProbeMode::Direct`:** resolves launchers directly using `env.effective_path()` in `cwd` and populates `ProbeObservation::executable` (reused for the login check).
+- **`ProbeMode::LoginShell` (default):** on Unix runs through `<shell> -l -i -c` (or `<shell> -c` for `sh`); startup files may alter `PATH`, `cwd`, or env (`ContextDiagnostic::ShellMayOverrideContext`), and aliases/functions have no resolved executable path. The shell never gets an inherited `SHELLOPTS`, unless the policy sets it: with `xtrace`, Bash would print what its startup files run, values included, into `version_output`. A startup file can still export one. On Windows, resolves directly on `PATH`/`PATHEXT`.
+- **`ProbeMode::Direct`:** resolves launchers directly using `env.effective_path()` in `cwd` and populates `ProbeObservation::executable` (reused for the login check). An inherited `SHELLOPTS` is passed on.
 - **`EnvPolicy`:** the full policy (`inherit: false`, `set`, `remove`, `path_prepend`) is applied to both `--version` and login-check commands.
 - **Bounds:** each stream retains at most **8 KiB** while draining excess output. Truncated or invalid UTF-8 login output forces `signed_in` to `None`. Timeout kills the process group/tree and reaps up to ~2 s.
 - **Privacy:** `ProbeReport`'s `Debug` impl redacts `version_output`, and `[probe-agents]` logs never include version output, login output, or environment values.
@@ -563,17 +580,21 @@ println!("{:?}: {:?}", report.readiness, report.sign_in_method);
   file or the CLI leaves running, even if it keeps the output open. A lookup works in the
   same way. After the program exits, the check waits up to 0.2 seconds before it kills the
   process group, and then up to 0.5 seconds more. Neither wait goes past the timeout. **A
-  process that moved to another group or session isn't killed.** If one like `tee` passes
-  on the output more slowly than that, some of it can be lost. `version_output` can then be
-  incomplete, and startup text that's missing from it can't be recognised in the login
-  check's output. The grouped probes still wait for the output to close, and so does every
-  check on Windows.
+  process that moved to another group or session isn't killed.** The grouped probes still
+  wait for the output to close, and so does every check on Windows.
+- **Output that was cut short:** if the output was still open when the group was killed,
+  `ProbeObservation::output_cut_short` is set. A process that only keeps the output open
+  loses nothing. But one that passes it on, like `tee`, can be too slow, and then the end
+  is missing. The check can't tell these apart, so **it doesn't use a last line that has no
+  line ending**. A version in `version_output` is then whole or missing, never a part that
+  reads as another version. A CLI that prints its version with no line ending is read as
+  usual, unless a process keeps its output open. Startup text that's missing from the
+  version check's output can't be recognised in the login check's output.
 - **Limits:** each check has its own timeout, and each output stream keeps up to 8 KiB.
   `version_output` includes anything that the login shell and its startup files print.
 - **Tests:** Bash 3.2, Bash 5.3 and Zsh 5.9 on macOS. Fish isn't installed there, so its
   tests were skipped. Nothing has been run on Linux or Windows. The limits of the
-  [final environment](#keeping-the-final-environment-final_env) also apply, including Bash
-  in a Shift-JIS locale.
+  [final environment](#keeping-the-final-environment-final_env) also apply.
 
 ### Sign-In Types (`SignInMethod`)
 

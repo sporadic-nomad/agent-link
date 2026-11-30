@@ -23,6 +23,12 @@
 //! against a hostile login shell or startup file**, which can already change what a launch
 //! runs.
 //!
+//! **The program's path and its arguments go through temporary variables too.** The login
+//! shell's line then holds only fixed text and names, all ASCII. In locales such as
+//! Shift-JIS, Big5, GBK and EUC, Bash and ksh misread a line with other text in it, and can
+//! run part of an argument as code. No quoting prevents that. The script reads the
+//! variables in the `C` locale, and stops if one is gone.
+//!
 //! **`SHELLOPTS` is never passed on.** An inherited one is removed before the login shell
 //! starts, because its `xtrace` would print values that startup files use. `env` removes one
 //! that a startup file exports. If it includes `history`, which an interactive Bash always
@@ -37,7 +43,8 @@
 //! is listed twice in [`FinalEnv`]. With a login shell, it also fails if a name can't be
 //! set or removed. Every shell that can be `/bin/sh` manages some names itself, such as
 //! `UID` and `RANDOM`. [`check_name`] finds the ones that can't be set, and gives the same
-//! answer on every platform.
+//! answer on every platform. `SHELLOPTS` can't be set, but it can be removed, because
+//! `/bin/sh` never gets it. So a lookup and a launch can use the same policy.
 //!
 //! # Limits
 //!
@@ -51,8 +58,10 @@
 //! - **On macOS, `env` and `/bin/sh` are protected, so `DYLD_` variables from startup files
 //!   are lost.** Inherited ones are too, even with a login shell that isn't protected and
 //!   would otherwise keep them, such as Homebrew's Bash. Configured ones reach the program.
-//! - **With Bash as the login shell and a Shift-JIS locale, Bash can misread its own launch
-//!   line**, with or without this step. It can even run text from an argument.
+//! - **Launches without this step still have their arguments in the login shell's line.**
+//!   With Bash or ksh as the login shell, and a locale such as Shift-JIS, Big5, GBK or EUC,
+//!   an argument that isn't ASCII can then fail the launch, change other arguments, or run
+//!   as code. The same goes for a launch line typed into a terminal's shell.
 //! - **Startup files can still print values themselves.** One that turns `xtrace` on prints
 //!   any value that it uses. A shell can also print a configured locale that it can't use
 //!   as it starts. Both happen before the script.
@@ -219,7 +228,8 @@ const CANNOT_SET: &[&str] = &[
 
 /// Names that at least one shell can't remove: they're read-only, can't be unset, or are set
 /// again for each program. Removing `BASH_XTRACEFD` can close the program's own output.
-/// Tested in the same way as [`CANNOT_SET`], which includes all of them.
+/// Tested in the same way as [`CANNOT_SET`], which includes all of them. A launch still
+/// removes `SHELLOPTS`, without the script, because `/bin/sh` never gets it.
 #[cfg(any(unix, test))]
 const CANNOT_REMOVE: &[&str] = &[
     "A__z",
@@ -378,21 +388,39 @@ impl FinalEnv {
         policy: &EnvPolicy,
         changes: &Changes<'_>,
     ) -> Result<Command> {
-        use crate::agent::launch::{login_shell_script, random_word, remove_shell_options};
+        use crate::agent::launch::{
+            SHELL_OPTIONS, check_script_text, login_shell_script, random_word, remove_shell_options,
+        };
 
         let program = program.to_str().ok_or_else(|| {
             Error::InvalidInput("a login shell needs a program path in UTF-8".into())
         })?;
+        // The program and its arguments, which never go on the login shell's line.
+        let mut command_words = vec![program];
+        for arg in args {
+            command_words.push(arg);
+        }
+        for word in &command_words {
+            check_script_text(word)?;
+        }
         // Random, so nothing else uses these names. Fish treats names that end in `PATH` as
         // lists, so none does.
         let prefix = format!("AGENT_LINK_FINAL_{}", random_word());
         let temporary: Vec<String> = (0..changes.set.len())
             .map(|i| format!("{prefix}_{i}"))
             .collect();
+        let command_names: Vec<String> = (0..command_words.len())
+            .map(|i| format!("{prefix}_ARG_{i}"))
+            .collect();
         let locale = format!("{prefix}_LOCALE");
         let mut words = Vec::new();
         for name in &changes.remove {
             let name = shell_name(name)?;
+            // `/bin/sh` never gets it, so there's nothing to remove, which Bash would refuse.
+            // The login shell doesn't get it either, as with every other listed name.
+            if name == SHELL_OPTIONS {
+                continue;
+            }
             if CANNOT_REMOVE.contains(&name) {
                 return Err(EnvNameError::CannotRemove { name: name.into() }.into());
             }
@@ -404,10 +432,9 @@ impl FinalEnv {
             check_name(name)?;
             words.extend([name, temporary]);
         }
-        words.extend(["--", &locale, program]);
-        for arg in args {
-            words.push(arg);
-        }
+        let command_text = command_words_text(&command_names);
+        let command_names_text = command_names.join(" ");
+        words.extend(["--", &locale, &command_text, &command_names_text]);
         let line = login_shell_script(shell, SCRIPT, words)?;
         let (shell, shell_args) = crate::shell::login_shell_argv(shell, &line);
 
@@ -422,6 +449,7 @@ impl FinalEnv {
         }
         let values = changes.set.iter().map(|(_, value)| value);
         command.envs(temporary.iter().zip(values));
+        command.envs(command_names.iter().zip(&command_words));
         Ok(command)
     }
 }
@@ -434,7 +462,9 @@ impl<'a> Changes<'a> {
 }
 
 /// Arguments: the names to remove, `--`, each final name and its temporary one, `--`, a
-/// private name for the locale, then the program and its arguments.
+/// private name for the locale, the text from [`command_words_text`], and the names of the
+/// variables that it reads. **The program and its arguments are in those variables, never
+/// in the line**: see [`login_shell_script`](crate::agent::launch::login_shell_script).
 ///
 /// It's one line, because quoting refuses control characters. A working variable could
 /// replace one with the same name, so its only one uses the private name, which is random.
@@ -467,18 +497,22 @@ impl<'a> Changes<'a> {
 ///    valid in its locale. The subshell is for another shell that inherited such a
 ///    `SHELLOPTS`. Other values can look like either name, but that only changes whether
 ///    this step runs.
-/// 6. **Expand `"$@"` in the `C` locale.** In some others, Bash joins or changes arguments.
-///    `LC_ALL`, then `LC_CTYPE`, then `LANG` decides the locale, so this sets the first one
-///    that isn't empty to `C`. The words are expanded before the assignment in front of
-///    `exec` puts its value back, so nothing that was unset has to be set. The private
-///    variable holds the value in between, and isn't exported, even with `allexport`. If
-///    `exec` fails, Bash can go on with `execfail`, and `shift` has already removed the
-///    program, so `exit` stops it from running an argument.
+/// 6. **Read the program and its arguments, and expand `"$@"`, in the `C` locale.** In some
+///    others, Bash joins or changes arguments. `LC_ALL`, then `LC_CTYPE`, then `LANG`
+///    decides the locale, so this sets the first one that isn't empty to `C`. One `eval`
+///    then sets the arguments from their variables and removes those. It stops if one is
+///    gone: the expansion fails, and ksh then only ends the `eval`, so `exit` follows. The
+///    words are expanded before the assignment in front of `exec` puts the locale's value
+///    back, so nothing that was unset has to be set. The private variable holds the value in
+///    between, and isn't exported, even with `allexport`. If `exec` fails, Bash can go on
+///    with `execfail`, and `shift` has already removed the program, so `exit` stops it from
+///    running an argument.
 ///
 ///    If a shell prints something when the variable is set to its own value, it can't use
 ///    that locale, and an assignment in front of `exec` would print the value. It may still
 ///    use an earlier locale. So this sets `C`, then sets the value with errors hidden. That
-///    fails, and the shell keeps using `C`.
+///    fails, and the shell keeps using `C`. Only a usable locale leaves the variable as
+///    `C`, which is how the last step knows to put the value back.
 ///
 /// **Steps 1, 2 and 5 also handle a `SHELLOPTS` that never reaches `/bin/sh`:**
 /// [`login_shell_script`](crate::agent::launch::login_shell_script) removes it, and fixes the
@@ -509,22 +543,38 @@ const SCRIPT: &str = concat!(
     "exit 1; }; ",
     r#"unset -v "$2"; shift 2; done; "#,
     "case ${SHELLOPTS-} in *posix*) case $(export -p) in *POSIXLY_CORRECT=*) ;; ",
-    "*SHELLOPTS=*) unset -f eval exec exit set shift; ",
+    "*SHELLOPTS=*) unset -f eval exec exit set shift unset; ",
     "(set +o posix) 2>/dev/null && set +o posix;; esac;; esac; ",
     r#"case $- in *a*) set +a; eval "$1=\${LC_ALL:-\${LC_CTYPE:-\${LANG-}}}"; set -a;; "#,
     r#"*) eval "$1=\${LC_ALL:-\${LC_CTYPE:-\${LANG-}}}";; esac; "#,
     "case ${LC_ALL:+a}${LC_CTYPE:+c}${LANG:+l} in ",
-    r#"a*) case $({ LC_ALL=$LC_ALL; } 2>&1) in "") "#,
-    r#"eval "shift; LC_ALL=C; LC_ALL=\$$1 exec \"\$@\"; exit 127";; "#,
+    r#"a*) case $({ LC_ALL=$LC_ALL; } 2>&1) in "") LC_ALL=C;; "#,
     r#"*) eval "LC_ALL=C; { LC_ALL=\$$1; } 2>/dev/null";; esac;; "#,
-    r#"c*) case $({ LC_CTYPE=$LC_CTYPE; } 2>&1) in "") "#,
-    r#"eval "shift; LC_CTYPE=C; LC_CTYPE=\$$1 exec \"\$@\"; exit 127";; "#,
+    r#"c*) case $({ LC_CTYPE=$LC_CTYPE; } 2>&1) in "") LC_CTYPE=C;; "#,
     r#"*) eval "LC_CTYPE=C; { LC_CTYPE=\$$1; } 2>/dev/null";; esac;; "#,
-    r#"l) case $({ LANG=$LANG; } 2>&1) in "") "#,
-    r#"eval "shift; LANG=C; LANG=\$$1 exec \"\$@\"; exit 127";; "#,
+    r#"l) case $({ LANG=$LANG; } 2>&1) in "") LANG=C;; "#,
     r#"*) eval "LANG=C; { LANG=\$$1; } 2>/dev/null";; esac;; "#,
+    "esac; ",
+    r#"eval "set -- $1 $2; unset -v $3" || exit 1; "#,
+    "case ${LC_ALL:+a}${LC_CTYPE:+c}${LANG:+l} in ",
+    r#"a*) case $LC_ALL in C) "#,
+    r#"eval "shift; LC_ALL=\$$1 exec \"\$@\"; exit 127";; esac;; "#,
+    r#"c*) case $LC_CTYPE in C) "#,
+    r#"eval "shift; LC_CTYPE=\$$1 exec \"\$@\"; exit 127";; esac;; "#,
+    r#"l) case $LANG in C) "#,
+    r#"eval "shift; LANG=\$$1 exec \"\$@\"; exit 127";; esac;; "#,
     r#"esac; shift; exec "$@""#,
 );
+
+/// What the script evaluates to get the program and its arguments from `names`, and to stop
+/// if one is gone. Only names that this module made up go into it.
+#[cfg(unix)]
+fn command_words_text(names: &[String]) -> String {
+    let words = names
+        .iter()
+        .map(|name| format!("\"${{{name}?agent-link: an argument was lost}}\""));
+    words.collect::<Vec<_>>().join(" ")
+}
 
 #[cfg(test)]
 mod tests;

@@ -524,6 +524,63 @@ mod unix {
         }
     }
 
+    /// Every installed copy of Bash, ksh and Zsh.
+    fn every_copy() -> Vec<Shell> {
+        let mut shells: Vec<Shell> = Vec::new();
+        let mut seen = Vec::new();
+        for name in ["bash", "ksh", "zsh"] {
+            for dir in ["/bin", "/usr/bin", "/opt/homebrew/bin", "/usr/local/bin"] {
+                let path = Path::new(dir).join(name);
+                let Ok(real) = path.canonicalize() else {
+                    continue;
+                };
+                if real.is_file() && !seen.contains(&real) {
+                    seen.push(real);
+                    let path = text(&path).to_owned();
+                    shells.push(Shell { name, path });
+                }
+            }
+        }
+        assert!(!shells.is_empty(), "no shell is installed");
+        shells
+    }
+
+    /// In these locales, Bash and ksh read the last byte of `あ` or `表` and the quote
+    /// after it as one character. With the names in the login shell's line, the text after
+    /// them would then run before `exec`. Locales that aren't installed act like `C`.
+    #[test]
+    fn names_never_run_as_code_in_any_locale() {
+        let code = "$(: > injected) #";
+        let names = ["あ", code, "表", code, "agent"];
+        for shell in every_copy() {
+            for locale in [
+                "ja_JP.SJIS",
+                "ja_JP.eucJP",
+                "zh_TW.Big5",
+                "zh_CN.GBK",
+                "ko_KR.eucKR",
+                "en_US.UTF-8",
+            ] {
+                let what = format!("{} {locale}", shell.path);
+                let f = Fixture::new();
+                let tools = f.dir("tools");
+                let marker = f.path("injected");
+                let mut env = f.env();
+                env.set("PATH", &tools).set("LC_ALL", locale);
+                let options = f.options(&shell);
+                let result = find_program(&names, &env, &options);
+                assert_eq!(result, Err(ProgramError::NotFound), "{what}");
+                for name in ["agent", "表", "あ"] {
+                    write_exec(&tools.join(name), "echo named");
+                    let found = find_program(&names, &env, &options);
+                    let found = found.unwrap_or_else(|error| panic!("{what} {name}: {error}"));
+                    assert_eq!(found.program, tools.join(name), "{what}");
+                }
+                assert!(!marker.exists(), "{what}: a name ran as code");
+            }
+        }
+    }
+
     /// The exact `PATH` comes back, whatever is in it.
     #[test]
     fn the_returned_path_is_never_changed() {
@@ -803,6 +860,10 @@ mod unix {
     }
 
     /// No inherited option can turn a missing `PATH` into one, with or without a prefix.
+    /// Only the login shell gets these options: `env` removes `SHELLOPTS` before `/bin/sh`
+    /// starts, so this would pass without the script's `set +a` too. The unit test
+    /// `no_inherited_option_makes_up_a_path` in `src/program/tests.rs` runs the script with
+    /// them, and covers that.
     #[test]
     fn inherited_options_never_make_up_a_path() {
         for shell in posix_shells() {
@@ -1066,7 +1127,7 @@ mod unix {
             env.set("PATH", &tools);
             let mut options = f.options(&shell);
             // A slow host may need longer to reach the end of the startup file.
-            for seconds in [3, 15, 45] {
+            for seconds in [1, 5, 15, 45] {
                 options.timeout = Duration::from_secs(seconds);
                 let started = Instant::now();
                 let result = find_program(&["agent"], &env, &options);

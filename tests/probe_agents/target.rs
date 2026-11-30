@@ -946,9 +946,9 @@ fn each_check_has_its_own_time_limit() {
     let target = target(&home, env);
     let mut options = direct(&home);
     // A busy computer may need the longer ones.
-    for (limit, seconds) in [(4, "2.5"), (10, "6"), (40, "24")] {
+    for (limit, seconds) in [(1500, "1"), (4000, "2.5"), (10_000, "6"), (40_000, "24")] {
         std::fs::write(home.path("seconds"), seconds).unwrap();
-        options.timeout = Duration::from_secs(limit);
+        options.timeout = Duration::from_millis(limit);
         let report = check(&*profile("codex"), &target, &options);
         if report.result == result(true, Some(true)) {
             return;
@@ -985,7 +985,7 @@ fn a_timeout_is_never_an_answer_and_cleans_up() {
                 (RuntimeReadiness::Unknown, "--version\n")
             };
             // A busy computer may need the longer ones to reach the part that hangs.
-            for seconds in [2, 8, 30] {
+            for seconds in [1, 4, 30] {
                 let _ = std::fs::remove_file(home.path("asked"));
                 options.timeout = Duration::from_secs(seconds);
                 let begun = Instant::now();
@@ -1037,6 +1037,49 @@ fn a_process_left_running_does_not_block_a_check() {
             assert_eq!(started.wait_until_gone(&shell.path), 2);
         }
     }
+}
+
+/// If another process is still passing the output on when a check stops reading, the end is
+/// lost. A version is then whole or missing, never a part that reads as another version.
+#[test]
+fn output_that_is_cut_short_never_gives_part_of_a_version() {
+    let home = Home::new();
+    let started = Started(home.path("pids"));
+    let (_, env) = agent(&home, "");
+    let target = target(&home, env);
+    let mut options = direct(&home);
+    options.version_only = true;
+    let version = |body: &str| {
+        agent(&home, body);
+        let report = check(&*profile("codex"), &target, &options);
+        assert_eq!(report.readiness, RuntimeReadiness::Available, "{body}");
+        assert_eq!(report.result, result(true, None), "{body}");
+        let cut_short = report.observations[0].output_cut_short;
+        (report.version_output, cut_short)
+    };
+
+    // A relay has passed on `12.` of `12.34`, and is killed with the group.
+    let pid = format!("echo $! >> '{}'\n", started.0.display());
+    for stream in ["", " >&2"] {
+        let relay =
+            format!("{{ printf 'stub-agent 12.'; /bin/sleep 300; echo 34; }}{stream} &\n{pid}");
+        assert_eq!(version(&relay), (None, true), "{stream}");
+        assert_eq!(started.wait_until_gone("the relay"), 1);
+        // Lines that it did pass on are whole.
+        let banner = format!("echo banner{stream}\n{relay}");
+        assert_eq!(version(&banner), (Some("banner".into()), true), "{stream}");
+        assert_eq!(started.wait_until_gone("the relay"), 1);
+    }
+
+    // A process that only keeps the output open looks the same, and loses nothing.
+    let leave = leave_a_process(&started.0);
+    let whole = Some("stub-agent 12.34".to_owned());
+    let kept_open = format!("echo 'stub-agent 12.34'\n{leave}");
+    assert_eq!(version(&kept_open), (whole.clone(), true));
+    assert_eq!(started.wait_until_gone("the process"), 1);
+
+    // Output that closes by itself is used as it is, with or without a line ending.
+    assert_eq!(version("printf 'stub-agent 12.34'"), (whole, false));
 }
 
 #[test]
@@ -1183,7 +1226,8 @@ fn grouped_checks_have_not_changed() {
 
     let started = Started(home.path("pids"));
     write_exec(&codex, &leave_a_process(&started.0));
-    options.timeout = Duration::from_secs(3);
+    // Any limit will do: the output never closes by itself.
+    options.timeout = Duration::from_secs(1);
     let report = check(&options);
     let outcome = &report.observations[0].outcome;
     assert_eq!(*outcome, ProbeOutcome::TimedOut, "{report:?}");
@@ -1236,18 +1280,24 @@ fn values_stay_out_of_the_process_list() {
             let running = scope.spawn(|| check(&*profile("codex"), &target, &options));
             wait_for(&reached);
             let list = std::process::Command::new("/bin/ps")
-                .args(["-axww", "-o", "args="])
+                .args(["-axww", "-o", "ppid=,args="])
                 .output()
                 .unwrap();
             std::fs::write(&go, "").unwrap();
             let list = String::from_utf8_lossy(&list.stdout).into_owned();
-            let ours = home.path("tools/stub-agent");
-            let ours = ours.to_str().unwrap();
-            let lines: Vec<_> = list.lines().filter(|line| line.contains(ours)).collect();
+            // The login shell is this process's child. Its line names neither the program
+            // nor an argument, so only the fixed step shows that it's the check.
+            let parent = std::process::id().to_string();
+            let ours = |line: &&str| {
+                let (ppid, args) = line.trim_start().split_once(' ').unwrap_or_default();
+                ppid == parent && args.contains("exec /usr/bin/env ")
+            };
+            let lines: Vec<_> = list.lines().filter(ours).collect();
             let report = running.join().unwrap();
             assert_eq!(report.result, result(true, None));
             assert!(!lines.is_empty(), "the check wasn't in the list");
             assert!(lines.iter().all(|line| !line.contains("s3cret")));
+            assert!(lines.iter().all(|line| !line.contains("stub-agent")));
         });
     }
 }

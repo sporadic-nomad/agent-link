@@ -79,6 +79,8 @@ format. Versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
     write to the shell's output after the lookup: it gets `SIGPIPE` or an error.
   - `SHELLOPTS` is never passed to `/bin/sh`, or to the login shell unless the caller sets
     it, so that Bash can't cut down the user's history file as it starts.
+  - Program names reach the script in variables, so the login shell's line holds only ASCII
+    text. No locale can make the shell run part of a name as code.
   - On Windows, it uses `PATHEXT` as before, but skips relative entries. This hasn't been
     run on Windows.
   - Version-manager shims are returned as they are, and can still choose a version each time
@@ -93,12 +95,19 @@ format. Versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
     variables from startup files stay, with a few documented exceptions. **On macOS, these
     include `DYLD_` variables. With a login shell, `SHELLOPTS` is never passed on.** That
     stops an inherited `xtrace` from showing values, and Bash from cutting down the user's
-    history file as it starts. The program must be an absolute path.
+    history file as it starts. The policy can't set `SHELLOPTS`, but it can remove it, so a
+    launch can use the same policy as its `find_program` lookup. The program must be an
+    absolute path.
   - Values are never in process arguments, and the script never prints them. **A startup
     file that turns `xtrace` on can still print the values that it uses.** The process ID,
     group and cleanup don't change, and the script never changes arguments, whatever the
-    locale. **A Bash login shell in a Shift-JIS locale can still misread its own launch
-    line, as before.** If a value is lost or changed, the program doesn't start.
+    locale. If a value is lost or changed, the program doesn't start.
+  - **The program's path and its arguments are never in the login shell's line.** They go
+    through temporary variables, and the line holds only ASCII text. With Bash or ksh as the
+    login shell, and a locale such as Shift-JIS, Big5, GBK or EUC, a line with other text
+    in it can fail, change arguments, or run part of an argument as code. **Launches
+    without a `FinalEnv`, and launch lines typed into a terminal's shell, still have their
+    arguments in the line, as before.** If an argument is lost, the program doesn't start.
   - The new `rpc::RpcSpawn` holds an `RpcSpawnSpec` and an optional `FinalEnv`, with its own
     `preflight`. `RpcChild::spawn`, and both constructors of `ClaudeSession`,
     `CodexAppServer` and `AcpClient`, now accept `impl Into<RpcSpawn>`, so an
@@ -121,9 +130,15 @@ format. Versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
     print before both checks. Text that they print only before the login check can still be
     mistaken for its answer.
   - On Unix, these checks don't wait for a process that a startup file or the CLI leaves
-    running, even if it keeps the output open. **Output that such a process passes on too
-    slowly can be lost, including part of a version.** The grouped checks still wait for
-    the output to close, as before.
+    running, even if it keeps the output open. Output that such a process passes on too
+    slowly can be lost. The new `ProbeObservation::output_cut_short` says that reading
+    stopped early, and a last line with no line ending is then left out. **So a version is
+    whole or missing, never cut off.** The grouped checks still wait for the output to
+    close, as before.
+  - With a login shell, the grouped checks (`probe_agents` and `probe_agents_detailed`) now
+    remove an inherited `SHELLOPTS` too, unless the policy sets it. With `xtrace`, Bash
+    printed what its startup files ran, values included, into `version_output`. A startup
+    file can still export one, and `ProbeMode::Direct` still passes an inherited one on.
   - None of this has been run on Linux or Windows, or with Fish.
   [How it works and limits](docs/permissions-and-probes.md#checking-one-instance-probe_profile_detailed)
 - `ProbeReport::sign_in_method` shows how an account is signed in, for all probes. The new

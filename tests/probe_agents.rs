@@ -250,24 +250,58 @@ mod unix {
             "probe-it-hangs",
             &format!("/bin/sleep 120 &\necho $! > '{}'\nwait", pid_file.display()),
         );
-        let profile = Stubbed {
-            id: "probe-it-hangs",
-            launchers: launchers(vec![hangs]),
-            check: None,
-        };
-        let started = Instant::now();
-        // A login shell usually reaches the stub in well under a second.
-        let timeout = Duration::from_secs(10);
-        let results = probe_agents(&[Arc::new(profile)], &EnvPolicy::default(), timeout);
-        assert!(started.elapsed() < WAIT, "{:?}", started.elapsed());
-        assert_eq!(results["probe-it-hangs"], result(false, None));
+        // A login shell usually reaches the stub in well under a second. Slow startup files
+        // or a busy computer may need the longer limits. Each try has its own name, so
+        // that its log lines can be told apart.
+        let tries = [
+            (2, "probe-it-hangs"),
+            (10, "probe-it-hangs-longer"),
+            (30, "probe-it-hangs-longest"),
+        ];
+        for (i, (seconds, id)) in tries.into_iter().enumerate() {
+            let _ = std::fs::remove_file(&pid_file);
+            let profile = Stubbed {
+                id,
+                launchers: launchers(vec![hangs]),
+                check: None,
+            };
+            let started = Instant::now();
+            let timeout = Duration::from_secs(seconds);
+            let results = probe_agents(&[Arc::new(profile)], &EnvPolicy::default(), timeout);
+            assert!(
+                started.elapsed() < timeout + WAIT,
+                "{:?}",
+                started.elapsed()
+            );
+            assert_eq!(results[id], result(false, None));
 
-        // The stub's sleep was in the shell's process group: killed with it (and reaped by
-        // init a moment later, an orphan). No pid file, or an empty one: the shell was killed
-        // before the stub wrote it (a host loaded past the timeout) — nothing of the stub's
-        // left to check.
-        let pid = std::fs::read_to_string(&pid_file).unwrap_or_default();
-        if !pid.trim().is_empty() {
+            let command = format!("{} --version", word(hangs));
+            let timed_out =
+                format!("WARN [probe-agents] `{command}` timed out after {seconds}s, killed");
+            assert!(
+                logger::lines().contains(&timed_out),
+                "no {timed_out:?} in {:#?}",
+                logger::lines()
+            );
+            assert_eq!(
+                lines_for(id),
+                [format!(
+                    "INFO [probe-agents] {id}: no launcher among [{hangs:?}] succeeded ⇒ \
+                     unavailable"
+                )]
+            );
+
+            // The stub's sleep was in the shell's process group: killed with it (and reaped
+            // by init a moment later, an orphan). No pid file, or an empty one: the shell
+            // was killed before the stub wrote it, so there's nothing of the stub's to
+            // check. Only the longest limit accepts that.
+            let pid = std::fs::read_to_string(&pid_file).unwrap_or_default();
+            if pid.trim().is_empty() {
+                if i + 1 < tries.len() {
+                    continue;
+                }
+                return;
+            }
             let pid: libc::pid_t = pid.trim().parse().expect("a pid");
             let deadline = Instant::now() + WAIT;
             while !gone(pid) {
@@ -277,22 +311,8 @@ mod unix {
                 );
                 std::thread::sleep(Duration::from_millis(20));
             }
+            return;
         }
-
-        let command = format!("{} --version", word(hangs));
-        let timed_out = format!("WARN [probe-agents] `{command}` timed out after 10s, killed");
-        assert!(
-            logger::lines().contains(&timed_out),
-            "no {timed_out:?} in {:#?}",
-            logger::lines()
-        );
-        assert_eq!(
-            lines_for("probe-it-hangs"),
-            [format!(
-                "INFO [probe-agents] probe-it-hangs: no launcher among [{hangs:?}] succeeded ⇒ \
-                 unavailable"
-            )]
-        );
     }
     fn detailed(profile: Stubbed, dir: &Path, env: &EnvPolicy) -> agent_link::probe::ProbeReport {
         use agent_link::probe::*;
@@ -646,6 +666,92 @@ exit 1
         assert_eq!(report.observations.len(), 2);
     }
 
+    /// Tells [`an_inherited_xtrace_never_shows_startup_files_in_the_version_output`] that it's
+    /// the copy with `SHELLOPTS` in its environment.
+    #[cfg(feature = "test-support")]
+    const XTRACE_COPY: &str = "AGENT_LINK_TEST_XTRACE_COPY";
+
+    /// With an inherited `xtrace`, Bash would print what its startup files run, values
+    /// included, and `version_output` keeps that. A policy that sets `SHELLOPTS` still gets
+    /// it, and direct mode still passes an inherited one on. A test can't change its own
+    /// environment safely, so this runs again in a copy of itself.
+    #[cfg(feature = "test-support")]
+    #[test]
+    fn an_inherited_xtrace_never_shows_startup_files_in_the_version_output() {
+        use agent_link::probe::*;
+
+        use super::common::startup::{Home, login_shells};
+
+        if std::env::var_os(XTRACE_COPY).is_none() {
+            let name = "unix::an_inherited_xtrace_never_shows_startup_files_in_the_version_output";
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", name, "--nocapture"])
+                .env(XTRACE_COPY, "1")
+                .env("SHELLOPTS", "xtrace")
+                .output()
+                .unwrap();
+            let shown = String::from_utf8_lossy(&output.stdout);
+            let passed = output.status.success() && shown.contains("1 passed");
+            assert!(passed, "{shown}{}", String::from_utf8_lossy(&output.stderr));
+            return;
+        }
+        const SECRET: &str = "s3cret";
+        let env = |home: &Home| {
+            let mut env = EnvPolicy::default();
+            env.set("HOME", home.path("home"));
+            // Bash can cut down `HISTFILE` if `SHELLOPTS` has `history`.
+            for name in ["ZDOTDIR", "XDG_CONFIG_HOME", "ENV", "BASH_ENV", "HISTFILE"] {
+                env.remove(name);
+            }
+            env
+        };
+        let version = |home: &Home, env: &EnvPolicy, shell: Option<&str>| {
+            let body = r#"echo "version-1 [$(/usr/bin/printenv SHELLOPTS)]""#;
+            let profile = Stubbed {
+                id: "xtrace",
+                launchers: launchers(vec![stub(home.dir(), "probe-xtrace", body)]),
+                check: None,
+            };
+            let mut options = ProbeOptions::default();
+            options.cwd = Some(home.dir().to_path_buf());
+            options.timeout = WAIT;
+            match shell {
+                Some(shell) => options.shell = Some(shell.into()),
+                None => options.mode = ProbeMode::Direct,
+            }
+            let profiles: Vec<Arc<dyn AgentProfile>> = vec![Arc::new(profile)];
+            let mut reports = probe_agents_detailed(&profiles, env, &options);
+            let report = reports.remove("xtrace").unwrap();
+            assert_eq!(report.result, result(true, None), "{shell:?}");
+            report.version_output.unwrap_or_default()
+        };
+        // The `SHELLOPTS` that the stub got.
+        let passed_on = |output: &str| {
+            let line = output
+                .lines()
+                .find_map(|line| line.strip_prefix("version-1 ["));
+            line.expect(output).trim_end_matches(']').to_owned()
+        };
+        for shell in login_shells() {
+            let what = &shell.path;
+            let home = Home::new();
+            home.startup(&shell, &shell.export("STARTUP_KEY", SECRET));
+            let output = version(&home, &env(&home), Some(what));
+            assert!(!output.contains(SECRET), "{what}: {output}");
+            assert_eq!(passed_on(&output), "", "{what}: {output}");
+
+            let mut tracing = env(&home);
+            tracing.set("SHELLOPTS", "xtrace");
+            let output = version(&home, &tracing, Some(what));
+            let shown = output.contains(SECRET);
+            assert_eq!(shown, shell.name == "bash", "{what}: {output}");
+            assert!(passed_on(&output).contains("xtrace"), "{what}: {output}");
+        }
+        let home = Home::new();
+        let output = version(&home, &env(&home), None);
+        assert!(passed_on(&output).contains("xtrace"), "direct: {output}");
+    }
+
     #[test]
     fn missing_shell_override_named_sh_fails_without_running_the_cli() {
         use agent_link::probe::*;
@@ -724,7 +830,8 @@ exit 1
         };
         let mut options = ProbeOptions::default();
         options.mode = ProbeMode::Direct;
-        options.timeout = Duration::from_secs(2);
+        // Any limit will do: the stub never ends by itself.
+        options.timeout = Duration::from_millis(500);
         options.cwd = Some(dir.path().to_path_buf());
         let started = Instant::now();
         let report = probe_agents_detailed(&[Arc::new(profile)], &env, &options)
