@@ -148,20 +148,21 @@ const AMBIENT_QUESTION_RELAY: Evidence = Evidence {
     )
 };
 
-/// Returns a fixed spelling from the profile's measured vocabulary.
+/// Returns the requested effort as [`AgentProfile::efforts`] spells it. Every built-in
+/// checks efforts here, so launches accept exactly the ones it lists.
 fn requested_effort(
-    profile: &str,
+    profile: &dyn AgentProfile,
     choice: &ModelChoice,
-    levels: &'static [&str],
 ) -> Result<Option<&'static str>> {
     let Some(request) = choice.effort.as_deref() else {
         return Ok(None);
     };
-    let level = levels
+    let level = profile
+        .efforts()
         .iter()
         .copied()
         .find(|&level| level == request)
-        .ok_or_else(|| Error::Unsupported(format!("reasoning effort for {profile}")))?;
+        .ok_or_else(|| Error::Unsupported(format!("reasoning effort for {}", profile.id())))?;
     Ok(Some(level))
 }
 
@@ -175,15 +176,15 @@ fn no_acp_model(_: &ModelChoice, _: &[String]) -> Result<Vec<String>> {
 /// Claude and Pi take separate model and effort words. A required operand can itself
 /// look like a model flag, e.g. `--system-prompt --model`.
 fn long_model_args(
-    profile: &str,
+    profile: &dyn AgentProfile,
     choice: &ModelChoice,
     base_args: &[String],
     effort_flag: &str,
-    levels: &'static [&str],
     value_options: &[&str],
     option_name: fn(&str) -> &str,
 ) -> Result<Vec<String>> {
-    let effort = requested_effort(profile, choice, levels)?;
+    let effort = requested_effort(profile, choice)?;
+    let profile = profile.id();
     let mut base = base_args.iter().map(String::as_str);
     while let Some(word) = base.next() {
         let name = option_name(word);

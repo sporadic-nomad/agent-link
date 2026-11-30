@@ -440,13 +440,16 @@ impl AgentProfile for PiProfile {
         plan
     }
 
+    fn efforts(&self) -> &'static [&'static str] {
+        &["off", "minimal", "low", "medium", "high", "xhigh", "max"]
+    }
+
     fn model_args(&self, choice: &ModelChoice, base_args: &[String]) -> crate::Result<Vec<String>> {
         super::long_model_args(
-            self.id(),
+            self,
             choice,
             base_args,
             "--thinking",
-            &["off", "minimal", "low", "medium", "high", "xhigh", "max"],
             VALUE_OPTIONS,
             // Pi reserves the equals forms for extension flags.
             |word| word,

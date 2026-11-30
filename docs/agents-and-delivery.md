@@ -632,7 +632,10 @@ registry.register(Arc::new(PiProfile::with_trust(PiTrust::SessionOnly)));
 | OpenCode | `-m <id>` | None: a requested effort returns `Error::Unsupported` | — |
 | Cursor, Antigravity | Explicit choices return `Error::Unsupported`. | — | — |
 
-RPC launches use the same levels but can need different arguments.
+`AgentProfile::efforts()` returns these levels, and launches check choices against the same
+lists. It's empty by default, so for a host profile, an empty list doesn't mean that every
+effort is refused. RPC launches that can choose a model use the same levels, but can need
+different arguments.
 [RPC choices](rpc-and-native-adapters.md#choosing-the-program-model-and-extra-arguments)
 
 Claude Code 2.1.327 and Pi 1.5.2 list these flags and levels in `--help`.

@@ -628,24 +628,24 @@ impl AgentProfile for CodexProfile {
         plan
     }
 
+    /// Built-in `ReasoningEffort` spellings at rust-v0.170.0. Every one is a bare word that
+    /// Codex's TOML override parser reads as a string.
+    fn efforts(&self) -> &'static [&'static str] {
+        &[
+            "none",
+            "minimal",
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max",
+            "ultra",
+            "persistent",
+        ]
+    }
+
     fn model_args(&self, choice: &ModelChoice, base_args: &[String]) -> crate::Result<Vec<String>> {
-        // Built-in ReasoningEffort spellings at rust-v0.170.0. Every label here
-        // is a bare word that Codex's TOML override parser reads as a string.
-        let effort = super::requested_effort(
-            self.id(),
-            choice,
-            &[
-                "none",
-                "minimal",
-                "low",
-                "medium",
-                "high",
-                "xhigh",
-                "max",
-                "ultra",
-                "persistent",
-            ],
-        )?;
+        let effort = super::requested_effort(self, choice)?;
         let mut base = base_args.iter().map(String::as_str);
         while let Some(word) = base.next() {
             if word.starts_with("-m") || word == "--model" || word.starts_with("--model=") {

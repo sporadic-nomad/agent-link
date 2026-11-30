@@ -365,7 +365,7 @@ impl AgentProfile for OpencodeProfile {
     /// not re-recorded here; opencode 2.x not covered. That measurement found
     /// `--variant` on `opencode run` only, which this profile does not launch.
     fn model_args(&self, choice: &ModelChoice, base_args: &[String]) -> crate::Result<Vec<String>> {
-        super::requested_effort(self.id(), choice, &[])?;
+        super::requested_effort(self, choice)?;
         if base_args
             .iter()
             .any(|word| word.starts_with("-m") || word == "--model" || word.starts_with("--model="))

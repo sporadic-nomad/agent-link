@@ -83,8 +83,9 @@ does not share the daemon mutation IPC. Supervisor builds require a C compiler f
   validation is follow-up work before removing that label, not a publication gate.
 - In `agent-link-config`, anything that a profile knows comes from the profile.
   `Driver::builtin` adds only what it can't say: form fields, Cursor's untested mark, and
-  no terminal model for OpenCode. A new effort name in a built-in profile must also go in
-  `BUILTIN_EFFORTS`. Errors must never repeat a host's labels, paths, values or invalid IDs.
+  no terminal model for OpenCode. Efforts come from `AgentProfile::efforts`, which the
+  built-ins' launch checks also use. Never copy them. Errors must never repeat a host's
+  labels, paths, values or invalid IDs.
 
 For releases read [release preparation](CONTRIBUTING.md#release-preparation)
 for packaging and publication work.

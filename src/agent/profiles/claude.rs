@@ -783,16 +783,14 @@ impl AgentProfile for ClaudeProfile {
         LaunchPlan::new("claude").with_permissions(perms, unattended, &[])
     }
 
+    fn efforts(&self) -> &'static [&'static str] {
+        &["low", "medium", "high", "xhigh", "max"]
+    }
+
     fn model_args(&self, choice: &ModelChoice, base_args: &[String]) -> crate::Result<Vec<String>> {
-        super::long_model_args(
-            self.id(),
-            choice,
-            base_args,
-            "--effort",
-            &["low", "medium", "high", "xhigh", "max"],
-            VALUE_OPTIONS,
-            |word| word.split_once('=').map_or(word, |(name, _)| name),
-        )
+        super::long_model_args(self, choice, base_args, "--effort", VALUE_OPTIONS, |word| {
+            word.split_once('=').map_or(word, |(name, _)| name)
+        })
     }
 
     fn reset_command(&self) -> Option<&'static str> {

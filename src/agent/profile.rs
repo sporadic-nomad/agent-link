@@ -844,6 +844,15 @@ pub trait AgentProfile: Send + Sync {
         )))
     }
 
+    /// The efforts ([`ModelChoice::effort`]) that this profile's launches accept, in the
+    /// order to show them. Launches that can't choose a model accept none, and a model may
+    /// support fewer. Default: empty, so **an empty list doesn't mean that every effort is
+    /// refused.** Built-ins check choices against this same list, so theirs is exact. List
+    /// only names that [`model_args`](Self::model_args) or the RPC launch accepts.
+    fn efforts(&self) -> &'static [&'static str] {
+        &[]
+    }
+
     /// Where the options in a launch's own `args` end: the index of the `--` that ends
     /// them, or the number of arguments if there isn't one. The launch builders add their
     /// options there. Default: the first standalone `--`.

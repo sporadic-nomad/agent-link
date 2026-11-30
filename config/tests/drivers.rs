@@ -2,6 +2,7 @@
 
 mod common;
 
+use agent_link::agent::compatibility::{Evidence, EvidenceKind};
 use agent_link::agent::{ProfileRegistry, RpcOverrides, SeparationEvidence, SignInCommand};
 use agent_link_config::{
     Driver, DriverDescriptor, DriverError, DriverRegistry, FieldControl, FieldDescriptor,
@@ -119,7 +120,7 @@ fn builtin_facts_come_from_the_profiles() {
 }
 
 #[test]
-fn builtin_transports_offer_only_tested_controls() {
+fn builtin_transports_offer_exactly_these_controls() {
     // Transport, model, efforts and extra arguments.
     type Row = (Transport, bool, &'static [&'static str], bool);
     use Transport::{AppSession, Terminal};
@@ -304,7 +305,8 @@ fn a_profile_with_only_an_id_is_a_plain_terminal_driver() {
     // The program a launch starts when the profile lists none.
     assert_eq!(driver.launchers, ["robot"]);
     assert_eq!(driver.sign_in, SignInSupport::None);
-    assert!(!driver.accounts && !driver.untested && driver.fields.is_empty());
+    assert!(!driver.accounts && driver.fields.is_empty());
+    assert!(driver.untested, "it has no evidence");
     assert_eq!(driver.transport(Transport::AppSession), None);
     let terminal = driver.transport(Transport::Terminal).unwrap();
     assert!(!terminal.model && terminal.efforts.is_empty() && terminal.extra_args);
@@ -388,6 +390,65 @@ fn a_host_can_turn_off_an_untested_terminal_model() {
     let app: &TransportSupport = driver.transport(Transport::AppSession).unwrap();
     assert!(app.model);
     assert_eq!(app.efforts, ["deep"]);
+}
+
+#[test]
+fn a_driver_without_evidence_is_untested() {
+    const RECORD: &[Evidence] = &[Evidence::new(
+        "ready screen",
+        EvidenceKind::SyntheticFixture,
+        "tests/ready.txt",
+    )];
+    for (compatibility, marked, expected) in [
+        (&[][..], false, true),
+        (&[][..], true, true),
+        (RECORD, false, false),
+        // Evidence for one thing doesn't remove the host's own mark.
+        (RECORD, true, true),
+    ] {
+        let profile = TestProfile {
+            compatibility,
+            ..TestProfile::full("robot")
+        };
+        let mut driver = profile.driver();
+        if marked {
+            driver = driver.untested();
+        }
+        assert_eq!(register(driver).unwrap().untested, expected);
+    }
+}
+
+#[test]
+fn efforts_come_from_the_profile_unless_the_host_lists_them() {
+    let driver = || {
+        let profile = TestProfile {
+            // Launches refuse `turbo`, and the second `deep` is a repeat.
+            listed_efforts: &["deep", "turbo", "brisk", "deep"],
+            ..TestProfile::full("robot")
+        };
+        profile.driver()
+    };
+    for (driver, expected) in [
+        (driver(), &["deep", "brisk"][..]),
+        (driver().with_efforts(["brisk"]), &["brisk"]),
+        (driver().with_efforts([""; 0]), &[]),
+    ] {
+        let driver = register(driver).unwrap();
+        for transport in BOTH {
+            let support = driver.transport(transport).unwrap();
+            assert_eq!(support.efforts, expected, "{transport:?}");
+        }
+    }
+}
+
+#[test]
+fn builtin_drivers_offer_every_effort_their_profile_lists() {
+    for driver in DriverRegistry::builtin().descriptors() {
+        let profile = ProfileRegistry::builtin().get(&driver.id).unwrap();
+        for support in driver.transports.values().filter(|support| support.model) {
+            assert_eq!(support.efforts, profile.efforts(), "{}", driver.id);
+        }
+    }
 }
 
 #[test]

@@ -3,7 +3,9 @@
 //! sources of the expected values.
 
 use agent_link::Error;
-use agent_link::agent::{AgentProfile, SeparationEvidence, SignInCommand};
+use agent_link::agent::{
+    AgentProfile, ModelChoice, RpcLaunch, RpcLaunchOptions, SeparationEvidence, SignInCommand,
+};
 
 use super::{IDS, Scripted, profile};
 
@@ -42,6 +44,7 @@ fn a_three_method_host_profile_has_no_facts_and_accepts_every_input() {
     assert!(host.login_storage_env().is_empty());
     assert_eq!(host.sign_in_command(), None);
     assert!(host.separation_evidence().is_empty());
+    assert!(host.efforts().is_empty());
     let args = ["--model", "x", "--dangerously-skip-permissions", "mcp"].map(String::from);
     host.check_user_args(&args).unwrap();
     for name in ["HOME", "CLAUDE_CONFIG_DIR", "OPENCODE_PERMISSION"] {
@@ -304,6 +307,38 @@ fn sign_in_commands_are_fixed_and_only_pi_needs_a_provider() {
         "a host's own command"
     );
     assert!(SignInCommand::WithProvider(&["in"]).needs_provider());
+}
+
+#[test]
+fn builtins_list_exactly_the_efforts_that_their_launches_accept() {
+    let expected = [
+        ("claude", "low medium high xhigh max"),
+        (
+            "codex",
+            "none minimal low medium high xhigh max ultra persistent",
+        ),
+        ("pi", "off minimal low medium high xhigh max"),
+        ("opencode", ""),
+        ("cursor", ""),
+        ("antigravity", ""),
+    ];
+    assert_eq!(expected.len(), IDS.len());
+    // Every listed name, and some that none of them has.
+    let mut names = vec!["", "High", "high ", "turbo"];
+    names.extend(expected.iter().flat_map(|(_, listed)| words(listed)));
+    for (id, listed) in expected {
+        let profile = profile(id);
+        assert_eq!(profile.efforts(), words(listed), "{id}");
+        for name in &names {
+            let choice = ModelChoice::new("model").with_effort(*name);
+            let is_listed = profile.efforts().contains(name);
+            let terminal = profile.model_args(&choice, &[]).is_ok();
+            assert_eq!(terminal, is_listed, "{id} terminal {name:?}");
+            let options = RpcLaunchOptions::default().with_model(choice);
+            let rpc = RpcLaunch::for_profile(&*profile, &options).is_ok();
+            assert_eq!(rpc, is_listed, "{id} RPC {name:?}");
+        }
+    }
 }
 
 #[test]

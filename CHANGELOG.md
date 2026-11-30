@@ -190,8 +190,12 @@ format. Versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   `DriverRegistry` covers each one's transports, models, efforts, sign-in, account support
   and form fields. `Host` checks the host's roles, accounts folder and secret store. The
   crate doesn't save or launch anything yet, and MCP is off. **It can't be published until
-  an `agent-link` release has the APIs it uses.** `agent-link` itself hasn't changed.
+  an `agent-link` release has the APIs it uses.**
   [Guide](docs/workspace-crates.md#agent-link-config-config)
+- `AgentProfile::efforts` lists the efforts that a profile's launches accept. The built-ins
+  check launches against the same lists, and still accept the same efforts. By default, it's
+  empty, so existing profiles still build. **An empty list doesn't mean that every effort is
+  refused.** [Accepted levels](docs/agents-and-delivery.md#pty-model-and-reasoning-effort)
 - `AcpClient` can now change a session's model, effort and mode, if the agent offers them.
   `session_set_config_option` and `session_set_mode` send ACP's stable
   `session/set_config_option` and `session/set_mode`.

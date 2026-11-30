@@ -140,6 +140,7 @@ the other facts are empty.
 | `login_storage_env()` | Other variables that move where logins, or state that may hold one, are kept |
 | `sign_in_command()` | `SignInCommand`. Use `args(provider)`. Only Pi needs a provider |
 | `separation_evidence()` | Tests of whether two config folders keep separate logins |
+| `efforts()` | The [efforts](agents-and-delivery.md#pty-model-and-reasoning-effort) that its launches accept. Empty by default, which doesn't mean that all are refused |
 
 **No separation evidence means unproven, and no built-in has any yet.** A record is either
 a pass (CLI version, operating system, architecture and date) or a known problem. A

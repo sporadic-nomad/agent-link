@@ -4,6 +4,7 @@
 use std::path::Path;
 use std::sync::Arc;
 
+use agent_link::agent::compatibility::{Compatibility, Evidence};
 use agent_link::agent::{
     AgentProfile, Dialog, LaunchPlan, ModelChoice, Permissions, RpcLaunch, RpcLaunchOptions,
     RpcOverrides, SeparationEvidence, ShellKind, SignInCommand, TrustPolicy,
@@ -25,7 +26,11 @@ pub struct TestProfile {
     /// Whether both kinds of launch refuse a model without an effort.
     pub needs_effort: bool,
     /// The efforts that both kinds of launch accept.
-    pub efforts: &'static [&'static str],
+    pub accepted_efforts: &'static [&'static str],
+    /// The efforts that the profile lists.
+    pub listed_efforts: &'static [&'static str],
+    /// What the profile records about its tests.
+    pub compatibility: &'static [Evidence],
     pub config_dir: Option<&'static str>,
     pub keys: &'static [&'static str],
     pub routing: &'static [&'static str],
@@ -59,7 +64,7 @@ impl TestProfile {
                 .with_model(true)
                 .with_extra_args(true),
             terminal_model: true,
-            efforts: &["brisk", "deep"],
+            accepted_efforts: &["brisk", "deep"],
             ..Self::new(id)
         }
     }
@@ -76,7 +81,7 @@ impl TestProfile {
             return Err(Error::InvalidInput("the model needs an effort".into()));
         }
         match &choice.effort {
-            Some(effort) if !self.efforts.contains(&effort.as_str()) => {
+            Some(effort) if !self.accepted_efforts.contains(&effort.as_str()) => {
                 Err(Error::Unsupported("that effort".into()))
             }
             _ => Ok(()),
@@ -117,6 +122,16 @@ impl AgentProfile for TestProfile {
         }
         self.check_choice(choice)?;
         Ok(vec!["--model".into(), choice.model.clone()])
+    }
+
+    fn efforts(&self) -> &'static [&'static str] {
+        self.listed_efforts
+    }
+
+    fn compatibility(&self) -> Compatibility {
+        let mut compatibility = Compatibility::default();
+        compatibility.evidence = self.compatibility;
+        compatibility
     }
 
     fn config_dir_env(&self) -> Option<&'static str> {

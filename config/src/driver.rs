@@ -15,22 +15,6 @@ use serde::Serialize;
 use crate::field::{self, FieldDescriptor, FieldProblem, FieldTarget};
 use crate::id::{MAX_DRIVER_ID, is_id};
 
-/// Effort names to try with each built-in profile, lowest first. **Only the ones that its
-/// launches accept are offered**, so this list says nothing about any one agent. A new name
-/// in a profile must be added here too.
-const BUILTIN_EFFORTS: [&str; 10] = [
-    "off",
-    "none",
-    "minimal",
-    "low",
-    "medium",
-    "high",
-    "xhigh",
-    "max",
-    "ultra",
-    "persistent",
-];
-
 /// An operating system and architecture. Account support depends on both.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Platform {
@@ -63,6 +47,11 @@ pub enum Transport {
 
 /// What launches on one transport can apply. **Offer nothing else there**, even if a model
 /// lookup lists it. Hosts can always choose the program.
+///
+/// **This doesn't mean that the CLI was seen to use a choice.** For built-ins, the options
+/// come from each CLI's help or source, and tests check only the arguments. The exception
+/// is the model and effort in new Codex app session threads, which were tested live
+/// (0.172.0).
 ///
 /// **Accepting a choice may not be enough.** For example, the model and effort in a Codex
 /// app session launch apply only to new threads. A resumed thread keeps its saved ones
@@ -119,7 +108,10 @@ pub struct DriverDescriptor {
     /// Whether a real test on this platform kept separate logins. **Extra accounts need
     /// this, but it isn't enough**: the installed CLI's version must be allowed too.
     pub accounts: bool,
-    /// Whether the agent hasn't been tested, so the UI should say so.
+    /// Whether the agent hasn't been tested, so the UI should say so. That's if the host says
+    /// so, or if the profile's
+    /// [`compatibility`](AgentProfile::compatibility) has no evidence. Evidence covers only
+    /// what it records, so `false` doesn't mean that everything was tested.
     pub untested: bool,
     /// The driver's own settings, in the order to show them.
     pub fields: Vec<FieldDescriptor>,
@@ -133,13 +125,14 @@ impl DriverDescriptor {
 }
 
 /// An agent to [register](DriverRegistry::register): its profile, and what the profile
-/// can't say. By default, it has no fields, offers no efforts, has a terminal and is marked
-/// as tested.
+/// can't say. By default, it has no fields, offers the profile's efforts, has a terminal
+/// and is untested only if the profile has no evidence.
 #[derive(Clone)]
 pub struct Driver {
     profile: Arc<dyn AgentProfile>,
     fields: Vec<FieldDescriptor>,
-    efforts: Vec<String>,
+    /// `None` means the ones that the profile lists.
+    efforts: Option<Vec<String>>,
     sample_model: String,
     terminal: bool,
     terminal_model: bool,
@@ -152,7 +145,7 @@ impl Driver {
         Self {
             profile,
             fields: Vec::new(),
-            efforts: Vec::new(),
+            efforts: None,
             sample_model: "model".into(),
             terminal: true,
             terminal_model: true,
@@ -167,17 +160,12 @@ impl Driver {
         self
     }
 
-    /// Sets the efforts to offer, replacing any already set. Each transport leaves out
-    /// repeated ones and any that its launches refuse. **List only tested efforts**,
-    /// because a profile may accept any name.
+    /// Sets the efforts to offer, instead of [`AgentProfile::efforts`]. Each transport
+    /// leaves out repeated ones and any that its launches refuse. **List only tested
+    /// efforts**, because a profile may accept any name.
     #[must_use]
     pub fn with_efforts(mut self, efforts: impl IntoIterator<Item = impl Into<String>>) -> Self {
-        self.efforts.clear();
-        for effort in efforts.into_iter().map(Into::into) {
-            if !self.efforts.contains(&effort) {
-                self.efforts.push(effort);
-            }
-        }
+        self.efforts = Some(efforts.into_iter().map(Into::into).collect());
         self
     }
 
@@ -206,7 +194,7 @@ impl Driver {
         self
     }
 
-    /// Marks the agent as untested.
+    /// Marks the agent as untested, whatever evidence its profile has.
     #[must_use]
     pub fn untested(mut self) -> Self {
         self.untested = true;
@@ -216,7 +204,7 @@ impl Driver {
     /// Adds this crate's choices to a built-in profile.
     fn builtin(profile: Arc<dyn AgentProfile>) -> Self {
         let id = profile.id().to_owned();
-        let driver = Self::new(profile).with_efforts(BUILTIN_EFFORTS);
+        let driver = Self::new(profile);
         match id.as_str() {
             "claude" => driver.with_field(
                 FieldDescriptor::integer(
@@ -301,8 +289,12 @@ impl Driver {
         }
         let choice = || ModelChoice::new(&self.sample_model);
         let model = builds(Some(choice()));
-        let mut efforts = self.efforts.clone();
-        efforts.retain(|effort| model && builds(Some(choice().with_effort(effort))));
+        let listed = || self.profile.efforts().iter().map(ToString::to_string);
+        let mut efforts = self.efforts.clone().unwrap_or_else(|| listed().collect());
+        let mut seen = BTreeSet::new();
+        efforts.retain(|effort| {
+            model && seen.insert(effort.clone()) && builds(Some(choice().with_effort(effort)))
+        });
         Some(TransportSupport {
             model,
             efforts,
@@ -348,7 +340,7 @@ impl Driver {
             transports,
             sign_in,
             accounts: passed_here && profile.config_dir_env().is_some(),
-            untested: self.untested,
+            untested: self.untested || profile.compatibility().evidence.is_empty(),
             fields,
         })
     }
