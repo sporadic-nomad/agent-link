@@ -103,6 +103,44 @@ mod unix {
         assert_eq!(results["antigravity"], result(true, None));
     }
 
+    /// A host's own value or removal wins.
+    #[test]
+    fn antigravity_probes_turn_off_updates_unless_the_host_decides() {
+        use super::super::{ProbeMode, ProbeOptions};
+
+        const NAME: &str = "AGY_CLI_DISABLE_AUTO_UPDATE";
+        let dir = tempfile::tempdir().unwrap();
+        stub(
+            dir.path(),
+            "agy",
+            r#"echo "updates off: ${AGY_CLI_DISABLE_AUTO_UPDATE-unset}""#,
+        );
+        let mut set = path_only(dir.path());
+        set.set(NAME, "false");
+        let mut removed = path_only(dir.path());
+        removed.remove(NAME);
+        for mode in [ProbeMode::LoginShell, ProbeMode::Direct] {
+            for (env, expected) in [
+                (path_only(dir.path()), "true"),
+                (set.clone(), "false"),
+                (removed.clone(), "unset"),
+            ] {
+                let options = ProbeOptions {
+                    timeout: WAIT,
+                    shell: Some("/bin/sh".into()),
+                    mode: mode.clone(),
+                    ..ProbeOptions::default()
+                };
+                let report = Probe::with_options(&env, &options).profile(&*builtin("antigravity"));
+                assert_eq!(
+                    report.version_output,
+                    Some(format!("updates off: {expected}")),
+                    "{mode:?}"
+                );
+            }
+        }
+    }
+
     /// A profile that is only launchers and a login check.
     struct Stubbed {
         id: &'static str,

@@ -12,7 +12,7 @@ use agent_link::agent::{
     RpcLaunch, RpcLaunchOptions, RpcOverrides, ShellKind, TrustPolicy,
 };
 
-use super::{CWD, IDS, Scripted, custom, kv, plan, profile, trust};
+use super::{CWD, IDS, Scripted, always, custom, kv, plan, profile, trust};
 
 /// Stands for anything private in an argument. No error or `Debug` output may repeat it.
 const PRIVATE: &str = "s3cret";
@@ -197,7 +197,7 @@ fn acp_agents_take_a_program_and_extra_arguments_and_keep_full_access() {
     let permission = kv("OPENCODE_PERMISSION", r#"{"*":"allow"}"#);
     for (id, base, env_defaults) in [
         ("opencode", OPENCODE_RPC, vec![permission]),
-        ("antigravity", ANTIGRAVITY_RPC, vec![]),
+        ("antigravity", ANTIGRAVITY_RPC, always("antigravity")),
     ] {
         let extra = safe_extra(id);
         let options = RpcLaunchOptions::default()

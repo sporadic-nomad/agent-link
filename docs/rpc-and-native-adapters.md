@@ -65,7 +65,7 @@ existed would ignore them. `AgentTools::rpc_launch` uses the same check.
 | Claude | Yes | `--model <id>` | `--effort <level>` | Yes |
 | Codex | Yes | `-c model="<id>"` | `-c model_reasoning_effort="<level>"` | Yes |
 | Pi | Yes | `--model <id>` | `--thinking <level>` | Yes |
-| OpenCode, Antigravity | Yes | No | No | Yes |
+| OpenCode, Antigravity | Yes | No; see [ACP sessions](#acp-models-and-modes) | No; see [ACP sessions](#acp-models-and-modes) | Yes |
 | Cursor | No RPC launch | No | No | No |
 
 - **Order:** the profile's own arguments (including permissions and any session flag), the
@@ -243,6 +243,15 @@ mapping. To restore, start a fresh ACP client using the same configuration and
 working directory, initialize, and send `session_resume` or `session_load` with
 the exact saved session ID. Each method requires its advertised capability.
 The launch options `resume` and `probe` leave the Antigravity command unchanged.
+Every launch [turns off automatic updates](permissions-and-probes.md#automatic-updates).
+
+To choose a model, effort or mode, use the [session's own options](#acp-models-and-modes).
+In a sandboxed session with a dummy key, Antigravity 1.5.20
+[accepted and reported changes to all three](antigravity-validation.md#models-effort-and-modes-1520).
+**No prompt was sent, so that doesn't show that a turn uses them.** The session's mode was
+`default` even with `--dangerously-skip-permissions`, so it doesn't show whether a session
+has full access. How the two work together isn't known, so **don't rely on a mode to
+restrict a session that was launched with that option.**
 
 The runnable example performs a real model turn with the default unattended policy.
 
@@ -260,9 +269,47 @@ cargo run -p agent-link --example acp_prompt --features acp -- antigravity
    - `client.session_new(cwd, deadline)`
    - `client.session_load(session_id, cwd, deadline)` (requires `agentCapabilities.loadSession == true`)
    - `client.session_resume(session_id, cwd, deadline)` (requires `agentCapabilities.sessionCapabilities.resume` object; never falls back to `session/new`)
+   - Then, if needed, `client.session_set_config_option(config_id, value, deadline)` or `client.session_set_mode(mode_id, deadline)`. See [models and modes](#acp-models-and-modes).
 4. `client.prompt(text, deadline)` (one outstanding prompt at a time; completes only on native `session/prompt` response, not updates).
 5. `client.cancel(deadline)` — cooperative `session/cancel` notification that atomically revokes pending permissions with `cancelled` outcomes; the prompt stays active until its own response arrives.
 6. `Permission` tokens in `AcpEvent::permission`: read `perm.request()`, `perm.request_id()`, `perm.origin()`, `perm.deadline()`, then call `perm.select(option_id)` or `perm.cancel()`. Unlike Codex, passing an invalid `option_id` returns `Err(AcpError::InvalidDecision)` without consuming the token or closing the connection.
+
+<a id="acp-models-and-modes"></a>
+
+### Models, effort and modes
+
+An agent lists its choices when a session is created, loaded or resumed, and can change them
+later. `client.snapshot()` has the latest ones in `config_options` and `modes`, in ACP's own
+format. This sets a model:
+
+```rust
+let snapshot = client.snapshot();
+let option = snapshot.config_option("model").ok_or("no model option")?;
+let id = option["id"].as_str().ok_or("invalid model option")?;
+let ticket = client.session_set_config_option(id, "model-id", deadline)?;
+// Wait for the ticket. Only `RequestOutcome::Response` means that the agent accepted it.
+```
+
+- **Finding an option:** `config_option` finds the first one in a category. `model`,
+  `thought_level` (effort) and `mode` are the usual ones. Categories are only hints in ACP,
+  so an agent can leave them out. Check the whole list before deciding that there's no such
+  option. `options` can be a flat list or a list of groups.
+- **Only offered choices are sent.** Anything else returns `AcpError::NotOffered`, even if
+  the agent would accept it, such as an old model ID. Only `select` options are supported.
+  Boolean options aren't, and the client doesn't tell agents that it supports them.
+- **One change at a time:** until the agent answers, another change or a new prompt returns
+  `AcpError::Busy`, so a new turn can't start with the old setting. You can make a change
+  during a turn, but ACP doesn't say whether it affects that turn. As with any request, a
+  missed deadline ends the connection.
+- **Read the snapshot again after each change.** The agent answers a config change with its
+  whole list, and a new model can offer different efforts. Values are stored before the
+  ticket settles or the update's event is published. An error changes nothing.
+- **Modes:** ACP is replacing modes with config options. If there's a `mode` option, set
+  that instead of using `session_set_mode`. The client never copies a change from one to
+  the other. **A mode can change which actions need permission.**
+- **Unknown values:** if a report is invalid, that field becomes `None`, because the old
+  values may be wrong. The session continues. The agent can report a full list of options
+  again at any time, but modes only when a session is created, loaded or resumed.
 
 A completed prompt ticket can coexist with unread text events. When displaying the
 answer, continue draining through that prompt's matching response event, then check the
@@ -311,7 +358,7 @@ The native adapters have pinned synthetic protocol and offline pipe coverage. Th
 | Adapter | Pinned evidence | Scope |
 | --- | --- | --- |
 | Codex | [Provenance](../tests/fixtures/codex-app-server/provenance.json) and [v2 projections](../tests/fixtures/codex-app-server/v2.json), revision `b1573f102413e96a6481087922bf425231222dee` | Authored protocol projections and fake-peer lifecycle tests; no complete upstream schema or live-turn claim. |
-| ACP | [Stable-v1 projections](../tests/fixtures/acp/stable-v1.json), schema crate 1.17.0 and Rust SDK 5.2.0 | Supported methods, routing, permissions, and failure paths against an offline peer. |
+| ACP | [Stable-v1 projections](../tests/fixtures/acp/stable-v1.json), schema crate 1.17.0 and Rust SDK 5.2.0 | Supported methods, routing, modes and config options, permissions, and failure paths against an offline peer. |
 | Claude | [Fixture provenance](../tests/fixtures/claude-stream-json/README.md), Python SDK 0.2.182 / bundled CLI pin 2.1.325 | Synthetic control envelopes and persistent fake-peer sessions; pre-input resume identity ordering remains unverified against a live CLI. |
 
 Profile screen captures and the [permission launch checks](permission-validation.md) provide separate operation-scoped evidence. A successful launch or probe does not certify native turn handling.

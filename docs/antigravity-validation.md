@@ -47,3 +47,37 @@ the active build or test and its isolated files.
 Append `--inject-hang` to check timeout cleanup. The test deliberately hangs with
 ACP and PTY sessions open. The runner kills the test, confirms CLI teardown, and
 verifies that the temporary directory was removed.
+
+## Models, effort and modes (1.5.20)
+
+On 2026-11-30, a one-off program used this library's Antigravity profile and `AcpClient` to
+change these settings in 1.5.20 on macOS arm64. **The program isn't in this repository**,
+and the check above doesn't cover these changes.
+
+It ran one ACP process with full access (`--dangerously-skip-permissions`) and one with
+`Permissions::AgentDefault`. Every `agy` process ran in a sandbox with a cleared
+environment, a dummy `GEMINI_API_KEY` and a new temporary home that held only
+`{"modelProvider":"gemini"}`. It couldn't start other programs, use the login keychain,
+read the real home folder or write outside its own folder. It could connect only to one
+loopback port, where a server answered every request with 404. **No prompt was sent.** The
+version came from the ACP handshake, so no version check ran outside the sandbox.
+
+Both processes gave the same results:
+
+| Operation | Observation |
+| --- | --- |
+| New session | It offered `model`, `thought_level` (effort) and `mode` options, all of type `select`. It also offered the modes `default`, `accept-edits` and `plan`. **The mode was `default` even with `--dangerously-skip-permissions`, so it doesn't show whether a session has full access.** |
+| Change the model | Three other models and the original one were accepted. Each answer had the whole list. **The efforts changed with the model**: `low` and `high` for `gemini-3.1-pro`, and also `medium` and `xhigh` for `gemini-4-neon`. |
+| Change the effort | For `gemini-3.1-pro`, `high` and then `low` were accepted. |
+| Change the mode | Each mode was accepted, both with the `mode` option and with `session/set_mode`. Both ways, Antigravity sent updates for the modes and for the config options, so the two matched. |
+| Choices that weren't offered | An unknown mode and an unknown model returned `AcpError::NotOffered`. |
+
+Each change matched the snapshot. The server got no requests, the `agy` file and the real
+`~/.gemini` folder didn't change, and no process was left running.
+
+**This shows that Antigravity accepts and reports these changes. It doesn't show that a
+prompt uses them**, what a mode allows, or how a mode works with
+`--dangerously-skip-permissions`. It didn't use a real account, whose models can differ,
+and it didn't test restored sessions or changes during a prompt. The launches set
+`AGY_CLI_DISABLE_AUTO_UPDATE=true`, but **the sandbox blocks updates anyway, so this
+doesn't show that the variable does**.

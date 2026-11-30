@@ -351,7 +351,9 @@ The tests use real accounts and delete only their own temporary folders. The CLI
   managed settings or agent rules, or in a terminal
 - Any answer to a permission request except ACP's `cancelled` outcome, including
   `reject_once`
-- Changing a model or effort through ACP
+- Changing a model or effort through ACP. A later, separate check did this
+  [in a sandboxed Antigravity session](antigravity-validation.md#models-effort-and-modes-1520),
+  without a prompt.
 - Antigravity with a real key, a prompt using a key, its provider setting in a real home, a
   restored session or its full-access setting
 - Pi sessions, interactive terminals, Cursor, and full MCP connections. The marker servers

@@ -128,6 +128,61 @@ fn strict_load_routes_history_before_response_and_prompt_preserves_late_events()
     assert!(!app.snapshot().prompting);
     app.close();
 }
+/// Unoffered choices must never reach the peer, which stops if it gets one.
+#[test]
+fn modes_and_config_options_change_only_to_offered_values() {
+    let (_temp, app, events) = ready("controls");
+    let mode = || app.snapshot().modes.unwrap()["currentModeId"].clone();
+    let value = |category| {
+        let snapshot = app.snapshot();
+        snapshot.config_option(category).unwrap()["currentValue"].clone()
+    };
+    assert_eq!((mode(), value("model")), ("ask".into(), "small".into()));
+    assert!(matches!(
+        app.session_set_mode("yolo", deadline()),
+        Err(AcpError::NotOffered)
+    ));
+    assert!(matches!(
+        app.session_set_config_option("llm", "huge", deadline()),
+        Err(AcpError::NotOffered)
+    ));
+
+    let snapshot = app.snapshot();
+    let model = snapshot.config_option("model").unwrap()["id"].clone();
+    let model = model.as_str().unwrap();
+    result(
+        app.session_set_config_option(model, "large", deadline())
+            .unwrap(),
+    );
+    assert_eq!(value("model"), "large");
+    // The old snapshot doesn't change.
+    assert_eq!(
+        snapshot.config_option("model").unwrap()["currentValue"],
+        "small"
+    );
+
+    let refused = app
+        .session_set_config_option("effort", "high", deadline())
+        .unwrap();
+    assert!(matches!(
+        &*refused.wait_until(deadline()).expect("native refusal"),
+        RequestOutcome::RemoteError(_)
+    ));
+    assert_eq!(value("thought_level"), "low");
+
+    result(app.session_set_mode("code", deadline()).unwrap());
+    loop {
+        let event = events.recv_until(deadline()).expect("mode update");
+        let native = event.native.unwrap();
+        if native["params"]["update"]["sessionUpdate"] == "current_mode_update" {
+            break;
+        }
+    }
+    assert_eq!(mode(), "ask");
+    result(app.prompt("hello", deadline()).unwrap());
+    assert_eq!(app.failure(), None);
+    app.close();
+}
 #[test]
 fn permissions_are_explicit_and_cancellation_awaits_prompt_result() {
     for scene in ["permission", "cancel"] {

@@ -576,7 +576,7 @@ All `Duration` fields in `AgentSpec::timing` are clamped to `24 hours` at spawn.
 | ID | Launchers | PTY Unattended Flags / Env | Pre-trust (`FlagsOnly`) | Reset | Composer Verification |
 | --- | --- | --- | --- | --- | --- |
 | `claude` | `claude` | `--permission-mode bypassPermissions` (if `accepts_bypass_warning()`) | None (steers Trust + BypassWarning; Bypass persists in `~/.claude/settings.json`) | `/clear` | Measured (`ClaudeProfile::accepting_bypass_warning(false)` omits flag) |
-| `codex` | `codex` | `--dangerously-bypass-approvals-and-sandbox` (plus `-c check_for_update_on_startup=false` always) | `-c projects={"<cwd>"={trust_level="trusted"}}` (non-persistent; skipped under `cmd.exe`) | `/clear` | Measured (also steers FullAccess & UpdatePrompt; vetoes `model: loading`) |
+| `codex` | `codex` | `--dangerously-bypass-approvals-and-sandbox` (plus `-c check_for_update_on_startup=false` always; see [updates](permissions-and-probes.md#automatic-updates)) | `-c projects={"<cwd>"={trust_level="trusted"}}` (non-persistent; skipped under `cmd.exe`) | `/clear` | Measured (also steers FullAccess & UpdatePrompt; vetoes `model: loading`) |
 | `pi` | `pi` | *(none needed)* | `--approve` (non-persistent; dialog steering uses `PiTrust::Persist` by default or `PiTrust::SessionOnly`) | `/new` | Measured (reads between `────` rules) |
 | `opencode` | `opencode` | `OPENCODE_PERMISSION={"*":"allow"}` env default | None (no startup dialog) | `/new` | **Unreadable** (`SubmitUnverified` on submit; opt-in `UnreadableComposer::EnterOnce`: one unverified Enter, `UnverifiedEnter`) |
 | `cursor` (**WIP**) | `cursor-agent`, `agent` | `--force` (on `agent`) | `--trust` (**persists** `~/.cursor/projects/<slug>/.workspace-trusted`) | `/new` | **Unreadable** (`SubmitUnverified` on submit; opt-in `UnreadableComposer::EnterOnce`: one unverified Enter, `UnverifiedEnter`) |
@@ -587,6 +587,8 @@ with `LaunchPlan::merge_env_into`, and use `Terminal::spawn` for a user-operated
 PTY. `AgentTerminal` returns `Error::Unsupported` before starting a shell or child
 for this profile. The user handles startup choices, including Terms of Service &
 Data Use. For programmatic prompting and session restoration use the ACP adapter.
+The plan's environment also
+[turns off automatic updates](permissions-and-probes.md#automatic-updates).
 [Antigravity ACP](rpc-and-native-adapters.md#google-antigravity-cli)
 · [Recorded checks](antigravity-validation.md)
 

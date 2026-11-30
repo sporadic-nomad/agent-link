@@ -56,6 +56,14 @@ fn antigravity_distinguishes_the_raw_pty_from_managed_delivery() {
             && record.cli_version == Some("1.5.17")
             && record.platform == Some("macos-aarch64")
     }));
+    // This check sent no prompt, so the record must not claim that a turn uses the change.
+    let changes = metadata.evidence.iter();
+    let mut changes = changes.filter(|record| record.cli_version == Some("1.5.20"));
+    let record = changes.next().unwrap();
+    assert!(record.operation.contains("model, effort and mode"));
+    assert!(record.operation.ends_with("without a prompt"));
+    assert_eq!(record.kind, EvidenceKind::LiveCheck);
+    assert!(changes.next().is_none());
 }
 
 #[test]

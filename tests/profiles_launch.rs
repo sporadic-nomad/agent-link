@@ -65,6 +65,14 @@ fn kv(k: &str, v: &str) -> (String, String) {
     (k.to_string(), v.to_string())
 }
 
+/// The environment defaults that every launch has, whatever its permissions.
+fn always(id: &str) -> Vec<(String, String)> {
+    match id {
+        "antigravity" => vec![kv("AGY_CLI_DISABLE_AUTO_UPDATE", "true")],
+        _ => Vec::new(),
+    }
+}
+
 #[test]
 fn explicit_unattended_launch_lines() {
     assert_eq!(
@@ -134,13 +142,15 @@ fn agent_default_drops_the_unattended_args_and_env() {
     };
     for id in IDS {
         let p = default(id);
-        assert!(p.env.is_empty() && p.env_defaults.is_empty(), "{id}: {p:?}");
+        assert!(p.env.is_empty(), "{id}: {p:?}");
+        assert_eq!(p.env_defaults, always(id), "{id}");
     }
     let lines: Vec<String> = IDS
         .iter()
         .map(|id| default(id).command_line(ShellKind::Posix).unwrap())
         .collect();
-    // codex keeps its update-check override: it is not a permission.
+    // codex keeps its update-check override: it is not a permission. Nor is antigravity's
+    // environment default, checked above.
     assert_eq!(
         lines,
         [
@@ -193,7 +203,7 @@ fn custom_permissions_replace_the_unattended_ones() {
         let p = plan(id, &custom(), PreTrust::Off, ShellKind::Posix);
         assert_eq!(p.args.first().map(String::as_str), Some("--mine"), "{id}");
         assert_eq!(p.env, [kv("MINE", "1")], "{id}");
-        assert!(p.env_defaults.is_empty(), "{id}");
+        assert_eq!(p.env_defaults, always(id), "{id}");
         assert!(!p.args.iter().any(|a| a.contains("bypass")), "{id}: {p:?}");
     }
     assert_eq!(
@@ -238,6 +248,48 @@ fn a_codex_plan_is_typed_only_into_its_own_shell() {
         ShellKind::Posix,
     );
     assert_eq!(pi.command_line(ShellKind::Cmd).unwrap(), "pi --approve");
+}
+
+/// Launches and probes must agree. A host can still turn updates back on, but an operator
+/// can't.
+#[test]
+fn antigravity_updates_stay_off_unless_the_host_turns_them_on() {
+    const NAME: &str = "AGY_CLI_DISABLE_AUTO_UPDATE";
+    for id in IDS {
+        let listed = profile(id).no_update_env().iter();
+        let listed: Vec<_> = listed.map(|(name, value)| kv(name, value)).collect();
+        assert_eq!(listed, always(id), "{id}");
+    }
+    let resolved = |perms: &Permissions, host: Option<&str>| {
+        let pty = plan("antigravity", perms, PreTrust::Off, ShellKind::Posix);
+        let rpc = profile("antigravity")
+            .rpc_launch_with_options(&RpcLaunchOptions::default().with_permissions(perms.clone()))
+            .unwrap();
+        let mut envs = [(); 2].map(|()| agent_link::env::EnvPolicy::default());
+        for env in &mut envs {
+            env.inherit = false;
+            if let Some(value) = host {
+                env.set(NAME, value);
+            }
+        }
+        pty.merge_env_into(&mut envs[0]);
+        rpc.merge_env_into(&mut envs[1]);
+        envs.map(|env| {
+            let last = env.set.iter().rev().find(|(key, _)| key == NAME);
+            last.map(|(_, value)| value.to_str().unwrap().to_owned())
+        })
+    };
+    let both = |value: &str| [Some(value.to_owned()), Some(value.to_owned())];
+    for perms in [Permissions::Unattended, Permissions::AgentDefault, custom()] {
+        assert_eq!(resolved(&perms, None), both("true"), "{perms:?}");
+        assert_eq!(resolved(&perms, Some("false")), both("false"), "{perms:?}");
+    }
+    let explicit = Permissions::Custom {
+        args: Vec::new(),
+        env: vec![kv(NAME, "false")],
+    };
+    assert_eq!(resolved(&explicit, None), both("false"));
+    assert!(profile("antigravity").check_user_env(NAME).is_err());
 }
 
 #[test]
@@ -716,13 +768,11 @@ fn rpc_launches_default_to_unattended_and_preserve_resume_and_probe_flags() {
         );
         assert_eq!(rpc("cursor", resume, probe), None);
     }
-    // Only opencode carries an env default.
+    // Only opencode's permissions are an env default.
     for id in ["claude", "pi", "codex", "antigravity"] {
         let launch = profile(id).rpc_launch(false, false).unwrap();
-        assert!(
-            launch.env.is_empty() && launch.env_defaults.is_empty(),
-            "{id}"
-        );
+        assert!(launch.env.is_empty(), "{id}");
+        assert_eq!(launch.env_defaults, always(id), "{id}");
     }
     let opencode = profile("opencode").rpc_launch(false, false).unwrap();
     assert_eq!(
@@ -765,10 +815,8 @@ fn rpc_native_and_custom_policies_replace_all_unattended_overrides() {
                     native.args, expected,
                     "{id}, resume={resume}, probe={probe}"
                 );
-                assert!(
-                    native.env.is_empty() && native.env_defaults.is_empty(),
-                    "{id}"
-                );
+                assert!(native.env.is_empty(), "{id}");
+                assert_eq!(native.env_defaults, always(id), "{id}");
 
                 let custom = p
                     .rpc_launch_with_options(
@@ -781,7 +829,7 @@ fn rpc_native_and_custom_policies_replace_all_unattended_overrides() {
                 expected.insert(transport.len(), "--mine".into());
                 assert_eq!(custom.args, expected, "{id}");
                 assert_eq!(custom.env, [kv("MINE", "1")], "{id}");
-                assert!(custom.env_defaults.is_empty(), "{id}");
+                assert_eq!(custom.env_defaults, always(id), "{id}");
             }
         }
         assert_eq!(

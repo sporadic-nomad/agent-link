@@ -49,7 +49,8 @@ let launch = profile.rpc_launch_with_options(
 | `cursor` | `--force` (explicit denies still apply) | `Error::Unsupported` |
 | `antigravity` | `--dangerously-skip-permissions` (raw PTY plan) | `agy acp --dangerously-skip-permissions` |
 
-The Antigravity install probe runs `agy --version` and leaves sign-in unknown.
+The Antigravity install probe runs `agy --version` with
+[updates turned off](#automatic-updates) and leaves sign-in unknown.
 The profile supplies no pre-trust flags or startup steering.
 [Antigravity validation](antigravity-validation.md)
 
@@ -63,6 +64,32 @@ The [permission validation record](permission-validation.md) gives the measured 
 2. Explicit `env` (e.g. from `Permissions::Custom`) overrides `EnvPolicy::set`.
 3. `EnvPolicy::remove` wins over both.
 4. On Unix login-shell launches, shell startup files (`.zshrc`, `.bashrc`, etc.) execute afterward and can override environment variables again. An RPC launch with a [`FinalEnv`](#keeping-the-final-environment-final_env) then applies steps 1-3 again.
+
+### Automatic updates
+
+Update settings aren't permissions, so these apply whatever `Permissions` you choose:
+
+| Profile | Setting | Evidence |
+| --- | --- | --- |
+| `antigravity` | `AGY_CLI_DISABLE_AUTO_UPDATE=true` as an environment default, for terminal launches, RPC launches and probes | Google's troubleshooting page documents it, and the 1.5.20 program contains the name. **No test has shown that it stops an update.** |
+| `codex` | `-c check_for_update_on_startup=false` for terminal launches | It hides the update prompt (0.154.0). The rest comes from the 0.172.0 source, not a live test. |
+
+Launches and probes don't change update settings for the other profiles.
+
+- **Antigravity:** to turn updates back on, set the variable yourself in `EnvPolicy` or in
+  `Permissions::Custom`'s `env`. Removing it in `EnvPolicy` keeps it unset. Operators can't
+  set it, because `check_user_env` refuses it. On Unix, startup files can still change it,
+  unless an RPC launch has a [`FinalEnv`](#keeping-the-final-environment-final_env).
+  `AgentProfile::no_update_env` lists the variables that probes set. **A host profile that
+  overrides it must also add them to its launches' `env_defaults`.**
+- **Codex background server:** in 0.172.0, an interactive launch can start or reuse a shared
+  server that updates itself. Most `-c` settings rule that out, including this one, so the
+  profile's terminal launches don't use that server. Adding `--no-daemon` isn't needed.
+  RPC launches use `codex app-server` over stdio, which doesn't run the startup check or
+  start the updater. **A server that another Codex launch started still updates itself.**
+  Only the user's own `updater.autoUpdateEnabled` setting, in
+  `app-server-daemon/settings.json` under `CODEX_HOME`, controls that. This library never
+  changes it.
 
 ---
 

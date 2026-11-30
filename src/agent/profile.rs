@@ -847,6 +847,14 @@ pub trait AgentProfile: Send + Sync {
         None
     }
 
+    /// Variables that turn off the CLI's automatic updates, with their values. Probes set
+    /// them unless the host's [`EnvPolicy`] sets or removes them. Launches don't read this,
+    /// so a profile that lists any should also add them to its launches' `env_defaults`, as
+    /// Antigravity does. Other built-ins list none. Default: empty.
+    fn no_update_env(&self) -> &'static [(&'static str, &'static str)] {
+        &[]
+    }
+
     /// The variable that moves the CLI's config folder. Setting it doesn't prove that
     /// logins move too; see [`separation_evidence`](Self::separation_evidence).
     /// Default: none.

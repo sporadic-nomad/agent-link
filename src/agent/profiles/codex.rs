@@ -37,6 +37,13 @@ const UNATTENDED_ARGS: &[&str] = &["--dangerously-bypass-approvals-and-sandbox"]
 /// which runs an installer (`curl … | sh`); the update-prompt rule below is the backstop.
 /// Plain enough to stay unquoted under cmd.exe, where the npm `codex.cmd` shim forwards
 /// `%*` verbatim (unverified on a Windows host).
+///
+/// From the 0.172.0 source (`rust-v0.172.0`), not a live test: an interactive launch can
+/// start or reuse a shared background server, which has its own updater. Most `-c`
+/// overrides rule that out, **including this one**, so it also keeps these launches off
+/// that server (`config_exclusion` in `codex-rs/tui/src/daemon_startup.rs`). `app-server`
+/// over stdio doesn't run the startup check or start the updater, so RPC launches don't
+/// need this. A server that another Codex launch started still updates itself.
 const NO_UPDATE_CHECK: &[&str] = &["-c", "check_for_update_on_startup=false"];
 
 // Sources for the lists below are in docs/permissions-and-probes.md ("Profile facts").

@@ -19,6 +19,7 @@ pub(super) fn run(scene: &str) {
     let fixture: Value =
         serde_json::from_str(include_str!("../../fixtures/acp/stable-v1.json")).unwrap();
     let mut prompt = None;
+    let mut session = fixture["session"].clone();
     for line in std::io::stdin().lock().lines() {
         let request: Value = serde_json::from_str(&line.unwrap()).unwrap();
         match request["method"].as_str() {
@@ -40,6 +41,8 @@ pub(super) fn run(scene: &str) {
                         &request,
                         json!({"sessionId":"s","receivedMcp":request["params"]["mcpServers"]}),
                     );
+                } else if scene == "controls" {
+                    response(&request, session.clone());
                 } else {
                     response(&request, json!({"sessionId":"s"}));
                 }
@@ -48,6 +51,32 @@ pub(super) fn run(scene: &str) {
                 assert_eq!(request["params"]["sessionId"], "s");
                 update("history");
                 response(&request, json!({"future":true}));
+            }
+            Some("session/set_mode") => {
+                assert_eq!(request["params"], json!({"sessionId":"s","modeId":"code"}));
+                response(&request, json!({}));
+                // The agent can also switch modes itself.
+                emit(
+                    json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s","update":{"sessionUpdate":"current_mode_update","currentModeId":"ask"}}}),
+                );
+            }
+            Some("session/set_config_option") => {
+                let params = &request["params"];
+                if params["value"] == "high" {
+                    emit(
+                        json!({"jsonrpc":"2.0","id":request["id"],"error":{"code":-32602,"message":"synthetic refusal"}}),
+                    );
+                    continue;
+                }
+                assert_eq!(
+                    *params,
+                    json!({"sessionId":"s","configId":"llm","value":"large"})
+                );
+                session["configOptions"][0]["currentValue"] = params["value"].clone();
+                response(
+                    &request,
+                    json!({"configOptions":session["configOptions"],"future":true}),
+                );
             }
             Some("session/prompt") => {
                 assert_eq!(request["params"]["sessionId"], "s");

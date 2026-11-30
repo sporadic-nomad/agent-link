@@ -4,7 +4,29 @@
     "schema_crate": "agent-client-protocol-schema 1.17.0",
     "schema_revision": "0849001ca66fb975fc01111ddab9093bc8304e98",
     "sdk_revision": "91d368ad8b6761f314da9095c4a030d365c079a9",
-    "scope": "stable-v1 initialize, session lifecycle, text updates, permissions; no provider certification"
+    "scope": "stable-v1 initialize, session lifecycle, session modes and config options, text updates, permissions; no provider certification"
+  },
+  "session": {
+    "sessionId": "s",
+    "modes": {
+      "currentModeId": "ask",
+      "availableModes": [{"id": "ask", "name": "Ask"}, {"id": "code", "name": "Code", "future": true}]
+    },
+    "configOptions": [
+      {
+        "id": "llm", "name": "Model", "category": "model", "type": "select", "currentValue": "small",
+        "options": [{"value": "small", "name": "Small"}, {"value": "large", "name": "Large"}]
+      },
+      {
+        "id": "effort", "name": "Effort", "category": "thought_level", "type": "select", "currentValue": "low",
+        "options": [
+          {"group": "fast", "name": "Fast", "options": [{"value": "low", "name": "Low"}]},
+          {"group": "slow", "name": "Slow", "options": [{"value": "high", "name": "High"}]}
+        ]
+      },
+      {"id": "web", "name": "Web search", "type": "boolean", "currentValue": true}
+    ],
+    "future": true
   },
   "initialize": {
     "protocolVersion": 1,

@@ -101,6 +101,7 @@ impl Probe {
             report.readiness = RuntimeReadiness::Unsupported;
             return report;
         }
+        let env = self.profile_env(profile);
         for &bin in bins {
             let executable = if self.shell.is_none() {
                 self.resolve(bin)
@@ -108,6 +109,7 @@ impl Probe {
                 None
             };
             let (observation, output) = self.observe(
+                &env,
                 bin,
                 executable.as_deref(),
                 &["--version"],
@@ -133,6 +135,7 @@ impl Probe {
                     .map(|s| s.trim().to_string());
                 if let Some(check) = profile.login_check() {
                     let (observation, output) = self.observe(
+                        &env,
                         bin,
                         executable.as_deref(),
                         check.args,
@@ -199,10 +202,22 @@ impl Probe {
         crate::resolve::find_bin_in(&dirs, &[bin])
     }
 
-    fn command(&self, program: impl AsRef<OsStr>) -> Command {
+    /// The host's policy, plus the variables that turn off `profile`'s updates. One that the
+    /// policy already sets or removes doesn't change.
+    fn profile_env(&self, profile: &dyn AgentProfile) -> EnvPolicy {
+        let mut env = self.env.clone();
+        for (name, value) in profile.no_update_env() {
+            if !env.sets(OsStr::new(name)) {
+                env.set(name, value);
+            }
+        }
+        env
+    }
+
+    fn command(&self, env: &EnvPolicy, program: impl AsRef<OsStr>) -> Command {
         let mut cmd = Command::new(program);
         cmd.stdin(Stdio::null());
-        self.env.apply(&mut cmd);
+        env.apply(&mut cmd);
         match &self.path {
             Some(path) => {
                 cmd.env("PATH", path);
@@ -234,6 +249,7 @@ impl Probe {
 
     fn observe(
         &self,
+        env: &EnvPolicy,
         bin: &str,
         executable: Option<&Path>,
         args: &[&str],
@@ -256,11 +272,11 @@ impl Probe {
                 return (observation, None);
             };
             let (program, argv) = crate::shell::login_shell_argv(shell, &line);
-            let mut cmd = self.command(program);
+            let mut cmd = self.command(env, program);
             cmd.args(argv);
             cmd
         } else if let Some(path) = executable {
-            let mut cmd = self.command(path);
+            let mut cmd = self.command(env, path);
             cmd.args(args);
             cmd
         } else {
@@ -298,7 +314,7 @@ impl Probe {
     pub(super) fn shell_command_for(&self, command: &str) -> Command {
         let (program, args) =
             crate::shell::login_shell_argv(self.shell.as_deref().unwrap(), command);
-        let mut cmd = self.command(program);
+        let mut cmd = self.command(&self.env, program);
         cmd.args(args);
         cmd
     }

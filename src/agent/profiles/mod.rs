@@ -7,7 +7,7 @@
 //! | `launchers()` | `claude` | `codex` | `pi` | `opencode` | `cursor-agent`, `agent` |
 //! | `launch()` program | `claude` | `codex` | `pi` | `opencode` | `agent` |
 //! | unattended (default) | `--permission-mode bypassPermissions` if the profile accepts the bypass warning | `--dangerously-bypass-approvals-and-sandbox` | no flags needed | env default `OPENCODE_PERMISSION={"*":"allow"}` | `--force` (explicit denies still apply) |
-//! | every launch | — | `-c check_for_update_on_startup=false` | — | — | — |
+//! | every launch | — | `-c check_for_update_on_startup=false`, which also avoids the background server (0.172.0 source) | — | — | — |
 //! | explicit PTY model and optional effort | `--model`, `--effort` | `-m`, `-c model_reasoning_effort=…` | `--model`, `--thinking` | `-m` only; an effort is unsupported | unsupported |
 //! | pre-trust ([`PreTrust::FlagsOnly`](crate::agent::PreTrust::FlagsOnly)) | — | `-c projects={"<cwd>"={trust_level="trusted"}}`, not under cmd.exe; saves nothing | `--approve`; saves nothing | — | `--trust`; **saves** a trust record |
 //! | isolated PTY transcript observation | Explicit final | Explicit final | Inferred stop | — | Explicit or next-prompt completion, opt-in mixed text |
@@ -27,6 +27,8 @@
 //! | screen evidence | 2.1.293; live smoke 2.1.295 | 0.154.0 (dialog wording since 0.142.5) | 0.85.1 | 1.18.21 | trust screen: cursor-agent 2026.09.23 |
 //!
 //! Antigravity uses the `agy` launcher. See [`AntigravityProfile`] for raw PTY and ACP.
+//! Its launches and probes turn off automatic updates
+//! ([`AgentProfile::no_update_env`]).
 //!
 //! OSC 9;4 progress was not seen on any agent (no real turn measured).
 //! RPC permissions are configurable through
@@ -165,7 +167,9 @@ fn requested_effort(
 
 /// ACP launches have no tested way to choose a model. `rpc_overrides` says so too.
 fn no_acp_model(_: &ModelChoice, _: &[String]) -> Result<Vec<String>> {
-    Err(Error::Unsupported("model selection over ACP".into()))
+    Err(Error::Unsupported(
+        "choosing a model at launch over ACP; set the session's model option instead".into(),
+    ))
 }
 
 /// Claude and Pi take separate model and effort words. A required operand can itself

@@ -136,6 +136,9 @@ pub enum AcpError {
     /// An unoffered decision was refused without consuming the token or approving.
     #[error("ACP permission decision was not offered")]
     InvalidDecision,
+    /// The session doesn't currently offer this mode, option or value. Nothing was sent.
+    #[error("ACP session does not offer this mode, option or value")]
+    NotOffered,
 }
 
 /// Terminal request observation. A successful response acknowledges the native
@@ -217,6 +220,84 @@ pub struct Snapshot {
     pub failure: Option<Failure>,
     /// Latest native prompt result/error, committed before event publication.
     pub last_prompt: Option<PromptObservation>,
+    /// The session's native `SessionModeState`: `currentModeId` and `availableModes`.
+    /// `None` if the agent offers no modes, or if its last report was invalid, so the
+    /// current mode isn't known. Updates are stored before their event is published, and
+    /// responses before their ticket settles.
+    ///
+    /// A successful [`session_set_mode`](super::AcpClient::session_set_mode) sets
+    /// `currentModeId`, because its response doesn't repeat it. **This doesn't change the
+    /// matching entry in [`config_options`](Self::config_options), or the other way
+    /// around.** Only the agent can report that.
+    pub modes: Option<Arc<Value>>,
+    /// The session's native `configOptions` array, such as its model and reasoning effort.
+    /// Every report replaces the whole list. `None` if the agent offers none, or if its
+    /// last report was invalid, so the current values aren't known. Stored at the same
+    /// times as [`modes`](Self::modes).
+    pub config_options: Option<Arc<Value>>,
+}
+
+impl Snapshot {
+    /// The first config option in `category`, such as `model`, `mode` or `thought_level`.
+    /// It has the `id`, `currentValue` and `options` that
+    /// [`session_set_config_option`](super::AcpClient::session_set_config_option) needs.
+    ///
+    /// ACP says that categories are only hints for a UI, and an agent can leave them out.
+    /// `None` doesn't prove that there's no such option, so also check
+    /// [`config_options`](Self::config_options).
+    pub fn config_option(&self, category: &str) -> Option<&Value> {
+        let mut options = self.config_options.as_ref()?.as_array()?.iter();
+        options.find(|option| option["category"] == category)
+    }
+
+    /// Whether the session's modes include `id`.
+    pub(super) fn offers_mode(&self, id: &str) -> bool {
+        let modes = self.modes.as_ref();
+        let modes = modes.and_then(|modes| modes["availableModes"].as_array());
+        modes.is_some_and(|modes| modes.iter().any(|mode| mode["id"] == id))
+    }
+
+    /// Whether `value` is a choice of the `select` option `id`, alone or in a group.
+    pub(super) fn offers_value(&self, id: &str, value: &str) -> bool {
+        let has = |choices: &Value| {
+            let choices = choices.as_array();
+            choices.is_some_and(|choices| choices.iter().any(|choice| choice["value"] == value))
+        };
+        let options = self.config_options.as_ref();
+        let mut options = options.and_then(|all| all.as_array()).into_iter().flatten();
+        options
+            .find(|option| option["id"] == id)
+            .filter(|option| option["type"] == "select")
+            .is_some_and(|option| {
+                let groups = option["options"].as_array().into_iter().flatten();
+                has(&option["options"]) || groups.into_iter().any(|group| has(&group["options"]))
+            })
+    }
+
+    /// Stores what a new or restored session reports. If it leaves one out, values from
+    /// updates sent during the restore are kept.
+    pub(super) fn set_controls(&mut self, session: &Value) {
+        if let Some(modes) = session.get("modes") {
+            let valid = modes["currentModeId"].is_string() && modes["availableModes"].is_array();
+            self.modes = valid.then(|| Arc::new(modes.clone()));
+        }
+        if let Some(options) = session.get("configOptions") {
+            self.set_config_options(options);
+        }
+    }
+
+    /// Anything but a list makes the current values unknown.
+    pub(super) fn set_config_options(&mut self, options: &Value) {
+        self.config_options = options.is_array().then(|| Arc::new(options.clone()));
+    }
+
+    /// A report without a mode makes the current one unknown.
+    pub(super) fn set_current_mode(&mut self, id: Option<&str>) {
+        match (id, &mut self.modes) {
+            (Some(id), Some(modes)) => Arc::make_mut(modes)["currentModeId"] = id.into(),
+            _ => self.modes = None,
+        }
+    }
 }
 
 /// Latest terminal prompt observation, independent of event consumption.

@@ -740,8 +740,9 @@ fn builtins_refuse_variables_that_change_access_or_managed_settings() {
         ("cursor", "XDG_CONFIG_HOME"),
         (
             "antigravity",
-            "ANTIGRAVITY_APP_DATA_DIR AGY_LLM_GATEWAY_MODELS AGY_LLM_GATEWAY_TIER_FLASH \
-             AGY_LLM_GATEWAY_TIER_FLASH_LITE AGY_LLM_GATEWAY_TIER_PRO",
+            "AGY_CLI_DISABLE_AUTO_UPDATE ANTIGRAVITY_APP_DATA_DIR AGY_LLM_GATEWAY_MODELS \
+             AGY_LLM_GATEWAY_TIER_FLASH AGY_LLM_GATEWAY_TIER_FLASH_LITE \
+             AGY_LLM_GATEWAY_TIER_PRO",
         ),
     ] {
         let p = profile(id);

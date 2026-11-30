@@ -10,6 +10,9 @@
 //! Profile-based launches use unattended permission settings by default.
 //! Antigravity restores using the exact session ID with [`AcpClient::session_load`]
 //! or [`AcpClient::session_resume`] after initialization.
+//! A session's model, effort and mode are set with
+//! [`AcpClient::session_set_config_option`] and [`AcpClient::session_set_mode`], and only
+//! to values that it offers.
 //! See `docs/rpc-and-native-adapters.md#agent-client-protocol-acp` in the public manual
 //! for the supported subset; its validation-evidence section records provenance.
 //!
@@ -41,7 +44,7 @@ pub const PROTOCOL_REVISION: &str = "0849001ca66fb975fc01111ddab9093bc8304e98";
 /// Offline evidence for this bounded subset; not live provider interoperability.
 pub const COMPATIBILITY_EVIDENCE: &[crate::agent::compatibility::Evidence] = &[
     crate::agent::compatibility::Evidence {
-        operation: "ACP stable-v1 initialize, strict session restore, prompt/cancel and permissions",
+        operation: "ACP stable-v1 initialize, strict session restore, modes and config options, prompt/cancel and permissions",
         kind: crate::agent::compatibility::EvidenceKind::SyntheticFixture,
         cli_version: None,
         platform: None,
@@ -54,6 +57,8 @@ enum Action {
     Initialize,
     New,
     Restore { id: String, method: &'static str },
+    SetMode(String),
+    SetConfigOption,
     Prompt,
     Control,
 }
@@ -254,6 +259,60 @@ impl AcpClient {
             deadline,
         )
     }
+    /// Sets the session's mode with `session/set_mode`. `mode_id` must be one of
+    /// [`Snapshot::modes`]. **A mode can change which actions need permission.** ACP is
+    /// replacing modes with config options, so if
+    /// [`Snapshot::config_option`] finds one for `mode`, set that instead.
+    ///
+    /// This also works during a prompt. Until the agent answers, a new prompt or another
+    /// change returns [`AcpError::Busy`], so a new turn can't start with the old setting.
+    /// If the agent returns an error, the snapshot doesn't change. As with any request, a
+    /// missed `deadline` ends the connection.
+    ///
+    /// # Errors
+    ///
+    /// Nothing is sent for [`AcpError::NotOffered`], [`AcpError::Busy`], or
+    /// [`AcpError::InvalidState`] if there's no session.
+    pub fn session_set_mode(
+        &self,
+        mode_id: &str,
+        deadline: Instant,
+    ) -> Result<RequestTicket, AcpError> {
+        self.check_text(mode_id)?;
+        self.request(
+            Action::SetMode(mode_id.into()),
+            "session/set_mode",
+            json!({"modeId":mode_id}),
+            deadline,
+        )
+    }
+    /// Sets a config option, such as the model or reasoning effort, with
+    /// `session/set_config_option`. `config_id` must be the `id` of a `select` option in
+    /// [`Snapshot::config_options`], and `value` one of its choices. Boolean options aren't
+    /// supported, and [`initialize`](Self::initialize) doesn't advertise them.
+    ///
+    /// The agent answers with its whole list, which replaces the one in the snapshot.
+    /// **Changing one option can change others**, such as the efforts that a model offers,
+    /// so read the snapshot again before the next change. If the answer has no valid list,
+    /// the ticket still gets the response, but [`Snapshot::config_options`] becomes `None`.
+    ///
+    /// The rules for prompts, errors and deadlines are the same as for
+    /// [`session_set_mode`](Self::session_set_mode).
+    pub fn session_set_config_option(
+        &self,
+        config_id: &str,
+        value: &str,
+        deadline: Instant,
+    ) -> Result<RequestTicket, AcpError> {
+        self.check_text(config_id)?;
+        self.check_text(value)?;
+        self.request(
+            Action::SetConfigOption,
+            "session/set_config_option",
+            json!({"configId":config_id,"value":value}),
+            deadline,
+        )
+    }
     /// Sends text content only. Rich content is deliberately outside this subset;
     /// one prompt may be active. Ticket drop does not cancel or resend the prompt.
     pub fn prompt(&self, text: &str, deadline: Instant) -> Result<RequestTicket, AcpError> {
@@ -356,6 +415,25 @@ impl AcpClient {
                     .ok_or(AcpError::InvalidState)?;
                 params["sessionId"] = json!(id);
             }
+            Action::SetMode(_) | Action::SetConfigOption => {
+                if state.mutation {
+                    return Err(AcpError::Busy);
+                }
+                let snapshot = &state.snapshot;
+                let id = snapshot.session_id.as_ref();
+                let id = id.ok_or(AcpError::InvalidState)?;
+                let offered = match (&action, &params["configId"], &params["value"]) {
+                    (Action::SetMode(mode), ..) => snapshot.offers_mode(mode),
+                    (_, Value::String(option), Value::String(value)) => {
+                        snapshot.offers_value(option, value)
+                    }
+                    _ => false,
+                };
+                if !offered {
+                    return Err(AcpError::NotOffered);
+                }
+                params["sessionId"] = json!(id);
+            }
             _ => {}
         }
         let id = next_id(&mut state, self.shared.generation)?;
@@ -368,7 +446,9 @@ impl AcpClient {
             deadline,
         )?;
         match action {
-            Action::Initialize | Action::New => state.mutation = true,
+            Action::Initialize | Action::New | Action::SetMode(_) | Action::SetConfigOption => {
+                state.mutation = true;
+            }
             Action::Restore { id, .. } => {
                 state.mutation = true;
                 state.snapshot.session_id = Some(id);
@@ -939,7 +1019,7 @@ fn ingress(shared: &Arc<Shared>, seq: u64, line: &str) -> Result<(), Failure> {
                 shared.enqueue(&mut state,None,Action::Control,json!({"jsonrpc":"2.0","id":id,"error":{"code":-32601,"message":"Unsupported reverse method"}}),true,Instant::now()+shared.limits.control_timeout).map_err(|_|Failure::Overloaded)?;
             }
         } else if method == "session/update" {
-            let state = lock(&shared.state);
+            let mut state = lock(&shared.state);
             if params["sessionId"].as_str() != state.snapshot.session_id.as_deref()
                 || state.snapshot.session_id.is_none()
             {
@@ -956,6 +1036,11 @@ fn ingress(shared: &Arc<Shared>, seq: u64, line: &str) -> Result<(), Failure> {
                     update: TextUpdate::Delta,
                     phase: TextPhase::Unknown,
                 };
+            } else if tag == "current_mode_update" {
+                let id = update["currentModeId"].as_str();
+                state.snapshot.set_current_mode(id);
+            } else if tag == "config_option_update" {
+                state.snapshot.set_config_options(&update["configOptions"]);
             }
         }
         publish(shared, seq, method, &frame, kind, permission)?;
@@ -995,6 +1080,8 @@ fn ingress(shared: &Arc<Shared>, seq: u64, line: &str) -> Result<(), Failure> {
             Action::Initialize => "initialize",
             Action::New => "session/new",
             Action::Restore { method, .. } => method,
+            Action::SetMode(_) => "session/set_mode",
+            Action::SetConfigOption => "session/set_config_option",
             Action::Prompt => "session/prompt",
             Action::Control => "control",
         };
@@ -1018,6 +1105,7 @@ fn ingress(shared: &Arc<Shared>, seq: u64, line: &str) -> Result<(), Failure> {
                         .filter(|id| !id.is_empty())
                         .ok_or(Failure::Protocol)?;
                     state.snapshot.session_id = Some(id.into());
+                    state.snapshot.set_controls(result);
                     state.mutation = false;
                     kind = EventKind::SessionStarted;
                 }
@@ -1028,6 +1116,15 @@ fn ingress(shared: &Arc<Shared>, seq: u64, line: &str) -> Result<(), Failure> {
                     {
                         return Err(Failure::Protocol);
                     }
+                    state.snapshot.set_controls(result);
+                    state.mutation = false;
+                }
+                Action::SetMode(mode) => {
+                    state.snapshot.set_current_mode(Some(mode));
+                    state.mutation = false;
+                }
+                Action::SetConfigOption => {
+                    state.snapshot.set_config_options(&result["configOptions"]);
                     state.mutation = false;
                 }
                 Action::Prompt => {
@@ -1045,10 +1142,14 @@ fn ingress(shared: &Arc<Shared>, seq: u64, line: &str) -> Result<(), Failure> {
             }
         } else {
             match &action {
-                Action::Initialize | Action::New => state.mutation = false,
+                Action::Initialize | Action::New | Action::SetMode(_) | Action::SetConfigOption => {
+                    state.mutation = false
+                }
                 Action::Restore { .. } => {
                     state.mutation = false;
                     state.snapshot.session_id = None;
+                    state.snapshot.modes = None;
+                    state.snapshot.config_options = None;
                 }
                 Action::Prompt => state.snapshot.prompting = false,
                 Action::Control => {}

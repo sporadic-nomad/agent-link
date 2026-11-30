@@ -222,6 +222,289 @@ fn incompatible_version_and_unadvertised_restore_are_refused() {
     ));
     assert!(app.snapshot().session_id.is_none());
 }
+fn fixture_session() -> Value {
+    let fixture = include_str!("../../tests/fixtures/acp/stable-v1.json");
+    serde_json::from_str::<Value>(fixture).unwrap()["session"].clone()
+}
+/// A session that offers the fixture's modes and config options.
+fn with_controls() -> (AcpClient, AcpEvents) {
+    let (app, events) = initialized(AcpLimits::default());
+    let new = app.session_new(cwd(), deadline()).unwrap();
+    response(&app, &new, fixture_session());
+    (app, events)
+}
+fn session_update(app: &AcpClient, update: Value) {
+    input(
+        app,
+        json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s","update":update}}),
+    );
+}
+fn current_mode(app: &AcpClient) -> Option<Value> {
+    let modes = app.snapshot().modes;
+    modes.map(|modes| modes["currentModeId"].clone())
+}
+fn sent(app: &AcpClient, ticket: &RequestTicket) -> Value {
+    let state = lock(&app.shared.state);
+    let mut pending = state.pending.iter();
+    let request = pending.find(|p| p.id.as_deref() == Some(ticket.id()));
+    serde_json::from_str(request.unwrap().line.as_ref().unwrap()).unwrap()
+}
+#[test]
+fn set_mode_stores_the_mode_after_success_and_follows_later_updates() {
+    let (app, _events) = with_controls();
+    let ticket = app.session_set_mode("code", deadline()).unwrap();
+    let request = sent(&app, &ticket);
+    assert_eq!(request["method"], "session/set_mode");
+    assert_eq!(request["params"], json!({"sessionId":"s","modeId":"code"}));
+    assert_eq!(current_mode(&app), Some("ask".into()));
+    let before = app.snapshot().modes.unwrap();
+    response(&app, &ticket, json!({}));
+    assert_eq!(current_mode(&app), Some("code".into()));
+    // Snapshots that the host already has don't change, and unknown fields are kept.
+    assert_eq!(before["currentModeId"], "ask");
+    let modes = app.snapshot().modes.unwrap();
+    assert_eq!(modes["availableModes"], before["availableModes"]);
+    session_update(
+        &app,
+        json!({"sessionUpdate":"current_mode_update","currentModeId":"ask"}),
+    );
+    assert_eq!(current_mode(&app), Some("ask".into()));
+    assert_eq!(app.failure(), None);
+}
+#[test]
+fn set_config_option_replaces_the_whole_list() {
+    let (app, _events) = with_controls();
+    // This choice is in a group.
+    let ticket = app
+        .session_set_config_option("effort", "high", deadline())
+        .unwrap();
+    let request = sent(&app, &ticket);
+    assert_eq!(request["method"], "session/set_config_option");
+    assert_eq!(
+        request["params"],
+        json!({"sessionId":"s","configId":"effort","value":"high"})
+    );
+    let replaced = json!([{"id":"llm","name":"Model","category":"model","type":"select","currentValue":"large","options":[{"value":"large","name":"Large"}],"future":1}]);
+    response(&app, &ticket, json!({"configOptions":replaced}));
+    let snapshot = app.snapshot();
+    assert_eq!(snapshot.config_options.as_deref(), Some(&replaced));
+    assert_eq!(snapshot.config_option("model"), Some(&replaced[0]));
+    assert_eq!(snapshot.config_option("thought_level"), None);
+    // Choices from the old list are no longer offered.
+    for (option, value) in [("effort", "high"), ("llm", "small")] {
+        assert!(matches!(
+            app.session_set_config_option(option, value, deadline()),
+            Err(AcpError::NotOffered)
+        ));
+    }
+    let updated = json!([]);
+    session_update(
+        &app,
+        json!({"sessionUpdate":"config_option_update","configOptions":updated}),
+    );
+    assert_eq!(app.snapshot().config_options.as_deref(), Some(&updated));
+}
+#[test]
+fn unoffered_changes_are_refused_without_consuming_admission() {
+    let (plain, _plain_events) = ready(AcpLimits::default());
+    let (app, _events) = with_controls();
+    let before = [&plain, &app].map(|app| lock(&app.shared.state).next);
+    let refused = [
+        plain.session_set_mode("ask", deadline()),
+        plain.session_set_config_option("llm", "large", deadline()),
+        app.session_set_mode("yolo", deadline()),
+        app.session_set_mode("", deadline()),
+        app.session_set_config_option("llm", "huge", deadline()),
+        app.session_set_config_option("missing", "large", deadline()),
+        // A choice of another option, a group's ID, and a boolean option.
+        app.session_set_config_option("llm", "high", deadline()),
+        app.session_set_config_option("effort", "slow", deadline()),
+        app.session_set_config_option("web", "true", deadline()),
+    ];
+    for result in refused {
+        assert!(matches!(result, Err(AcpError::NotOffered)));
+    }
+    for (app, before) in [&plain, &app].into_iter().zip(before) {
+        let state = lock(&app.shared.state);
+        assert_eq!(state.next, before);
+        assert!(state.pending.is_empty() && !state.mutation);
+    }
+    let long = "x".repeat(AcpLimits::default().max_frame_bytes + 1);
+    for result in [
+        app.session_set_mode(&long, deadline()),
+        app.session_set_config_option(&long, "large", deadline()),
+        app.session_set_config_option("llm", &long, deadline()),
+    ] {
+        assert!(matches!(
+            result,
+            Err(AcpError::Transport(Error::InputTooLarge { .. }))
+        ));
+    }
+}
+#[test]
+fn changes_need_a_session_and_hold_back_new_prompts_until_answered() {
+    let (app, _events) = initialized(AcpLimits::default());
+    assert!(matches!(
+        app.session_set_mode("code", deadline()),
+        Err(AcpError::InvalidState)
+    ));
+    let load = app.session_load("s", cwd(), deadline()).unwrap();
+    assert!(matches!(
+        app.session_set_mode("code", deadline()),
+        Err(AcpError::Busy)
+    ));
+    response(&app, &load, fixture_session());
+
+    // A running prompt doesn't block a change, and cancelling it still works.
+    let prompt = app.prompt("first", deadline()).unwrap();
+    let change = app
+        .session_set_config_option("llm", "large", deadline())
+        .unwrap();
+    assert!(matches!(
+        app.session_set_mode("code", deadline()),
+        Err(AcpError::Busy)
+    ));
+    app.cancel(deadline()).unwrap();
+    response(&app, &prompt, json!({"stopReason":"cancelled"}));
+    assert!(matches!(
+        app.prompt("too early", deadline()),
+        Err(AcpError::Busy)
+    ));
+
+    // An error ends the wait too, but changes nothing.
+    let options = app.snapshot().config_options;
+    {
+        let mut state = lock(&app.shared.state);
+        let mut pending = state.pending.iter_mut();
+        let pending = pending.find(|p| p.id.as_deref() == Some(change.id()));
+        pending.unwrap().dispatched = true;
+    }
+    input(
+        &app,
+        json!({"jsonrpc":"2.0","id":change.id(),"error":{"code":-32602,"message":"refused"}}),
+    );
+    assert!(matches!(
+        &*change.outcome().unwrap(),
+        RequestOutcome::RemoteError(_)
+    ));
+    assert_eq!(app.snapshot().config_options, options);
+    app.prompt("second", deadline()).unwrap();
+}
+#[test]
+fn invalid_reports_make_current_values_unknown_without_ending_the_session() {
+    for update in [
+        json!({"sessionUpdate":"current_mode_update"}),
+        json!({"sessionUpdate":"current_mode_update","currentModeId":7}),
+    ] {
+        let (app, _events) = with_controls();
+        session_update(&app, update);
+        assert_eq!(current_mode(&app), None);
+        assert!(matches!(
+            app.session_set_mode("code", deadline()),
+            Err(AcpError::NotOffered)
+        ));
+        // A mode alone doesn't say which others there are.
+        session_update(
+            &app,
+            json!({"sessionUpdate":"current_mode_update","currentModeId":"ask"}),
+        );
+        assert_eq!(current_mode(&app), None);
+        assert!(app.snapshot().config_options.is_some());
+        assert_eq!(app.failure(), None);
+    }
+
+    let (app, _events) = with_controls();
+    session_update(
+        &app,
+        json!({"sessionUpdate":"config_option_update","configOptions":{}}),
+    );
+    assert_eq!(app.snapshot().config_options, None);
+    assert_eq!(current_mode(&app), Some("ask".into()));
+
+    let (app, _events) = with_controls();
+    let change = app
+        .session_set_config_option("llm", "large", deadline())
+        .unwrap();
+    response(&app, &change, json!({}));
+    assert!(matches!(
+        &*change.outcome().unwrap(),
+        RequestOutcome::Response(_)
+    ));
+    assert_eq!(app.snapshot().config_options, None);
+    assert_eq!(app.failure(), None);
+
+    for (modes, options) in [
+        (json!(null), json!(null)),
+        (json!([]), json!("model")),
+        (json!({"currentModeId":"ask"}), json!({})),
+    ] {
+        let (app, _events) = initialized(AcpLimits::default());
+        let new = app.session_new(cwd(), deadline()).unwrap();
+        response(
+            &app,
+            &new,
+            json!({"sessionId":"s","modes":modes,"configOptions":options}),
+        );
+        let snapshot = app.snapshot();
+        assert_eq!(snapshot.session_id.as_deref(), Some("s"));
+        assert_eq!((snapshot.modes, snapshot.config_options), (None, None));
+    }
+}
+#[test]
+fn restores_keep_replayed_values_unless_the_response_replaces_them() {
+    let replayed = json!([{"id":"replayed"}]);
+    let replay = json!({"sessionUpdate":"config_option_update","configOptions":replayed});
+    for load in [true, false] {
+        let restore = || {
+            let (app, events) = initialized(AcpLimits::default());
+            let ticket = if load {
+                app.session_load("s", cwd(), deadline())
+            } else {
+                app.session_resume("s", cwd(), deadline())
+            }
+            .unwrap();
+            session_update(&app, replay.clone());
+            (app, events, ticket)
+        };
+        let (app, _events, ticket) = restore();
+        response(&app, &ticket, json!({}));
+        assert_eq!(app.snapshot().config_options.as_deref(), Some(&replayed));
+
+        let (app, _events, ticket) = restore();
+        let mut reported = fixture_session();
+        response(&app, &ticket, reported.clone());
+        let snapshot = app.snapshot();
+        let options = reported["configOptions"].take();
+        assert_eq!(snapshot.config_options.as_deref(), Some(&options));
+        assert_eq!(current_mode(&app), Some("ask".into()));
+
+        // A failed restore leaves nothing for the next session.
+        let (app, _events, ticket) = restore();
+        {
+            let mut state = lock(&app.shared.state);
+            state.pending[0].dispatched = true;
+        }
+        input(
+            &app,
+            json!({"jsonrpc":"2.0","id":ticket.id(),"error":{"code":-32000,"message":"missing"}}),
+        );
+        let snapshot = app.snapshot();
+        assert_eq!(snapshot.session_id, None);
+        assert_eq!((snapshot.modes, snapshot.config_options), (None, None));
+    }
+}
+#[test]
+fn changed_values_are_stored_even_if_their_event_cannot_be_queued() {
+    let (app, _events) = with_controls();
+    let change = app.session_set_mode("code", deadline()).unwrap();
+    app.shared.events.close();
+    response(&app, &change, json!({}));
+    assert!(matches!(
+        &*change.outcome().unwrap(),
+        RequestOutcome::Response(_)
+    ));
+    assert_eq!(current_mode(&app), Some("code".into()));
+}
 #[test]
 fn permission_single_use_exact_options_cancel_and_connection_binding() {
     let (app, events) = ready(AcpLimits::default());

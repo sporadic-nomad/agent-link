@@ -14,6 +14,17 @@ use crate::agent::{
 pub const ANTIGRAVITY_RPC_FLAGS: &[&str] = &["acp"];
 
 const UNATTENDED_ARGS: &[&str] = &["--dangerously-skip-permissions"];
+
+/// Set for every launch and probe, whatever the permissions. Google's troubleshooting page
+/// documents it, and the 1.5.20 program contains the name. No test has shown that it stops
+/// an update.
+const NO_UPDATE_ENV: &[(&str, &str)] = &[("AGY_CLI_DISABLE_AUTO_UPDATE", "true")];
+
+fn no_update_defaults() -> impl Iterator<Item = (String, String)> {
+    let defaults = NO_UPDATE_ENV.iter();
+    defaults.map(|(name, value)| (name.to_string(), value.to_string()))
+}
+
 /// From `agy --help` and `agy acp --help`, 1.5.20.
 const REFUSED_OPTIONS: &[&str] = &[
     "--dangerously-skip-permissions",
@@ -52,8 +63,10 @@ const REFUSED_OPTIONS: &[&str] = &[
 ];
 
 /// Found in the 1.5.20 program. It isn't known whether Antigravity reads the folder
-/// variable. By their names, the gateway ones may choose the model.
+/// variable. By their names, the gateway ones may choose the model. Launches set the update
+/// one themselves.
 const MANAGED_ENV: &[&str] = &[
+    "AGY_CLI_DISABLE_AUTO_UPDATE",
     "ANTIGRAVITY_APP_DATA_DIR",
     "AGY_LLM_GATEWAY_MODELS",
     "AGY_LLM_GATEWAY_TIER_FLASH",
@@ -146,6 +159,11 @@ impl AgentProfile for AntigravityProfile {
                     operation: "installed CLI version through agy --version; sign-in unknown",
                     ..LOCAL_CHECK
                 },
+                Evidence {
+                    operation: "ACP model, effort and mode changes accepted and reported, without a prompt",
+                    cli_version: Some("1.5.20"),
+                    ..LOCAL_CHECK
+                },
             ],
         }
     }
@@ -208,6 +226,10 @@ impl AgentProfile for AntigravityProfile {
         &["AGY_CLI_FORCE_FILE_TOKEN_STORAGE"]
     }
 
+    fn no_update_env(&self) -> &'static [(&'static str, &'static str)] {
+        NO_UPDATE_ENV
+    }
+
     fn sign_in_command(&self) -> Option<SignInCommand> {
         Some(SignInCommand::Fixed(&["acp", "--login"]))
     }
@@ -225,7 +247,8 @@ impl AgentProfile for AntigravityProfile {
     }
 
     /// Builds the raw PTY command. Unattended launches skip CLI permission prompts.
-    /// Startup trust policy adds no arguments.
+    /// Every launch turns off automatic updates with an environment default, which the
+    /// host can override. Startup trust policy adds no arguments.
     fn launch(
         &self,
         perms: &Permissions,
@@ -233,7 +256,9 @@ impl AgentProfile for AntigravityProfile {
         _cwd: &Path,
         _shell: ShellKind,
     ) -> LaunchPlan {
-        LaunchPlan::new("agy").with_permissions(perms, UNATTENDED_ARGS, &[])
+        let mut plan = LaunchPlan::new("agy").with_permissions(perms, UNATTENDED_ARGS, &[]);
+        plan.env_defaults.extend(no_update_defaults());
+        plan
     }
 
     fn rpc_overrides(&self) -> RpcOverrides {
@@ -244,12 +269,18 @@ impl AgentProfile for AntigravityProfile {
         }
     }
 
-    /// Builds `agy acp` with the selected permission policy. Launch-time `resume`
-    /// and `probe` options add no arguments. After initialization, use `session_resume`
-    /// or `session_load` on the ACP client with the exact native session ID.
+    /// Builds `agy acp` with the selected permission policy. Like [`launch`](Self::launch),
+    /// it turns off automatic updates. Launch-time `resume` and `probe` options add no
+    /// arguments. After initialization, use `session_resume` or `session_load` on the ACP
+    /// client with the exact native session ID. To choose a model or mode, use
+    /// `session_set_config_option` or `session_set_mode` once there's a session.
     fn rpc_launch_with_options(&self, options: &RpcLaunchOptions) -> crate::Result<RpcLaunch> {
-        RpcLaunch::new("agy", ANTIGRAVITY_RPC_FLAGS)
-            .with_permissions(&options.permissions, UNATTENDED_ARGS, &[])
-            .with_options(self, options, None, super::no_acp_model)
+        let mut launch = RpcLaunch::new("agy", ANTIGRAVITY_RPC_FLAGS).with_permissions(
+            &options.permissions,
+            UNATTENDED_ARGS,
+            &[],
+        );
+        launch.env_defaults.extend(no_update_defaults());
+        launch.with_options(self, options, None, super::no_acp_model)
     }
 }

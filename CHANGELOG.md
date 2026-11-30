@@ -103,6 +103,31 @@ format. Versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
     `Error::EnvName` with an `EnvNameError` for a name that it can't use.
   - Windows sets the same values directly. This hasn't been run on Windows.
   [How it works, errors and limits](docs/permissions-and-probes.md#keeping-the-final-environment-final_env)
+- `AcpClient` can now change a session's model, effort and mode, if the agent offers them.
+  `session_set_config_option` and `session_set_mode` send ACP's stable
+  `session/set_config_option` and `session/set_mode`.
+  - Only choices that the agent currently offers are sent. Anything else returns the new
+    `AcpError::NotOffered`. Boolean options aren't supported. Until the agent answers a
+    change, another change or a new prompt returns `AcpError::Busy`.
+  - The new `Snapshot::modes` and `Snapshot::config_options` have the latest values, in
+    ACP's own format, and `Snapshot::config_option` finds an option by category. An
+    invalid report makes them `None` without ending the session. **Code that builds a
+    `Snapshot`, or matches all of its fields, must now handle these two.**
+  - `RpcLaunchOptions::model` still returns `Error::Unsupported` for OpenCode and
+    Antigravity, because their model is set after the session starts.
+  - In a sandboxed session with a dummy key, Antigravity 1.5.20 accepted and reported
+    model, effort and mode changes. **No prompt was sent, so that doesn't show that a turn
+    uses them.** This hasn't been tested with OpenCode.
+  [How to use it](docs/rpc-and-native-adapters.md#acp-models-and-modes) ·
+  [Antigravity results](docs/antigravity-validation.md#models-effort-and-modes-1520)
+- Antigravity launches and probes now turn off automatic updates by default, whatever the
+  permissions. They set `AGY_CLI_DISABLE_AUTO_UPDATE=true`, unless the host sets or removes
+  it. `check_user_env` now refuses it from operators. Probes get such variables from the
+  new `AgentProfile::no_update_env`, which is empty by default. Google documents the
+  variable, but **no test has shown that it stops an update**. Codex launches haven't
+  changed. According to the 0.172.0 source, the setting that they already use also avoids
+  the background server, which has its own updater.
+  [Details and limits](docs/permissions-and-probes.md#automatic-updates)
 - Recorded how Claude 2.1.332, Codex 0.172.0, OpenCode 2.4.2, Pi 1.7.0 and Antigravity
   1.5.20 launch on macOS arm64. The model lookup samples are made up and show only each
   list's format. **The OpenCode profile's `OPENCODE_PERMISSION` value doesn't give the main
