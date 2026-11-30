@@ -549,6 +549,9 @@ mod tests {
 
         // This is what another user could create first, if it were missing.
         let folder = tempfile::tempdir_in("/tmp").unwrap();
+        // Whatever the umask is, so that its group can't change it.
+        let private = std::os::unix::fs::PermissionsExt::from_mode(0o700);
+        fs::set_permissions(folder.path(), private).unwrap();
         let link = folder.path().join("link");
         std::os::unix::fs::symlink("/usr", &link).unwrap();
         // Only the link itself belongs to this user, and not where it is or leads.

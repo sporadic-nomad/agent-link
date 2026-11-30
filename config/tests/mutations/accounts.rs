@@ -657,7 +657,7 @@ fn a_folder_without_exactly_the_right_permissions_is_removed() {
         );
         return;
     }
-    let temp = tempfile::tempdir().unwrap();
+    let temp = temp_folder();
     for folder in ["home", "accounts"] {
         std::fs::create_dir(temp.path().join(folder)).unwrap();
     }

@@ -154,6 +154,15 @@ fn set_mode(path: impl AsRef<Path>, mode: u32) {
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
 }
 
+/// A temporary folder that only this user can change, whatever the umask is. If its group
+/// could change it too, no account could be created in it.
+fn temp_folder() -> TempDir {
+    let temp = tempfile::tempdir().unwrap();
+    #[cfg(unix)]
+    set_mode(temp.path(), 0o700);
+    temp
+}
+
 /// One engine, with its own home and accounts folders.
 struct Engine {
     /// Removed at the end.
@@ -191,7 +200,7 @@ impl Engine {
     /// The same as [`new`](Self::new), but with no account. The accounts folder doesn't
     /// exist.
     fn without_accounts() -> Self {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = temp_folder();
         let mut engine = Self::at(temp.path());
         engine._temp = Some(temp);
         engine
