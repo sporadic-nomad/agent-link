@@ -6,11 +6,23 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+import tempfile
 
 
 def run(*args, env=None):
     print("+ " + " ".join(args), flush=True)
     subprocess.run(args, check=True, env=env)
+
+
+def run_tests():
+    command = ("cargo", "test", "--locked", "--workspace", "--all-features", "--no-fail-fast", "--", "--test-threads=1")
+    if sys.platform != "linux" or os.environ.get("TMPDIR"):
+        run(*command)
+        return
+    # Model lookups never use a folder that other users can change, such as Linux's usual
+    # `/tmp`. Only this user can open this one. The home folder must be safe too.
+    with tempfile.TemporaryDirectory(prefix="agent-link-tests-", dir=Path.home()) as folder:
+        run(*command, env={**os.environ, "TMPDIR": folder})
 
 
 def main():
@@ -37,7 +49,7 @@ def main():
     run("cargo", "doc", "--locked", "-p", "agent-link", "--no-deps", "--no-default-features", "--features", "turns", env=env)
     run("cargo", "doc", "--locked", "--workspace", "--no-deps", "--all-features", env=env)
     if not args.skip_tests:
-        run("cargo", "test", "--locked", "--workspace", "--all-features", "--no-fail-fast", "--", "--test-threads=1")
+        run_tests()
 
 
 if __name__ == "__main__":

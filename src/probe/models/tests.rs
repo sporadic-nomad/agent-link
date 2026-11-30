@@ -730,6 +730,10 @@ mod commands {
     /// Starting a process can take a long time on a busy computer.
     const WAIT: Duration = Duration::from_secs(60);
 
+    /// Linux's usual `/tmp` isn't safe. `tests/common/models.rs` has the same text.
+    const NO_SAFE_FOLDER: &str = "model lookup tests need a temp folder that other users \
+                                  can't change: set TMPDIR to one (see CONTRIBUTING.md)";
+
     const AGENTS: [(&str, &str, &[&str]); 3] = [
         ("opencode", OPENCODE, &["models", "--standalone"]),
         ("pi", PI, &["--list-models", "--no-extensions"]),
@@ -776,7 +780,16 @@ mod commands {
             std::fs::read_to_string(self.path(name)).unwrap_or_default()
         }
 
+        /// Needs a safe temp folder.
         fn run(&self, id: &str) -> Listed {
+            let result = self.run_anywhere(id);
+            let unavailable = Some(&ModelProbeError::FolderUnavailable);
+            assert_ne!(result.as_ref().err(), unavailable, "{NO_SAFE_FOLDER}");
+            result
+        }
+
+        /// For the test that sets the temp folder itself.
+        fn run_anywhere(&self, id: &str) -> Listed {
             let profile = ProfileRegistry::builtin().get(id).expect(id);
             probe_models(&*profile, &self.target, &self.options)
         }
@@ -850,21 +863,43 @@ mod commands {
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
     }
 
+    fn user() -> u32 {
+        // SAFETY: only reads this process's own user ID.
+        unsafe { libc::geteuid() }
+    }
+
+    fn find(bases: &[&Path]) -> Option<PathBuf> {
+        find_base(bases.iter().map(|base| base.to_path_buf()), user())
+    }
+
+    /// With any umask, only this user can change it.
+    fn private_dir(path: &Path) {
+        std::fs::create_dir(path).unwrap();
+        set_mode(path, 0o700);
+    }
+
+    /// A temp folder that lookups can use, with any umask.
+    fn safe_tempdir() -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        set_mode(dir.path(), 0o700);
+        assert!(find(&[dir.path()]).is_some(), "{NO_SAFE_FOLDER}");
+        dir
+    }
+
     /// Agents look for settings in the folders above theirs, and can run code from them. So
     /// nobody else can be able to add any.
     #[test]
     fn a_folder_is_never_used_if_others_can_change_one_above_it() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = safe_tempdir();
         let top = dir.path().canonicalize().unwrap();
-        let base = top.join("middle/base");
-        std::fs::create_dir_all(&base).unwrap();
-        // SAFETY: only reads this process's own user ID.
-        let user = unsafe { libc::geteuid() };
-        let find = |bases: &[&Path]| find_base(bases.iter().map(|base| base.to_path_buf()), user);
+        let middle = top.join("middle");
+        let base = middle.join("base");
+        private_dir(&middle);
+        private_dir(&base);
         assert_eq!(find(&[&base]), Some(base.clone()));
 
         // Everyone, only the group, and everyone with a sticky bit, as for `/tmp`.
-        for changed in [&base, &top.join("middle"), &top] {
+        for changed in [&base, &middle, &top] {
             for mode in [0o707, 0o777, 0o770, 0o702, 0o720, 0o1777] {
                 set_mode(changed, mode);
                 assert_eq!(find(&[&base]), None, "{mode:o} {}", changed.display());
@@ -878,8 +913,8 @@ mod commands {
         }
 
         // Nor if they own one, because then they can change its permissions.
-        let other = |base: &Path| find_base([base.to_path_buf()].into_iter(), user + 1);
-        if user != 0 {
+        let other = |base: &Path| find_base([base.to_path_buf()].into_iter(), user() + 1);
+        if user() != 0 {
             assert_eq!(other(&base), None);
         }
         // Root owns this one, and everything above it.
@@ -887,9 +922,9 @@ mod commands {
 
         // The next one is tried, and a missing one, a file and a relative path are skipped.
         let good = top.join("good");
-        std::fs::create_dir(&good).unwrap();
+        private_dir(&good);
         std::fs::write(top.join("file"), "").unwrap();
-        set_mode(&top.join("middle"), 0o777);
+        set_mode(&middle, 0o777);
         let skipped: [&Path; 5] = [
             &base,
             &top.join("missing"),
@@ -916,7 +951,7 @@ mod commands {
         std::os::unix::fs::symlink(&base, &to_base).unwrap();
         assert_eq!(find(&[&to_good]), Some(good));
         assert_eq!(find(&[&to_base]), None);
-        set_mode(&top.join("middle"), 0o755);
+        set_mode(&middle, 0o755);
     }
 
     /// The temp folder, then `XDG_RUNTIME_DIR`. If neither will do, nothing starts.
@@ -925,11 +960,11 @@ mod commands {
         const NAME: &str = "lookups_use_only_a_folder_that_others_cannot_change";
         const EXPECTED: &str = "AGENT_LINK_TEST_MODELS_BASE";
         if std::env::var_os(CHILD).is_none() {
-            let dir = tempfile::tempdir().unwrap();
+            let dir = safe_tempdir();
             let dir = dir.path().canonicalize().unwrap();
             let [temp, runtime, shared] = ["temp", "runtime", "shared"].map(|name| {
                 let path = dir.join(name);
-                std::fs::create_dir(&path).unwrap();
+                private_dir(&path);
                 path
             });
             set_mode(&shared, 0o1777);
@@ -954,12 +989,13 @@ mod commands {
             let mut stub = Stub::new("pwd -P > \"$STUB/cwd\"");
             let Some(expected) = &expected else {
                 let started = watch(&mut stub);
-                let result = stub.run(id).err();
+                let result = stub.run_anywhere(id).err();
                 assert_eq!(result, Some(ModelProbeError::FolderUnavailable), "{id}");
                 assert!(!started.exists(), "{id}");
                 continue;
             };
-            assert!(stub.run(id).is_err(), "{id}: the stub prints no list");
+            let result = stub.run_anywhere(id);
+            assert!(result.is_err(), "{id}: the stub prints no list");
             let cwd = stub.read("cwd");
             let cwd = Path::new(cwd.trim_end());
             assert_eq!(cwd.parent(), Some(&**expected), "{id}");

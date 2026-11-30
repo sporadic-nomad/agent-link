@@ -1,9 +1,9 @@
 //! What every model lookup starts, through real login shells (every installed Bash, Zsh and
 //! Fish) with isolated homes. The fake agent plays all five agents.
 
-use agent_link::probe::{ModelProbeError, probe_models};
+use agent_link::probe::ModelProbeError;
 
-use super::common::models::{Lookup, check_privacy, ids, profile, sample};
+use super::common::models::{Lookup, check_privacy, ids, sample};
 use super::common::startup::{SYSTEM_PATH, login_shells};
 use super::common::{fake_agent_path, logger};
 
@@ -138,7 +138,7 @@ fn startup_output_is_never_part_of_a_list() {
             let lookup = lookup(output).through(&shell);
             let text = shell.word("Identity added: /made-up/key (person@example.com)");
             lookup.home.startup(&shell, &format!("echo {text}\n"));
-            let result = probe_models(&*profile(id), &lookup.target(), &lookup.options);
+            let result = lookup.probe(id, &lookup.target());
             check_privacy(&result);
             let error = result.err();
             assert_eq!(

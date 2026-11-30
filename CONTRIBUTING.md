@@ -136,6 +136,20 @@ cargo test --locked --all-features --test codex_adapter --test claude_adapter mo
 cargo test --locked --all-features --test probe_agents models:: -- --test-threads=1
 ```
 
+**Many of these tests need a safe temp folder.** You or root must own it and every folder
+above it, and no group or other users can have write permission to any of them. A sticky bit
+isn't enough, so Linux's usual `/tmp` won't do. Without a safe one, the tests that need it
+fail and ask you to set `TMPDIR`. A safe `XDG_RUNTIME_DIR` isn't enough for all of them. If
+your home folder and the folders above it are safe, use a private folder there:
+
+```sh
+mkdir -m 700 "$HOME/agent-link-tests"
+TMPDIR="$HOME/agent-link-tests" cargo test --locked --all-features --lib probe::models -- --test-threads=1
+```
+
+On Linux, `scripts/check.py` runs all tests with a new private folder in the home folder,
+and removes it at the end. If `TMPDIR` is set, it uses that instead.
+
 The gate checks `serde` alone, with `agent`, with `probe` and with `probe-models`. Only fixed
 check results and model lookup results can have it. Model lists keep only checked names. `tests/probe_agents/serialised.rs` fails to compile if one of
 the listed types that can hold secrets or output gets it. Run its tests with:

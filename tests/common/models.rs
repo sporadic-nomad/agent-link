@@ -21,7 +21,11 @@ pub const SECRETS: [&str; 3] = ["person@example.com", "example-max-plan", "s3cre
 /// Starting a shell can take a long time on a busy computer.
 pub const WAIT: Duration = Duration::from_secs(60);
 
-pub fn profile(id: &str) -> std::sync::Arc<dyn AgentProfile> {
+/// Linux's usual `/tmp` isn't safe. `src/probe/models/tests.rs` has the same text.
+const NO_SAFE_FOLDER: &str = "model lookup tests need a temp folder that other users can't \
+                              change: set TMPDIR to one (see CONTRIBUTING.md)";
+
+fn profile(id: &str) -> std::sync::Arc<dyn AgentProfile> {
     ProfileRegistry::builtin().get(id).expect(id)
 }
 
@@ -134,10 +138,19 @@ impl Lookup {
         ProbeTarget::new(found, self.env.clone()).without_inherited(self.without.clone())
     }
 
+    /// Only the lookup. **Every test uses this instead of `probe_models`.** Without a safe
+    /// temp folder, nothing starts, so it fails here instead of waiting for a report.
+    pub fn probe(&self, id: &str, target: &ProbeTarget) -> Result<ModelList, ModelProbeError> {
+        let result = probe_models(&*profile(id), target, &self.options);
+        let unavailable = Some(&ModelProbeError::FolderUnavailable);
+        assert_ne!(result.as_ref().err(), unavailable, "{NO_SAFE_FOLDER}");
+        result
+    }
+
     pub fn run(&self, id: &str) -> (Result<ModelList, ModelProbeError>, Report) {
         logger::install();
         let target = self.target();
-        let result = probe_models(&*profile(id), &target, &self.options);
+        let result = self.probe(id, &target);
         let report = self.home.report();
         check_privacy(&result);
         for secret in SECRETS {
@@ -169,7 +182,7 @@ impl Lookup {
             self.options.timeout = Duration::from_secs(seconds);
             let target = self.target();
             let begun = Instant::now();
-            let result = probe_models(&*profile(id), &target, &self.options);
+            let result = self.probe(id, &target);
             let took = begun.elapsed();
             check_privacy(&result);
             assert_eq!(result.unwrap_err(), ModelProbeError::TimedOut, "{id}");

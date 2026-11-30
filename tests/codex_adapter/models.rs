@@ -3,9 +3,9 @@
 
 use std::time::Duration;
 
-use agent_link::probe::{ModelProbeError, probe_models};
+use agent_link::probe::ModelProbeError;
 
-use super::common::models::{Lookup, ids, profile, rows};
+use super::common::models::{Lookup, ids, rows};
 
 /// What the agent is sent, given the cursor of each page.
 fn requests(cursors: &[&str]) -> Vec<String> {
@@ -116,7 +116,7 @@ fn one_deadline_covers_every_page() {
     // A busy computer may need the longer one to get past the first page.
     for seconds in [3, 8] {
         lookup.options.timeout = Duration::from_secs(seconds);
-        let result = probe_models(&*profile("codex"), &lookup.target(), &lookup.options);
+        let result = lookup.probe("codex", &lookup.target());
         assert_eq!(result.err(), Some(ModelProbeError::TimedOut));
         if lookup.input().len() > 3 {
             return;
