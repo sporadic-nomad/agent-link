@@ -24,7 +24,7 @@
 //!   another engine has changed the settings since the user saw them. **A change checks
 //!   only what it changes**, so saved problems can be fixed one at a time. Until there's a
 //!   secret store, it can't write or remove a secret. It creates the folder of each new
-//!   account, and never deletes one that has anything in it.
+//!   account just before the save, and keeps it even if the save fails.
 //! - [`account_decision`] decides which CLI versions allow extra accounts. **Use it for
 //!   every later action too**, because a new version can have a known problem. It never
 //!   blocks main accounts, finding the program or checking its version.

@@ -312,8 +312,9 @@ pub struct RpcSpawn {
     pub spec: RpcSpawnSpec,
     /// Applied after everything else that sets the environment. `None` changes nothing.
     pub final_env: Option<FinalEnv>,
-    /// The most that stdout can print altogether. Only model lookups limit it.
-    max_stdout_bytes: usize,
+    /// The most that stdout can print altogether. `None` means no limit, however long the
+    /// session lasts. Only model lookups have one.
+    max_stdout_bytes: Option<usize>,
 }
 
 impl RpcSpawn {
@@ -329,7 +330,7 @@ impl RpcSpawn {
     #[cfg(feature = "probe-models")]
     #[must_use]
     pub(crate) fn with_max_stdout_bytes(mut self, bytes: usize) -> Self {
-        self.max_stdout_bytes = bytes;
+        self.max_stdout_bytes = Some(bytes);
         self
     }
 
@@ -350,7 +351,7 @@ impl From<RpcSpawnSpec> for RpcSpawn {
         Self {
             spec,
             final_env: None,
-            max_stdout_bytes: usize::MAX,
+            max_stdout_bytes: None,
         }
     }
 }

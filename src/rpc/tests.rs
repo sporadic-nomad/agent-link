@@ -60,6 +60,14 @@ fn limits_are_validated_before_spawning() {
     }
 }
 
+/// Not even `usize::MAX`: on a 32-bit system, that's 4 GiB, and a long session could print
+/// more.
+#[test]
+fn a_session_never_limits_all_of_stdout() {
+    let spec = RpcSpawnSpec::new(RpcLaunch::new("unused", &[]), "unused");
+    assert_eq!(RpcSpawn::from(spec).max_stdout_bytes, None);
+}
+
 // ---- frame_line: strip `\n` then `\r`, lossy UTF-8 ----------------------------------------
 
 /// A bare `\n`-terminated line loses only the `\n`; an unterminated one is unchanged.

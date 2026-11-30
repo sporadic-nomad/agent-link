@@ -95,8 +95,8 @@ pub enum CommitOutcome {
     ///   random ID, proves that it was saved. **If that's missing, it proves nothing,**
     ///   because a later save may have removed it.
     ///
-    /// Unless it's certain that nothing was saved, keep whatever the save needs, such as a
-    /// new account's folder.
+    /// Unless it's certain that nothing was saved, keep whatever the save needs. **Always
+    /// keep a new account's folder**, because another engine may have chosen it too.
     Unknown,
 }
 

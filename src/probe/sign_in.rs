@@ -67,8 +67,8 @@ fn last_object(text: &str) -> Option<(&str, Vec<(&str, &str)>)> {
     None
 }
 
-/// Reads an object that only whitespace follows. Names must have no escapes: none of the
-/// expected ones do.
+/// Reads an object that only whitespace follows. Its own names can't have escapes, because
+/// one could be an expected name written in another way. None of the expected ones do.
 fn object(text: &str) -> Option<Vec<(&str, &str)>> {
     let mut rest = skip_space(text.strip_prefix('{')?);
     let mut fields = Vec::new();
@@ -77,6 +77,9 @@ fn object(text: &str) -> Option<Vec<(&str, &str)>> {
     }
     loop {
         let (name, after) = rest.split_at(string_end(rest)?);
+        if name.contains('\\') {
+            return None;
+        }
         let after = skip_space(after).strip_prefix(':')?;
         let after = skip_space(after);
         let (value, after) = after.split_at(value_end(after)?);
@@ -169,6 +172,7 @@ mod tests {
             r#"{"a":-1.5e+3,"loggedIn":true,"b":null,"authMethod":"claude.ai","c":[]}"#,
             r#"{"x":{"authMethod":"api_key","y":["}",{"z":"]"}]},"loggedIn":true,"authMethod":"claude.ai"}"#,
             r#"{"name":"\"}{\\","loggedIn":true,"authMethod":"claude.ai","é":"ß"}"#,
+            r#"{"x":{"auth\u004dethod":"api_key"},"loggedIn":true,"authMethod":"claude.ai"}"#,
             // Startup output on the lines before it.
             "hello {\n{}\n{\"loggedIn\":false}\n{ \"a\"\n{\"loggedIn\":true,\"authMethod\":\"claude.ai\"}",
         ] {
@@ -196,6 +200,13 @@ mod tests {
             r#"{"loggedIn":true,"authMethod":"claude.ai","authMethod":"api_key"}"#,
             r#"{"authMethod":"api_key","loggedIn":true,"authMethod":"claude.ai"}"#,
             r#"{"loggedIn":true,"authMethod":"claude.ai","authMethod":"claude.ai"}"#,
+            // Twice, or possibly twice, because a name has an escape.
+            r#"{"loggedIn":true,"authMethod":"claude.ai","auth\u004dethod":"api_key"}"#,
+            r#"{"auth\u004dethod":"api_key","loggedIn":true,"authMethod":"claude.ai"}"#,
+            r#"{"loggedIn":true,"authMethod":"claude.ai","logged\u0049n":false}"#,
+            "{\n\"\\u0061uthMethod\":\"api_key\",\n\"loggedIn\":true,\n\"authMethod\":\"claude.ai\"\n}",
+            r#"{"loggedIn":true,"authMethod":"claude.ai","x\"":1}"#,
+            r#"{"loggedIn":true,"auth\u004dethod":"claude.ai"}"#,
             // Incomplete or invalid.
             r#"{"loggedIn":true,"authMethod":"claude.ai""#,
             r#"{"loggedIn":true,"authMethod":"claude.ai",}"#,

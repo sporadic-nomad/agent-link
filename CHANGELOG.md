@@ -192,10 +192,11 @@ format. Versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   `SettingsStore` loads the settings from the host's `SettingsRepository`, creates or
   upgrades them, and locks ones that are damaged or from a newer release. Its `mutate`
   makes one change from JSON, and saves it only if the revision hasn't changed. It creates
-  a private folder for each new account. `account_decision` decides which CLI versions
-  allow extra accounts. The crate can't keep secrets or launch anything yet, and MCP is
-  off, so changes that write or remove a secret fail. **It can't be published until an
-  `agent-link` release has the APIs it uses.**
+  a private folder for each new account, and keeps it even if the save fails. On Unix, it
+  refuses an accounts folder that other users can change, or replace through its path.
+  `account_decision` decides which CLI versions allow extra accounts. The crate can't keep
+  secrets or launch anything yet, and MCP is off, so changes that write or remove a secret
+  fail. **It can't be published until an `agent-link` release has the APIs it uses.**
   [Guide](docs/workspace-crates.md#agent-link-config-config)
 - `AgentProfile::default_config_dir` gives the config folder that the CLI uses if
   `config_dir_env` isn't set, as a path in the home folder. Claude, Codex and Pi have one,
@@ -289,12 +290,13 @@ format. Versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 - **On Windows, a direct launch that fails to start no longer logs or returns its
   arguments.** portable-pty did both, without opt-in. Direct launches now use the crate's
-  own ConPTY code, with the same program search, quoting and environment. A NUL in the
-  command or environment is now refused, and an app's own `conpty.dll` is used only from
-  the app's folder or System32. Shell sessions, which have no arguments on Windows, still
-  use portable-pty. This adds `anyhow` as a direct dependency on Windows, where
-  portable-pty already needed it. **The new code has been compiled and linted for Windows,
-  but hasn't been run there.**
+  own ConPTY code, with the same program search, quoting and environment. An invalid
+  `PATHEXT` entry, such as one with a path separator, is now skipped instead of causing a
+  panic. A NUL in the command or environment is now refused, and an app's own `conpty.dll`
+  is used only from the app's folder or System32. Shell sessions, which have no arguments
+  on Windows, still use portable-pty. This adds `anyhow` as a direct dependency on Windows,
+  where portable-pty already needed it. **The new code has been compiled and linted for
+  Windows, but hasn't been run there.**
 - Probes no longer leave threads and open pipes behind when they time out because another
   process keeps their output open. That process can't write to the output afterwards: on
   Unix, it gets `SIGPIPE` or an error. Program lookups work the same way. The Windows

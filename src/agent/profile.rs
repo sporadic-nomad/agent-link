@@ -171,7 +171,9 @@ pub enum SignInMarker {
     StderrLine(&'static str),
     /// The JSON object that standard output ends with has each of these fields once, at
     /// its top level. The values are JSON text, such as `true` or `"\"text\""`, and must
-    /// match exactly. Lines before the object are ignored, because startup files can print.
+    /// match exactly. If any name at its top level has an escape, such as `\u004d`, nothing
+    /// matches, because it could be one of these fields written in another way. Lines
+    /// before the object are ignored, because startup files can print.
     StdoutJson(&'static [(&'static str, &'static str)]),
 }
 

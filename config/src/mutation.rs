@@ -436,7 +436,7 @@ pub enum MutationError {
     #[error(transparent)]
     Repository(RepositoryError),
     /// Nobody knows if the change was saved, or still will be. **Never send it again.** Load
-    /// the settings first, and let the user decide. A new account's folder is kept.
+    /// the settings first, and let the user decide.
     #[error("it isn't known whether the change was saved")]
     UnknownResult,
 }
@@ -531,8 +531,8 @@ impl SettingsStore {
     /// - **Only what's being changed must follow the drivers' rules.** Other saved problems
     ///   never stop a change.
     /// - **A new account's folder is created just before the save.** Its path can't already
-    ///   exist. If it's certain that the save failed, the folder is removed, but only if
-    ///   it's empty. If the result stays unknown, the folder is kept.
+    ///   exist. **After that, it's always kept, even if the save fails**, because another
+    ///   engine may have chosen it for an instance. So an empty folder can be left over.
     /// - **A save is never sent again.** If its result is unknown, the row is read once
     ///   more, which can show whether it was saved. See [`CommitOutcome::Unknown`].
     pub fn mutate(
@@ -574,10 +574,10 @@ impl SettingsStore {
         }
 
         let account = created_instance.as_ref();
-        let new_folder = account.map(|id| own_folder(self.host(), id));
-        if let Some(folder) = &new_folder {
+        if let Some(id) = account {
             let root = &self.host().config().accounts_root;
-            accounts::create(root, Path::new(folder)).map_err(MutationError::AccountFolder)?;
+            let folder = own_folder(self.host(), id);
+            accounts::create(root, Path::new(&folder)).map_err(MutationError::AccountFolder)?;
         }
         match self.save(revision, &json, account) {
             Saved::Yes { revision, newer } => Ok(MutationOutcome {
@@ -586,12 +586,8 @@ impl SettingsStore {
                 created_instance,
                 kept_folders,
             }),
-            Saved::No(error) => {
-                if let Some(folder) = &new_folder {
-                    accounts::remove_if_empty(Path::new(folder));
-                }
-                Err(error)
-            }
+            // Even now, another engine may use the new folder, so it stays.
+            Saved::No(error) => Err(error),
             Saved::Unknown => Err(MutationError::UnknownResult),
         }
     }

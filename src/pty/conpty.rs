@@ -13,7 +13,8 @@
 //! in `agent::DirectLaunchBuilder` depend on the last two. The differences are:
 //!
 //! - A NUL is refused, because Windows would ignore the text after it.
-//! - A `PATHEXT` entry that is empty or isn't Unicode is skipped, and doesn't panic.
+//! - A `PATHEXT` entry that is empty, isn't Unicode or has a path separator is skipped, and
+//!   doesn't panic.
 //! - `conpty.dll` is loaded only from the app's folder or System32. A normal search can
 //!   include the working folder, which might not be trusted.
 //! - The pipes close before the console (see `Master`).
@@ -23,7 +24,7 @@
 
 use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
-use std::path::PathBuf;
+use std::path::{PathBuf, is_separator};
 
 use portable_pty::CommandBuilder;
 
@@ -98,7 +99,11 @@ fn find_program(builder: &CommandBuilder, program: &OsStr) -> PathBuf {
     let extensions = builder.get_env("PATHEXT").unwrap_or(OsStr::new(".EXE"));
     let extensions: Vec<PathBuf> = std::env::split_paths(extensions).collect();
     let extensions = || {
-        let without_dot = |extension: &PathBuf| Some(extension.to_str()?.get(1..)?.to_owned());
+        let without_dot = |extension: &PathBuf| {
+            // `with_extension` panics if there's a separator.
+            let extension = extension.to_str().filter(|e| !e.contains(is_separator))?;
+            Some(extension.get(1..)?.to_owned())
+        };
         extensions.iter().filter_map(without_dot)
     };
     std::env::split_paths(path)
@@ -614,8 +619,9 @@ mod tests {
         }
         let mut builder = CommandBuilder::new("agent");
         builder.env("PATH", std::env::join_paths([&first, &second]).unwrap());
-        // Empty entries and a lone dot must not cause a panic.
-        let extensions = ["", ".exe", ".", ".cmd", ""];
+        // Empty entries, a lone dot and separators must not cause a panic.
+        let separator = format!(".a{}b", std::path::MAIN_SEPARATOR);
+        let extensions = ["", ".exe", ".", "/", "./", ".a/b", &separator, ".cmd", ""];
         builder.env("PATHEXT", std::env::join_paths(extensions).unwrap());
         let missing = root.path().join("missing.exe");
         for (program, expected) in [

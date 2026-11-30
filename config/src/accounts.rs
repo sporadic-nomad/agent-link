@@ -2,7 +2,7 @@
 //!
 //! [`account_decision`] is the only place that decides what the evidence allows. It's pure,
 //! so a UI, a change and a launch always agree. The folder checks look at the real files,
-//! but never change any. Only [`create`] and [`remove_if_empty`] do.
+//! but never change any. Only [`create`] does.
 
 use std::fs::{self, DirBuilder};
 use std::io::ErrorKind;
@@ -225,8 +225,9 @@ pub enum FolderProblem {
     /// A new account's path, or its ID, is already used. Nothing there was changed.
     #[error("the new account's path is already used")]
     Exists,
-    /// The accounts folder is a link, or other users can change it.
-    #[error("the accounts folder is a link, or other users can change it")]
+    /// The accounts folder is a link, or other users can change or replace it. That also
+    /// depends on every folder and link in its path.
+    #[error("the accounts folder is a link, or other users can change or replace it")]
     UnsafeRoot,
     /// A new folder didn't get its private permissions. An example is a disk that doesn't
     /// support them.
@@ -337,23 +338,43 @@ pub(crate) fn real_path(path: &Path) -> PathBuf {
 }
 
 /// Creates a new account's folder, and the accounts folder if it's missing. Only this user
-/// can open either one. **On other platforms than Unix, they get the permissions of the
-/// folder above, and nothing checks them.**
+/// can open either one, and on Unix, [`check_path`] makes sure that other users can't
+/// replace them. **On other platforms, they get the permissions of the folder above, and
+/// nothing checks them.**
 ///
 /// The new folder's path can't exist, not even as a broken link. If this fails, nothing is
-/// left there.
+/// left there. **After it works, never remove the folder**, even if the save fails. Another
+/// engine can choose it at any time, so no check could show that it's still unused.
 pub(crate) fn create(root: &Path, folder: &Path) -> Result<(), FolderProblem> {
+    #[cfg(unix)]
+    let check_path = |path: &Path| {
+        // SAFETY: only reads this process's own user ID.
+        check_path(path, unsafe { libc::geteuid() })
+    };
+    #[cfg(not(unix))]
+    let check_path = |_: &Path| Ok(());
+
+    let root = without_end(root);
+    // If what's already there isn't safe, nothing is created in it.
+    let mut above = root.ancestors().skip(1);
+    if let Some(above) = above.find(|path| path.symlink_metadata().is_ok()) {
+        check_path(above)?;
+    }
     let mut builder = DirBuilder::new();
     #[cfg(unix)]
     std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
     builder
         .recursive(true)
-        .create(root)
+        .create(&root)
         .map_err(|_| FolderProblem::Unavailable)?;
-    // Anyone who can change this folder could replace the new one.
-    if !is_folder(&without_end(root), |mode| mode & 0o022 == 0) {
+    // Anyone who can change this folder could replace the new one. Here, a sticky bit isn't
+    // enough, because others could still add files.
+    if !is_folder(&root, |mode| mode & 0o022 == 0) {
         return Err(FolderProblem::UnsafeRoot);
     }
+    // The whole path, because in a folder like `/tmp`, another user could have created a
+    // missing one first.
+    check_path(&root)?;
     let created = builder.recursive(false).create(folder);
     created.map_err(|error| match error.kind() {
         ErrorKind::AlreadyExists => FolderProblem::Exists,
@@ -361,7 +382,9 @@ pub(crate) fn create(root: &Path, folder: &Path) -> Result<(), FolderProblem> {
     })?;
     // The umask can remove permissions, and some disks don't have any.
     if !is_folder(folder, |mode| mode & 0o777 == 0o700) {
-        remove_if_empty(folder);
+        // If it can't be removed, it stays, and that's safe. This never removes a link, or
+        // a folder that isn't empty.
+        let _ = fs::remove_dir(folder);
         return Err(FolderProblem::NotPrivate);
     }
     Ok(())
@@ -379,9 +402,84 @@ fn is_folder(path: &Path, has_mode: impl Fn(u32) -> bool) -> bool {
     })
 }
 
-/// Removes a new account's folder after its save failed. If it isn't empty, it stays, and
-/// its path is never used again. On Unix, this never follows or removes a link.
-pub(crate) fn remove_if_empty(folder: &Path) {
-    // Whatever goes wrong, the folder stays, and that's safe.
-    let _ = fs::remove_dir(folder);
+/// Checks that only `user` and root can change where an existing folder's path leads.
+/// Account paths are saved with their links, so **this checks every folder and link that
+/// the system goes through**, and not only the real path's folders.
+///
+/// - Only `user` or root can own them. Any other owner could replace a link in a folder
+///   like `/tmp`, or change a folder's permissions.
+/// - Others can't write to a folder, unless it has a sticky bit. Then they can add files,
+///   but can't rename or remove anyone else's.
+///
+/// **Access control lists aren't checked.**
+#[cfg(unix)]
+fn check_path(path: &Path, user: u32) -> Result<(), FolderProblem> {
+    use std::os::unix::fs::MetadataExt;
+
+    let mut links = 0;
+    let mut paths = vec![without_end(path)];
+    while let Some(path) = paths.pop() {
+        // The system follows any links earlier in each one, and those come later here.
+        for part in path.ancestors() {
+            let unavailable = |_| FolderProblem::Unavailable;
+            let about = part.symlink_metadata().map_err(unavailable)?;
+            let is_safe = if about.is_symlink() {
+                links += 1;
+                if links > MAX_LINKS {
+                    return Err(FolderProblem::Unavailable);
+                }
+                let target = part.read_link().map_err(unavailable)?;
+                // Only a root has no folder above it, and it's never a link. If the target
+                // is absolute, `join` uses only the target.
+                let above = part.parent().unwrap_or(part);
+                paths.push(without_end(&above.join(target)));
+                true
+            } else if about.is_dir() {
+                about.mode() & 0o022 == 0 || about.mode() & 0o1000 != 0
+            } else {
+                return Err(FolderProblem::Unavailable);
+            };
+            if !is_safe || ![0, user].contains(&about.uid()) {
+                return Err(FolderProblem::UnsafeRoot);
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    /// The tests in `tests/mutations/accounts.rs` cover permissions and links. They can't
+    /// create anything that another user owns, so this one checks as another user.
+    #[test]
+    fn only_this_user_and_root_can_own_anything_in_the_path() {
+        // SAFETY: only reads this process's own user ID.
+        let user = unsafe { libc::geteuid() };
+        let other = user + 1;
+        // Root owns these and everything above them, and others can add files to `/tmp`.
+        for path in ["/", "/usr", "/tmp"] {
+            for user in [user, other] {
+                assert_eq!(check_path(Path::new(path), user), Ok(()), "{path}");
+            }
+        }
+        if user == 0 {
+            // Then root would own the rest too.
+            return;
+        }
+
+        // This is what another user could create first, if it were missing.
+        let folder = tempfile::tempdir_in("/tmp").unwrap();
+        let link = folder.path().join("link");
+        std::os::unix::fs::symlink("/usr", &link).unwrap();
+        // Only the link itself belongs to this user, and not where it is or leads.
+        let in_tmp = tempfile::Builder::new()
+            .make_in("/tmp", |path| std::os::unix::fs::symlink("/usr", path))
+            .unwrap();
+        for path in [folder.path(), &link, in_tmp.path()] {
+            assert_eq!(check_path(path, user), Ok(()));
+            assert_eq!(check_path(path, other), Err(FolderProblem::UnsafeRoot));
+        }
+    }
 }

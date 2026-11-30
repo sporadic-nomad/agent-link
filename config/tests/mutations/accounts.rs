@@ -511,7 +511,7 @@ fn the_accounts_folder_must_be_a_real_folder_that_others_cannot_change() {
         assert_eq!(mode(engine.path("accounts")), other_mode);
     }
 
-    let engine = Engine::without_accounts();
+    let mut engine = Engine::without_accounts();
     let elsewhere = engine.path("elsewhere");
     std::fs::create_dir(&elsewhere).unwrap();
     std::os::unix::fs::symlink(&elsewhere, engine.path("accounts")).unwrap();
@@ -519,10 +519,114 @@ fn the_accounts_folder_must_be_a_real_folder_that_others_cannot_change() {
 
     // A `/` at the end must not hide the link.
     let slash = format!("{}/", engine.path("accounts"));
-    let host = host(Path::new(&slash), drivers());
-    let store = SettingsStore::new(host, engine.repository.clone());
-    let engine = Engine { store, ..engine };
+    engine.set_root(&slash);
     assert_eq!(engine.refuse(create("Second")), unsafe_root);
+}
+
+/// Creates these folders in order. With any umask, only this user can change them.
+#[cfg(unix)]
+fn make_private(engine: &Engine, folders: &[&str]) {
+    for folder in folders {
+        std::fs::create_dir(engine.path(folder)).unwrap();
+        set_mode(engine.path(folder), 0o700);
+    }
+}
+
+/// Anyone who can rename a folder could put their own in its place, and the saved path
+/// would then lead there.
+#[cfg(unix)]
+#[test]
+fn others_must_not_be_able_to_replace_a_folder_above_an_account() {
+    let unsafe_root = MutationError::AccountFolder(FolderProblem::UnsafeRoot);
+    for folders in [
+        ["top", "top/middle"].as_slice(),
+        &["top", "top/middle", "top/middle/root"],
+    ] {
+        for changed in ["top", "top/middle"] {
+            let mut engine = Engine::without_accounts();
+            make_private(&engine, folders);
+            let root = engine.path("top/middle/root");
+            engine.set_root(&root);
+            // If the accounts folder is missing, this doesn't create it.
+            for mode in [0o707, 0o777, 0o770, 0o702, 0o720] {
+                set_mode(engine.path(changed), mode);
+                let error = engine.refuse(create("Second"));
+                assert_eq!(error, unsafe_root, "{mode:o} {changed} {folders:?}");
+            }
+            // Others can look. With a sticky bit, as for `/tmp`, they can also add files, but
+            // can't rename anyone else's.
+            for mode in [0o700, 0o755, 0o1777, 0o1770] {
+                set_mode(engine.path(changed), mode);
+                engine.change(create("Second"));
+            }
+        }
+    }
+}
+
+/// The saved path keeps its links, so they're followed again each time it's used.
+#[cfg(unix)]
+#[test]
+fn others_must_not_be_able_to_replace_a_link_above_an_account() {
+    use std::os::unix::fs::symlink;
+
+    let unsafe_root = MutationError::AccountFolder(FolderProblem::UnsafeRoot);
+    let folders = ["links", "hops", "target", "target/inner"];
+    let mut engine = Engine::without_accounts();
+    make_private(&engine, &folders);
+    let inner = engine.path("target/inner");
+    symlink("../target/inner", engine.path("links/relative")).unwrap();
+    symlink(&inner, engine.path("links/absolute")).unwrap();
+    // This one leads through another link. The `/` at the end must not hide that.
+    symlink("../hops/last/", engine.path("links/first")).unwrap();
+    symlink(&inner, engine.path("hops/last")).unwrap();
+
+    for (link, unused) in [
+        ("relative", Some("hops")),
+        ("absolute", Some("hops")),
+        ("first", None),
+    ] {
+        let root = engine.path(&format!("links/{link}/{link}"));
+        engine.set_root(&root);
+        // First without the accounts folder, and then with it.
+        for _ in 0..2 {
+            for folder in folders.into_iter().filter(|it| unused != Some(*it)) {
+                set_mode(engine.path(folder), 0o777);
+                let error = engine.refuse(create("Second"));
+                assert_eq!(error, unsafe_root, "{link} {folder}");
+                set_mode(engine.path(folder), 0o700);
+            }
+            engine.change(create("Second"));
+        }
+
+        // A sticky bit is enough, and a folder that isn't in the path doesn't matter.
+        for folder in folders {
+            let mode = if unused == Some(folder) {
+                0o777
+            } else {
+                0o1777
+            };
+            set_mode(engine.path(folder), mode);
+        }
+        engine.change(create("Second"));
+        for folder in folders {
+            set_mode(engine.path(folder), 0o700);
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_broken_link_above_the_accounts_folder_is_an_error() {
+    let mut engine = Engine::without_accounts();
+    make_private(&engine, &["links"]);
+    for (link, target) in [("broken", "../missing"), ("loop", "loop")] {
+        let link = engine.path(&format!("links/{link}"));
+        std::os::unix::fs::symlink(target, &link).unwrap();
+        engine.set_root(&format!("{link}/accounts"));
+        let error = engine.refuse(create("Second"));
+        let unavailable = MutationError::AccountFolder(FolderProblem::Unavailable);
+        assert_eq!(error, unavailable, "{target}");
+    }
 }
 
 #[test]
@@ -577,70 +681,59 @@ fn a_folder_without_exactly_the_right_permissions_is_removed() {
 
 // Cleanup
 
+/// Any engine can choose the new folder as soon as it exists, and then save before this one
+/// does. So removing it could leave saved settings with a missing folder.
 #[test]
-fn after_a_failed_save_only_an_empty_folder_is_removed() {
-    let failed = || Fault::Fails(RepositoryError::Unavailable);
-    let unavailable = MutationError::Repository(RepositoryError::Unavailable);
-
-    let engine = with_fixed_id(Engine::new());
-    engine.repository.next_write(Some(failed()));
-    assert_eq!(engine.fail(create("Second")), unavailable);
-
-    // Something was put there before the save failed.
-    let folder = PathBuf::from(engine.account_folder(FIXED));
-    let file = folder.join("login");
-    engine.repository.next_write(Some(failed()));
-    engine.repository.before_write({
-        let file = file.clone();
-        move || std::fs::write(file, "new").unwrap()
-    });
-    let error = engine.try_change(create("Second")).unwrap_err();
-    assert_eq!(error, unavailable);
-    assert_eq!(std::fs::read_to_string(&file).unwrap(), "new");
-
-    // It's still never used again.
-    let exists = MutationError::AccountFolder(FolderProblem::Exists);
-    assert_eq!(engine.refuse(create("Third")), exists);
-}
-
-#[cfg(unix)]
-#[test]
-fn cleanup_never_follows_a_link() {
-    let engine = with_fixed_id(Engine::new());
-    let folder = PathBuf::from(engine.account_folder(FIXED));
-    let target = engine.folder.join("empty");
-    std::fs::create_dir(&target).unwrap();
-    let fault = Fault::Fails(RepositoryError::Unavailable);
-    engine.repository.next_write(Some(fault));
-    engine.repository.before_write({
-        let (folder, target) = (folder.clone(), target.clone());
-        move || {
-            std::fs::remove_dir(&folder).unwrap();
-            std::os::unix::fs::symlink(target, folder).unwrap();
+fn a_failed_save_never_removes_a_folder_that_another_engine_chose() {
+    #[derive(Clone, Copy, Debug)]
+    enum Case {
+        Conflict,
+        Fails,
+        UnknownThenConflict,
+    }
+    for case in [Case::Conflict, Case::Fails, Case::UnknownThenConflict] {
+        let engine = with_fixed_id(Engine::new());
+        let folder = engine.account_folder(FIXED);
+        let current_revision = engine.revision() + 1;
+        let choose = {
+            let (other, folder) = (engine.another(), folder.clone());
+            move || {
+                other.change(json!({
+                    "type": "set_instance_config_dir", "instance_id": "robot", "value": folder,
+                }));
+            }
+        };
+        let repository = &engine.repository;
+        let mut expected = MutationError::Conflict { current_revision };
+        match case {
+            Case::Conflict => repository.before_write(choose),
+            Case::Fails => {
+                let error = RepositoryError::Unavailable;
+                expected = MutationError::Repository(error);
+                let faults = repository.clone();
+                repository.before_write(move || {
+                    choose();
+                    faults.next_write(Some(Fault::Fails(error)));
+                });
+            }
+            Case::UnknownThenConflict => {
+                repository.next_write(Some(Fault::UnknownNotSaved));
+                repository.before_load(2, choose);
+            }
         }
-    });
-    engine.try_change(create("Second")).unwrap_err();
-    assert!(target.is_dir());
-    assert!(folder.symlink_metadata().unwrap().is_symlink());
-}
+        let before = tree(&engine.folder);
+        let error = engine.try_change(create("Second")).unwrap_err();
+        assert_eq!(error, expected, "{case:?}");
+        assert!(engine.instance(FIXED).is_null(), "{case:?}");
+        assert_eq!(engine.revision(), current_revision, "{case:?}");
+        assert_eq!(engine.instance("robot")["config_dir"], json!(folder));
+        engine.assert_files(&before, true);
 
-#[test]
-fn a_conflict_after_an_unknown_save_keeps_a_folder_that_is_not_empty() {
-    let engine = with_fixed_id(Engine::new());
-    let (revision, theirs) = engine.row();
-    let file = PathBuf::from(engine.account_folder(FIXED)).join("login");
-    engine.repository.next_write(Some(Fault::UnknownNotSaved));
-    engine.repository.before_load(2, {
-        let (repository, file) = (engine.repository.clone(), file.clone());
-        move || {
-            std::fs::write(file, "new").unwrap();
-            repository.put(revision + 1, theirs.to_string());
-        }
-    });
-    let error = engine.try_change(create("Second")).unwrap_err();
-    let current_revision = revision + 1;
-    assert_eq!(error, MutationError::Conflict { current_revision });
-    assert!(file.is_file());
+        // Even once nothing uses the folder, its ID is never used again.
+        engine.change(json!({ "type": "set_instance_config_dir", "instance_id": "robot" }));
+        let exists = MutationError::AccountFolder(FolderProblem::Exists);
+        assert_eq!(engine.refuse(create("Third")), exists, "{case:?}");
+    }
 }
 
 #[test]

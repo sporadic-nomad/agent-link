@@ -101,9 +101,12 @@ does not share the daemon mutation IPC. Supervisor builds require a C compiler f
   problems can be fixed one at a time. Never use `driver_problems` there. It can look at
   files, but `accounts::create` makes a new account's folder only after the whole document
   has passed its checks. Never follow a link at the end of a path: remove any `/` or `/.`
-  there first (`without_end`), and keep the saved text as it is. Only certain proof that an
-  account wasn't saved allows its folder to be removed, and only if it's empty. Only
-  `account_decision` may decide what separation evidence allows.
+  there first (`without_end`), and keep the saved text as it is. Once `accounts::create`
+  works, **never remove the folder, even if the save fails**, because another engine may
+  have chosen it. On Unix, nobody else can be able to replace anything in the accounts
+  folder's path. Saved paths keep their links, so `check_path` also checks each link, and
+  not only the real path. Only `account_decision` may decide what separation evidence
+  allows.
 - **Types that can hold a secret**, such as `SettingsMutation`, have no `Clone` or
   `Serialize`, and their `Debug` hides values. Read requests only with
   `MutationRequest::from_json`. In JSON enums with a tag, never use a unit variant, because

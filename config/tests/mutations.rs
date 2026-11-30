@@ -237,6 +237,29 @@ impl Engine {
         engine
     }
 
+    /// Another engine with the same settings and folders.
+    fn another(&self) -> Self {
+        let drivers = drivers();
+        let home = Some(self.folder.join("home"));
+        let context = MutationContext::new(&drivers, home, |_| None).with_cli_version(PASSED);
+        let host = host(&self.folder.join("accounts"), drivers);
+        let repository = self.repository.clone();
+        Self {
+            _temp: None,
+            folder: self.folder.clone(),
+            store: SettingsStore::new(host, repository.clone()),
+            repository,
+            context,
+        }
+    }
+
+    /// Changes the accounts folder to this exact path.
+    #[cfg(unix)]
+    fn set_root(&mut self, root: &str) {
+        let host = host(Path::new(root), drivers());
+        self.store = SettingsStore::new(host, self.repository.clone());
+    }
+
     /// Changes the saved document, as an earlier save. It must still load.
     #[track_caller]
     fn edit(&self, edit: impl FnOnce(&mut Value)) {
@@ -343,6 +366,25 @@ impl Engine {
         assert_private(&error);
         error
     }
+
+    /// Checks the files after a save was tried, which must be as they were `before`. If the
+    /// change creates an account, only its empty folder is new, even if the save failed.
+    #[track_caller]
+    fn assert_files(&self, before: &BTreeMap<PathBuf, String>, creates: bool) {
+        let mut after = tree(&self.folder);
+        for (path, about) in before {
+            assert_eq!(after.remove(path).as_ref(), Some(about), "{path:?}");
+        }
+        assert_eq!(after.len(), usize::from(creates), "{after:?}");
+        let root = self.folder.join("accounts");
+        for path in after.keys() {
+            assert!(path.is_dir() && path.parent() == Some(&root), "{path:?}");
+        }
+    }
+}
+
+fn creates(mutation: &Value) -> bool {
+    mutation["type"] == "create_instance"
 }
 
 /// Errors are shown to users, and can be logged.
@@ -747,11 +789,12 @@ fn a_save_that_another_engine_beats_is_a_conflict() {
             let (repository, theirs) = (engine.repository.clone(), theirs.clone());
             move || repository.put(revision + 4, theirs.to_string())
         });
+        let creates = creates(&mutation);
         let error = engine.try_change(mutation).unwrap_err();
         let current_revision = revision + 4;
         assert_eq!(error, MutationError::Conflict { current_revision });
         assert_eq!(engine.row(), (current_revision, theirs));
-        assert_eq!(tree(&engine.folder), before, "its new folder is removed");
+        engine.assert_files(&before, creates);
     }
 }
 
@@ -793,7 +836,7 @@ fn only_one_of_two_simultaneous_saves_wins() {
             let meeting = meeting.clone();
             engine.repository.before_write(move || meeting.wait());
         }
-        let creates = mutations[0]["type"] == "create_instance";
+        let creates = creates(&mutations[0]);
         let (store, context) = (&engine.store, &engine.context);
         let results = std::thread::scope(|scope| {
             let threads = mutations.map(|mutation| {
@@ -810,7 +853,9 @@ fn only_one_of_two_simultaneous_saves_wins() {
         let saved = saved[0].as_ref().unwrap();
         assert_eq!(saved.revision, current_revision);
         assert_eq!(engine.revision(), current_revision);
-        assert_eq!(accounts(), folders + usize::from(creates));
+        // Even the one that isn't saved.
+        let new = if creates { 2 } else { 0 };
+        assert_eq!(accounts(), folders + new);
         if let Some(created) = &saved.created_instance {
             assert!(Path::new(&engine.account_folder(created.as_str())).is_dir());
         }
@@ -827,7 +872,7 @@ fn a_row_that_is_removed_before_the_save_is_revision_0() {
     let current_revision = 0;
     assert_eq!(error, MutationError::Conflict { current_revision });
     assert_eq!(engine.repository.row(), None);
-    assert_eq!(tree(&engine.folder), before);
+    engine.assert_files(&before, true);
 }
 
 // Settings that can't be loaded
@@ -882,15 +927,20 @@ fn a_row_that_cannot_be_read_is_an_error_and_never_replaced() {
 // Saves that fail, or whose result isn't known
 
 #[test]
-fn a_failed_save_changes_nothing() {
+fn a_failed_save_changes_no_settings() {
     for error in [RepositoryError::Unreadable, RepositoryError::Unavailable] {
         let engine = Engine::new();
         for mutation in [rename("robot", "Name"), create("Second")] {
+            let (row, files) = (engine.repository.row(), tree(&engine.folder));
             let writes = engine.repository.writes().len();
             engine.repository.next_write(Some(Fault::Fails(error)));
-            let result = engine.fail(mutation);
+            let creates = creates(&mutation);
+            let result = engine.try_change(mutation).unwrap_err();
             assert_eq!(result, MutationError::Repository(error));
+            assert_private(&result);
             assert_eq!(engine.repository.writes().len(), writes + 1, "sent once");
+            assert_eq!(engine.repository.row(), row);
+            engine.assert_files(&files, creates);
         }
     }
 }
@@ -908,10 +958,10 @@ fn if_the_revision_cannot_be_read_after_a_conflict_that_is_the_error() {
         engine.repository.next_load(None);
         let unreadable = RepositoryError::Unreadable;
         engine.repository.next_load(Some(unreadable));
+        let creates = creates(&mutation);
         let error = engine.try_change(mutation).unwrap_err();
         assert_eq!(error, MutationError::Repository(unreadable));
-        // It's still certain that nothing was saved.
-        assert_eq!(tree(&engine.folder), before);
+        engine.assert_files(&before, creates);
     }
 }
 
@@ -941,7 +991,7 @@ fn assert_unknown_save(mutation: Value, fault: Fault, then: Then, expected: Expe
     let (revision, before) = engine.row();
     let folders = tree(&engine.folder);
     let writes = engine.repository.writes().len();
-    let creates = mutation["type"] == "create_instance";
+    let creates = creates(&mutation);
     engine.repository.next_write(Some(fault));
     engine.repository.before_load(2, {
         let repository = engine.repository.clone();
@@ -992,14 +1042,11 @@ fn assert_unknown_save(mutation: Value, fault: Fault, then: Then, expected: Expe
         }
         _ => panic!("{what}: {result:?}"),
     }
-    // Only proof that the account wasn't saved allows its folder to be removed.
-    let kept = creates && !matches!(expected, Expected::ConflictAt(_));
-    let new = tree(&engine.folder).len() - folders.len();
-    assert_eq!(new, usize::from(kept), "{what}");
+    engine.assert_files(&folders, creates);
 }
 
 #[test]
-fn an_unknown_account_save_keeps_its_folder_unless_it_was_not_saved() {
+fn an_unknown_account_save_always_keeps_its_folder() {
     use Expected::{ConflictAt, SavedAt, Unknown};
     use Fault::{UnknownNotSaved, UnknownSaved};
     for (fault, then, expected) in [
@@ -1049,10 +1096,10 @@ fn a_missing_row_after_an_unknown_save_proves_nothing() {
     engine
         .repository
         .before_load(2, move || repository.remove());
-    let before = tree(&engine.folder).len();
+    let before = tree(&engine.folder);
     let error = engine.try_change(create("Second")).unwrap_err();
     assert_eq!(error, MutationError::UnknownResult);
-    assert_eq!(tree(&engine.folder).len(), before + 1);
+    engine.assert_files(&before, true);
     // It was read, but never started again.
     assert_eq!(engine.repository.row(), None);
 }

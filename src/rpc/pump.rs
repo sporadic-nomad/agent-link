@@ -1,7 +1,7 @@
 //! Bounded pipe pumps and ordered terminal events. Payload logging is explicitly opt-in.
 
-use std::io::{BufReader, Write};
-use std::process::{ChildStderr, ChildStdin, ChildStdout};
+use std::io::{BufReader, Read, Write};
+use std::process::{ChildStderr, ChildStdin};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
@@ -118,8 +118,8 @@ pub(super) struct Config {
     pub(super) trace: bool,
     pub(super) trace_stderr: bool,
     pub(super) limits: RpcLimits,
-    /// For all of stdout together.
-    pub(super) max_stdout_bytes: usize,
+    /// For all of stdout together, if it has a limit.
+    pub(super) max_stdout_bytes: Option<usize>,
     pub(super) stdout_utf8: RpcUtf8Mode,
 }
 
@@ -195,7 +195,7 @@ pub(super) fn spawn_stderr(
 /// never successful EOF, and never partially delivered as protocol lines.
 pub(super) fn spawn_reader(
     cfg: Config,
-    stdout: ChildStdout,
+    stdout: impl Read + Send + 'static,
     ring: StderrRing,
     stderr_done: Receiver<()>,
 ) -> Result<JoinHandle<()>> {
@@ -208,10 +208,11 @@ pub(super) fn spawn_reader(
             let mut left = cfg.max_stdout_bytes;
             while !cfg.publisher.stopped() {
                 // A frame that doesn't fit in what's left is refused like any other.
-                let limit = cfg.limits.max_stdout_line_bytes.min(left);
+                let line_limit = cfg.limits.max_stdout_line_bytes;
+                let limit = left.map_or(line_limit, |left| left.min(line_limit));
                 match read_frame(&mut reader, &mut buf, limit) {
                     Ok(0) => break,
-                    Ok(size) => left -= size,
+                    Ok(size) => left = left.map(|left| left - size),
                     Err(err) => {
                         cfg.read_failed(RpcStream::Stdout, limit, err);
                         return;
@@ -369,7 +370,7 @@ mod tests {
             trace: false,
             trace_stderr: false,
             limits: RpcLimits::default(),
-            max_stdout_bytes: usize::MAX,
+            max_stdout_bytes: None,
             stdout_utf8: RpcUtf8Mode::Strict,
         };
         run_writer(cfg.clone(), Broken);
@@ -449,7 +450,7 @@ mod tests {
             trace: false,
             trace_stderr: false,
             limits: RpcLimits::default(),
-            max_stdout_bytes: usize::MAX,
+            max_stdout_bytes: None,
             stdout_utf8: RpcUtf8Mode::Strict,
         };
         let (done_tx, done) = bounded(1);
@@ -521,7 +522,7 @@ mod tests {
             trace: false,
             trace_stderr: false,
             limits: RpcLimits::default(),
-            max_stdout_bytes: usize::MAX,
+            max_stdout_bytes: None,
             stdout_utf8: RpcUtf8Mode::Strict,
         };
         let (started_tx, started) = bounded(1);
@@ -623,7 +624,7 @@ mod tests {
                     trace: false,
                     trace_stderr: false,
                     limits: RpcLimits::default(),
-                    max_stdout_bytes: usize::MAX,
+                    max_stdout_bytes: None,
                     stdout_utf8: RpcUtf8Mode::Strict,
                 },
                 FailWriter {
@@ -693,7 +694,7 @@ mod tests {
             trace: false,
             trace_stderr: false,
             limits: RpcLimits::default(),
-            max_stdout_bytes: usize::MAX,
+            max_stdout_bytes: None,
             stdout_utf8: RpcUtf8Mode::Strict,
         };
         let bytes = Arc::new(Mutex::new(Vec::new()));
@@ -740,6 +741,61 @@ mod tests {
             }
         ));
         assert!(events.recv_deadline(limit).is_err());
+    }
+
+    /// Without a limit for all of stdout, only each frame has one.
+    #[test]
+    fn all_of_stdout_is_limited_only_if_asked() {
+        const STDOUT: &[u8] = b"ab\ncd\nef\n";
+        // How many lines arrive, and the limit that the next one goes over.
+        for (all, frame, lines, refused) in [
+            (None, 3, 3, None),
+            (None, 2, 0, Some(2)),
+            (Some(9), 3, 3, None),
+            (Some(8), 3, 2, Some(2)),
+            (Some(6), 100, 2, Some(0)),
+            (Some(100), 2, 0, Some(2)),
+        ] {
+            let limits = RpcLimits {
+                max_stdout_line_bytes: frame,
+                ..RpcLimits::default()
+            };
+            let (publisher, events) = Publisher::new(8, Input::new(limits));
+            let cfg = Config {
+                id: SessionId(1),
+                tag: "test".into(),
+                publisher,
+                trace: false,
+                trace_stderr: false,
+                limits,
+                max_stdout_bytes: all,
+                stdout_utf8: RpcUtf8Mode::Strict,
+            };
+            let (done, done_rx) = bounded(0);
+            drop(done);
+            let reader = spawn_reader(cfg, STDOUT, StderrRing::default(), done_rx).unwrap();
+            reader.join().unwrap();
+
+            let what = format!("{all:?} {frame}");
+            let mut events: Vec<_> = events.try_iter().collect();
+            let expected = match refused {
+                None => RpcEvent::Exit {
+                    id: SessionId(1),
+                    stderr_tail: String::new(),
+                },
+                Some(limit) => RpcEvent::Error {
+                    id: SessionId(1),
+                    error: RpcTransportError::LineTooLong {
+                        stream: RpcStream::Stdout,
+                        limit,
+                    },
+                },
+            };
+            assert_eq!(events.pop(), Some(expected), "{what}");
+            let is_line = |event: &RpcEvent| matches!(event, RpcEvent::Line { .. });
+            assert!(events.iter().all(is_line), "{what}: {events:?}");
+            assert_eq!(events.len(), lines, "{what}");
+        }
     }
 
     fn failure() -> RpcEvent {
