@@ -137,7 +137,6 @@ pub struct Driver {
     terminal: bool,
     terminal_model: bool,
     untested: bool,
-    default_config_dir: Option<String>,
 }
 
 impl Driver {
@@ -151,7 +150,6 @@ impl Driver {
             terminal: true,
             terminal_model: true,
             untested: false,
-            default_config_dir: None,
         }
     }
 
@@ -196,17 +194,6 @@ impl Driver {
         self
     }
 
-    /// Sets the config folder that the agent uses if its variable isn't set, as a path in
-    /// the home folder, such as `.agent`. A profile can't say this itself. It only stops an
-    /// extra account from sharing the main account's folder. **Set it for every agent that
-    /// can have extra accounts.** Without it, that folder isn't known unless the variable is
-    /// set, so nothing stops this.
-    #[must_use]
-    pub fn with_default_config_dir(mut self, path: impl Into<String>) -> Self {
-        self.default_config_dir = Some(path.into());
-        self
-    }
-
     /// Marks the agent as untested, whatever evidence its profile has.
     #[must_use]
     pub fn untested(mut self) -> Self {
@@ -218,9 +205,8 @@ impl Driver {
     fn builtin(profile: Arc<dyn AgentProfile>) -> Self {
         let id = profile.id().to_owned();
         let driver = Self::new(profile);
-        // The default folders are the ones that `agent-link` reads transcripts from.
         match id.as_str() {
-            "claude" => driver.with_default_config_dir(".claude").with_field(
+            "claude" => driver.with_field(
                 FieldDescriptor::integer(
                     "auto_compact_window",
                     "Auto-compact after",
@@ -242,8 +228,6 @@ impl Driver {
                 )
                 .with_description("Leave blank to use Cursor's own sign-in."),
             ),
-            "codex" => driver.with_default_config_dir(".codex"),
-            "pi" => driver.with_default_config_dir(".pi/agent"),
             // The profile's `-m` comes from 1.18.21's help. In 2.4.2's help, only the `mini`
             // and `run` subcommands have it, and terminals use neither.
             "opencode" => driver.without_terminal_model(),
@@ -393,15 +377,7 @@ pub enum DriverError {
 #[derive(Clone)]
 pub struct DriverRegistry {
     platform: Platform,
-    drivers: Vec<Registered>,
-}
-
-#[derive(Clone)]
-struct Registered {
-    profile: Arc<dyn AgentProfile>,
-    descriptor: DriverDescriptor,
-    /// Not in the descriptor, because only changes need it, and not the UI.
-    default_config_dir: Option<String>,
+    drivers: Vec<(Arc<dyn AgentProfile>, DriverDescriptor)>,
 }
 
 impl DriverRegistry {
@@ -432,11 +408,7 @@ impl DriverRegistry {
         if self.get(&descriptor.id).is_some() {
             return Err(DriverError::Duplicate(descriptor.id));
         }
-        self.drivers.push(Registered {
-            profile: driver.profile,
-            descriptor,
-            default_config_dir: driver.default_config_dir,
-        });
+        self.drivers.push((driver.profile, descriptor));
         Ok(())
     }
 
@@ -449,22 +421,22 @@ impl DriverRegistry {
     pub fn profile(&self, id: &str) -> Option<&Arc<dyn AgentProfile>> {
         let mut drivers = self.drivers.iter();
         drivers
-            .find(|driver| driver.descriptor.id == id)
-            .map(|driver| &driver.profile)
+            .find(|(_, driver)| driver.id == id)
+            .map(|(profile, _)| profile)
     }
 
     /// Every driver, in order.
     pub fn descriptors(&self) -> impl Iterator<Item = &DriverDescriptor> {
-        self.drivers.iter().map(|driver| &driver.descriptor)
+        self.drivers.iter().map(|(_, driver)| driver)
     }
 
-    /// Every driver, with its [default folder](Driver::with_default_config_dir) if it's
-    /// known.
-    pub(crate) fn default_config_dirs(
+    /// Every driver and its profile, in order.
+    pub(crate) fn profiles(
         &self,
-    ) -> impl Iterator<Item = (&DriverDescriptor, Option<&str>)> {
-        let drivers = self.drivers.iter();
-        drivers.map(|driver| (&driver.descriptor, driver.default_config_dir.as_deref()))
+    ) -> impl Iterator<Item = (&DriverDescriptor, &Arc<dyn AgentProfile>)> {
+        self.drivers
+            .iter()
+            .map(|(profile, driver)| (driver, profile))
     }
 
     /// The platform that account support is for.

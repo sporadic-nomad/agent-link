@@ -348,11 +348,14 @@ fn removing_an_account_with_a_secret_needs_a_store() {
         // Even if this version doesn't know the field.
         ("driver_fields", json!({ "newer": secret("secret-1") })),
     ] {
-        let engine = Engine::with(|document| {
-            document["instances"][ACCOUNT][place] = saved;
-        });
-        let remove = json!({ "type": "remove_instance", "instance_id": ACCOUNT });
-        assert_eq!(engine.refuse(remove), NO_STORE);
+        // Even if this version doesn't know the driver.
+        for account in [ACCOUNT, "gone_fedcba9876543210"] {
+            let engine = Engine::with(|document| {
+                document["instances"][account][place] = saved.clone();
+            });
+            let remove = json!({ "type": "remove_instance", "instance_id": account });
+            assert_eq!(engine.refuse(remove), NO_STORE, "{account}");
+        }
     }
 }
 

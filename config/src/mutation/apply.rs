@@ -180,7 +180,8 @@ impl<'a> Change<'a> {
         Ok(())
     }
 
-    /// The instance to change, and its driver. An unavailable instance never changes.
+    /// The instance to change, and its driver. An unavailable instance never changes, and
+    /// only [`remove_instance`](Self::remove_instance) works without a driver.
     fn instance(
         &mut self,
         id: &InstanceId,
@@ -271,9 +272,14 @@ impl<'a> Change<'a> {
         Ok(())
     }
 
+    /// An account can be removed even if its driver is unknown. Otherwise, it would always
+    /// count towards the limit, and nobody could delete its secrets.
     fn remove_instance(&mut self, id: &InstanceId) -> Result {
-        let (driver, _) = self.instance(id)?;
-        if id.as_str() == driver.id {
+        let instance = self.settings.instances.get(id);
+        let instance = instance.ok_or(MutationError::NotFound(MissingItem::Instance))?;
+        if id.as_str() == instance.driver_id {
+            // If it's unavailable, it can't be reset either, so that comes first.
+            self.instance(id)?;
             return Err(whole(id, ChangeProblem::BuiltIn));
         }
         self.check_unused(id)

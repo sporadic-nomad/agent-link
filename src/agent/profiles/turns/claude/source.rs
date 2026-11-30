@@ -7,6 +7,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use super::VERSION;
 use super::parser::ClaudeParser;
 use super::wire::{Header, WriterRecord, decode};
+use crate::agent::profiles::claude::DEFAULT_CONFIG_DIR;
 use crate::agent::turns::{
     AttachError, Binding, Claim, DirectoryId, Gap, Launch, MAX_WORKERS, Opened, Options,
     ProviderId, Source, TurnReceiver, Witness,
@@ -428,7 +429,7 @@ fn capture_launch(
         .or_else(|| {
             home.map(PathBuf::from)
                 .filter(|p| p.is_absolute())
-                .map(|p| p.join(".claude"))
+                .map(|p| p.join(DEFAULT_CONFIG_DIR))
         })
         .ok_or_else(invalid)?;
     let mut claim = Claim::new(initial.clone(), &cwd, &root)?;

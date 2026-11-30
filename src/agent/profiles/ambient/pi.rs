@@ -38,6 +38,7 @@ use serde::Deserialize;
 
 use super::json::{Blocks, Json, Obj, decode};
 use super::{Budget, Heads, append};
+use crate::agent::profiles::pi::DEFAULT_CONFIG_DIR;
 use crate::agent::turns::TurnReply;
 use crate::agent::turns::ambient::paths::{anchored, project_path, same_dir, written};
 use crate::agent::turns::ambient::{
@@ -81,7 +82,11 @@ fn sessions_dir(
     }
     let agent = match set(agent_over) {
         Some(dir) => expand_tilde(dir, home.as_deref()),
-        None => home?.join(".pi").join("agent"),
+        None => {
+            let mut dir = home?;
+            dir.extend(DEFAULT_CONFIG_DIR.split('/'));
+            dir
+        }
     };
     Some(agent.join("sessions").join(pi_dir_name(project)))
 }

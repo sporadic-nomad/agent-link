@@ -939,6 +939,17 @@ pub trait AgentProfile: Send + Sync {
         None
     }
 
+    /// The config folder that the CLI uses if
+    /// [`config_dir_env`](Self::config_dir_env) isn't set, as a path in the home folder.
+    /// Its parts are separated by `/` on every platform, such as `.agent/config`. `None`
+    /// means that it isn't known. Default: none.
+    ///
+    /// A host that offers other config folders can use this to keep them apart from the
+    /// default one. **Startup files can still set the variable.**
+    fn default_config_dir(&self) -> Option<&'static str> {
+        None
+    }
+
     /// Variables that hold a key, token or other credential the CLI can sign in with,
     /// including cloud providers' own. Some name a file that holds one. No name is in two
     /// of the three lists, or is [`config_dir_env`](Self::config_dir_env). Default: empty.

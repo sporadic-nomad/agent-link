@@ -46,6 +46,7 @@ use serde::Deserialize;
 
 use super::json::{Blocks, Json, Obj, decode};
 use super::{Budget, append, dashed, plain_name, small_file};
+use crate::agent::profiles::claude::DEFAULT_CONFIG_DIR;
 use crate::agent::turns::TurnReply;
 use crate::agent::turns::ambient::paths::{anchored, config_root, project_path, same_dir};
 use crate::agent::turns::ambient::{
@@ -63,7 +64,7 @@ pub(in crate::agent) struct ClaudeAmbient;
 
 impl AmbientSource for ClaudeAmbient {
     fn locate(&self, ctx: &AmbientContext) -> Result<PathBuf, AmbientUnavailable> {
-        let root = config_root(ctx.var("CLAUDE_CONFIG_DIR"), ctx.home(), ".claude")
+        let root = config_root(ctx.var("CLAUDE_CONFIG_DIR"), ctx.home(), DEFAULT_CONFIG_DIR)
             .ok_or(AmbientUnavailable::NoConfigRoot)?;
         let root = anchored(root, &ctx.cwd);
         let project = project_path(&ctx.cwd);

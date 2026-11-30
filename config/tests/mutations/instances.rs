@@ -1,9 +1,12 @@
 //! Roles, turning instances on and off, removing and resetting them, their simple
 //! settings, and models.
 
-use agent_link_config::{DriverProblem, MAX_VALUE_BYTES};
+use agent_link_config::{DriverProblem, MAX_INSTANCES, MAX_VALUE_BYTES};
 
 use super::*;
+
+/// An account whose driver isn't registered.
+const UNAVAILABLE_ACCOUNT: &str = "gone_fedcba9876543210";
 
 fn assign(role_id: &str, instance: impl Into<Value>) -> Value {
     json!({ "type": "assign_role", "role_id": role_id, "instance_id": instance.into() })
@@ -231,10 +234,13 @@ fn a_reset_clears_everything_except_roles() {
 #[test]
 fn an_unavailable_instance_can_never_change() {
     let engine = Engine::new();
-    for instance in ["gone", "gone_fedcba9876543210"] {
+    for instance in ["gone", UNAVAILABLE_ACCOUNT] {
         for (mut form, _) in forms() {
             let is_role = form["type"] == "assign_role";
-            if is_role || form.get("instance_id").is_none() {
+            // The next test covers this.
+            let removes_account =
+                form["type"] == "remove_instance" && instance == UNAVAILABLE_ACCOUNT;
+            if is_role || removes_account || form.get("instance_id").is_none() {
                 continue;
             }
             form["instance_id"] = json!(instance);
@@ -243,6 +249,54 @@ fn an_unavailable_instance_can_never_change() {
             assert_eq!(error, unavailable, "{form}");
         }
     }
+}
+
+#[test]
+fn an_unavailable_account_can_be_removed_once_no_role_uses_it() {
+    let engine = Engine::with(|saved| {
+        saved["roles"] = json!({
+            "editor": UNAVAILABLE_ACCOUNT, "old_role": UNAVAILABLE_ACCOUNT,
+            "unknown_role": "pi",
+        });
+    });
+    let own = engine.account_folder(UNAVAILABLE_ACCOUNT);
+    std::fs::create_dir(&own).unwrap();
+    let error = engine.refuse(remove(UNAVAILABLE_ACCOUNT));
+    let users = in_use(&["reviewer", "editor"]);
+    assert_eq!(error, whole(UNAVAILABLE_ACCOUNT, users));
+    engine.change(unassign("editor"));
+
+    let before = tree(&engine.folder);
+    // This also checks that its driver's built-in instance stays the same.
+    let outcome = engine.change(remove(UNAVAILABLE_ACCOUNT));
+    assert_eq!(outcome.kept_folders, [engine.path("gone account"), own]);
+    assert!(engine.instance(UNAVAILABLE_ACCOUNT).is_null());
+    assert_eq!(engine.row().1["roles"], json!({ "unknown_role": "pi" }));
+    assert_eq!(tree(&engine.folder), before);
+
+    // A built-in instance can't be reset either, so this is the reason.
+    let error = engine.refuse(remove("gone"));
+    assert_eq!(error, whole("gone", ChangeProblem::Unavailable));
+}
+
+#[test]
+fn removing_an_unavailable_account_makes_room_for_a_new_one() {
+    let engine = Engine::with(|saved| {
+        let instances = saved["instances"].as_object_mut().unwrap();
+        for n in instances.len()..MAX_INSTANCES {
+            let mut account = new_instance("gone");
+            account["config_dir"] = json!(std::env::temp_dir().join(n.to_string()));
+            instances.insert(format!("gone_{n:016x}"), account);
+        }
+    });
+    let too_many = InvalidSettings {
+        place: SettingsPlace::Document,
+        problem: SettingsProblem::TooMany,
+    };
+    let error = engine.refuse(create("Second"));
+    assert_eq!(error, MutationError::Invalid(too_many));
+    engine.change(remove(UNAVAILABLE_ACCOUNT));
+    engine.change(create("Second"));
 }
 
 // Simple settings

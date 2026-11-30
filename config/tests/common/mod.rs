@@ -35,6 +35,7 @@ pub struct TestProfile {
     /// What the profile records about its tests.
     pub compatibility: &'static [Evidence],
     pub config_dir: Option<&'static str>,
+    pub default_config_dir: Option<&'static str>,
     pub keys: &'static [&'static str],
     pub routing: &'static [&'static str],
     pub login_storage: &'static [&'static str],
@@ -139,6 +140,10 @@ impl AgentProfile for TestProfile {
 
     fn config_dir_env(&self) -> Option<&'static str> {
         self.config_dir
+    }
+
+    fn default_config_dir(&self) -> Option<&'static str> {
+        self.default_config_dir
     }
 
     fn api_key_env(&self) -> &'static [&'static str] {

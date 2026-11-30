@@ -39,6 +39,7 @@ fn a_three_method_host_profile_has_no_facts_and_accepts_every_input() {
     assert_eq!(host.display_name(), host.id());
     assert_eq!(host.homepage(), None);
     assert_eq!(host.config_dir_env(), None);
+    assert_eq!(host.default_config_dir(), None);
     assert!(host.api_key_env().is_empty());
     assert!(host.routing_env().is_empty());
     assert!(host.login_storage_env().is_empty());
@@ -85,6 +86,23 @@ fn builtins_name_themselves_their_homepage_and_config_folder_variable() {
         assert_eq!(p.config_dir_env(), config_dir, "{id}");
         // Nothing has been tested yet, so no built-in claims separate logins.
         assert_eq!(p.separation_evidence(), [], "{id}");
+    }
+}
+
+#[test]
+fn builtins_give_their_default_config_folder_only_if_it_is_known() {
+    for (id, folder) in [
+        ("claude", Some(".claude")),
+        ("codex", Some(".codex")),
+        ("pi", Some(".pi/agent")),
+        ("opencode", None),
+        ("cursor", None),
+        ("antigravity", None),
+    ] {
+        let p = profile(id);
+        assert_eq!(p.default_config_dir(), folder, "{id}");
+        // Without the variable, there's no other folder to keep apart.
+        assert!(folder.is_none() || p.config_dir_env().is_some(), "{id}");
     }
 }
 

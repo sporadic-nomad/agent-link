@@ -72,8 +72,8 @@ impl AgentInstanceConfig {
         }
     }
 
-    /// Its driver. **Without one, the instance is unavailable**: keep its settings, but
-    /// never change or launch it.
+    /// Its driver. **Without one, the instance is unavailable**: keep its settings, and
+    /// never change or launch it. An extra account can still be removed.
     pub fn driver<'a>(&self, drivers: &'a DriverRegistry) -> Option<&'a DriverDescriptor> {
         drivers.get(&self.driver_id)
     }

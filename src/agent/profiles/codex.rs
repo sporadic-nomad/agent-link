@@ -46,6 +46,9 @@ const UNATTENDED_ARGS: &[&str] = &["--dangerously-bypass-approvals-and-sandbox"]
 /// need this. A server that another Codex launch started still updates itself.
 const NO_UPDATE_CHECK: &[&str] = &["-c", "check_for_update_on_startup=false"];
 
+/// [`AgentProfile::default_config_dir`], which the transcript code uses too.
+pub(in crate::agent) const DEFAULT_CONFIG_DIR: &str = ".codex";
+
 // Sources for the lists below are in docs/permissions-and-probes.md ("Profile facts").
 const API_KEY_ENV: &[&str] = with_aws_keys![
     "OPENAI_API_KEY",
@@ -695,6 +698,10 @@ impl AgentProfile for CodexProfile {
 
     fn config_dir_env(&self) -> Option<&'static str> {
         Some("CODEX_HOME")
+    }
+
+    fn default_config_dir(&self) -> Option<&'static str> {
+        Some(DEFAULT_CONFIG_DIR)
     }
 
     fn api_key_env(&self) -> &'static [&'static str] {

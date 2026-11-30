@@ -30,6 +30,7 @@ use serde::Deserialize;
 
 use super::json::{Json, Obj, decode};
 use super::{Budget, Heads};
+use crate::agent::profiles::codex::DEFAULT_CONFIG_DIR;
 use crate::agent::turns::TurnReply;
 use crate::agent::turns::ambient::paths::{anchored, config_root, same_dir, written};
 use crate::agent::turns::ambient::{
@@ -124,7 +125,7 @@ impl CodexAmbient {
         ctx: &AmbientContext,
         now: SystemTime,
     ) -> Result<PathBuf, AmbientUnavailable> {
-        let root = config_root(ctx.var("CODEX_HOME"), ctx.home(), ".codex")
+        let root = config_root(ctx.var("CODEX_HOME"), ctx.home(), DEFAULT_CONFIG_DIR)
             .ok_or(AmbientUnavailable::NoConfigRoot)?;
         let sessions = anchored(root, &ctx.cwd).join("sessions");
         let since = ctx.launched_at.unwrap_or(UNIX_EPOCH);

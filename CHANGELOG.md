@@ -197,6 +197,11 @@ format. Versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   off, so changes that write or remove a secret fail. **It can't be published until an
   `agent-link` release has the APIs it uses.**
   [Guide](docs/workspace-crates.md#agent-link-config-config)
+- `AgentProfile::default_config_dir` gives the config folder that the CLI uses if
+  `config_dir_env` isn't set, as a path in the home folder. Claude, Codex and Pi have one,
+  and their transcript code now uses the same values, so it still reads the same folders.
+  For the other built-ins, it isn't known. By default, it's `None`, so existing profiles
+  still build. [Profile facts](docs/permissions-and-probes.md#profile-facts)
 - `AgentProfile::efforts` lists the efforts that a profile's launches accept. The built-ins
   check launches against the same lists, and still accept the same efforts. By default, it's
   empty, so existing profiles still build. **An empty list doesn't mean that every effort is

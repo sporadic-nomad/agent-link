@@ -85,7 +85,8 @@ pub enum SettingsMutation {
         /// Its color.
         accent_color: Option<String>,
     },
-    /// Removes an extra account that no role uses. **Its folder and login stay.**
+    /// Removes an extra account that no role uses. **Its folder and login stay.** This is
+    /// the only change that also works if this version doesn't know its driver.
     RemoveInstance {
         /// The account.
         instance_id: InstanceId,
@@ -283,8 +284,8 @@ pub struct MutationContext {
 
 impl MutationContext {
     /// Sets the user's home folder, and finds the config folder that each driver uses if
-    /// none is chosen. That's the one in the driver's variable, or
-    /// [its usual one](crate::Driver::with_default_config_dir).
+    /// none is chosen. That's the one in the driver's variable, or its profile's
+    /// [default](agent_link::agent::AgentProfile::default_config_dir).
     ///
     /// `home` must be an absolute path in UTF-8. Without it, no config folder can be
     /// chosen. `env` reads the environment that agents inherit, such as with
@@ -296,7 +297,7 @@ impl MutationContext {
         env: impl Fn(&str) -> Option<OsString>,
     ) -> Self {
         let home = home.filter(|home| home.is_absolute() && home.to_str().is_some());
-        let folders = drivers.default_config_dirs().filter_map(|(driver, usual)| {
+        let folders = drivers.profiles().filter_map(|(driver, profile)| {
             let inherited = env(driver.config_dir_env.as_deref()?);
             let inherited = inherited.filter(|folder| !folder.is_empty());
             let folder = match (&inherited, &home) {
@@ -307,7 +308,11 @@ impl MutationContext {
                     None => PathBuf::from(inherited),
                 },
                 (Some(inherited), None) => PathBuf::from(inherited),
-                (None, home) => home.as_ref()?.join(usual?),
+                (None, home) => {
+                    let mut folder = home.clone()?;
+                    folder.extend(profile.default_config_dir()?.split('/'));
+                    folder
+                }
             };
             // A relative one depends on the launch's working folder.
             folder.is_absolute().then(|| (driver.id.clone(), folder))
@@ -465,7 +470,7 @@ pub enum MissingItem {
 #[non_exhaustive]
 pub enum ChangeProblem {
     /// This version doesn't know the instance's driver. Its settings are kept, but they
-    /// can't change, and roles can't use it.
+    /// can't change, and roles can't use it. An extra account can still be removed.
     #[error("this version doesn't know its agent")]
     Unavailable,
     /// A role can't use an instance that's off.

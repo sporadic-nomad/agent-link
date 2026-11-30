@@ -83,8 +83,8 @@ does not share the daemon mutation IPC. Supervisor builds require a C compiler f
 - Cursor's built-in profile is work in progress. Authenticated `--force` startup/composer
   validation is follow-up work before removing that label, not a publication gate.
 - In `agent-link-config`, anything that a profile knows comes from the profile.
-  `Driver::builtin` adds only what it can't say: form fields, Cursor's untested mark, no
-  terminal model for OpenCode, and default config folders. Efforts come from `AgentProfile::efforts`, which the
+  `Driver::builtin` adds only what it can't say: form fields, Cursor's untested mark, and
+  no terminal model for OpenCode. Efforts come from `AgentProfile::efforts`, which the
   built-ins' launch checks also use. Never copy them. Errors must never repeat a host's
   labels, paths, values or invalid IDs, and `Debug` output must hide saved values.
 - `agent-link-config` locks saved settings that break any rule in `config/src/check.rs`,

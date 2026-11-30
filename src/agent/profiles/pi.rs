@@ -55,6 +55,9 @@ const VALUE_OPTIONS: &[&str] = &[
     "--theme",
 ];
 
+/// [`AgentProfile::default_config_dir`], which the transcript code uses too.
+pub(in crate::agent) const DEFAULT_CONFIG_DIR: &str = ".pi/agent";
+
 // Sources for the lists below are in docs/permissions-and-probes.md ("Profile facts").
 const API_KEY_ENV: &[&str] = with_aws_keys![
     "ANTHROPIC_API_KEY",
@@ -470,6 +473,10 @@ impl AgentProfile for PiProfile {
 
     fn config_dir_env(&self) -> Option<&'static str> {
         Some("PI_CODING_AGENT_DIR")
+    }
+
+    fn default_config_dir(&self) -> Option<&'static str> {
+        Some(DEFAULT_CONFIG_DIR)
     }
 
     fn api_key_env(&self) -> &'static [&'static str] {

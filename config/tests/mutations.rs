@@ -57,6 +57,7 @@ fn role(id: &str) -> RoleId {
 fn robot() -> TestProfile {
     TestProfile {
         config_dir: Some("ROBOT_HOME"),
+        default_config_dir: Some(".robot"),
         login_storage: &["ROBOT_LOGIN"],
         refused: &["ROBOT_ACCESS"],
         listed_efforts: &["brisk", "deep"],
@@ -73,7 +74,6 @@ fn robot_driver() -> Driver {
     ];
     robot()
         .driver()
-        .with_default_config_dir(".robot")
         .with_field(FieldDescriptor::select(
             "region",
             "Region",
