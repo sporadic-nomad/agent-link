@@ -92,16 +92,6 @@ pub fn login_shells() -> Vec<Shell> {
     shells
 }
 
-/// Whether `/bin/sh` is Bash. Other shells read neither `SHELLOPTS` nor exported functions.
-pub fn sh_is_bash() -> bool {
-    let output = std::process::Command::new("/bin/sh")
-        .args(["-c", "echo $BASH_VERSION"])
-        .env_remove("BASH_VERSION")
-        .output()
-        .expect("run /bin/sh");
-    !output.stdout.trim_ascii().is_empty()
-}
-
 /// Waits until `path` exists.
 pub fn wait_for(path: &Path) {
     let deadline = deadline();
@@ -156,6 +146,26 @@ impl Home {
             other => panic!("no startup file known for {other}"),
         };
         std::fs::write(file, script).expect("write startup file");
+    }
+
+    /// More lines than the 500 that Bash keeps by default.
+    pub const HISTORY_LINES: usize = 2000;
+
+    /// A new history file of that length.
+    pub fn long_history(&self) -> PathBuf {
+        let file = self.path("history");
+        let text: String = (0..Self::HISTORY_LINES)
+            .map(|i| format!("echo {i}\n"))
+            .collect();
+        std::fs::write(&file, text).expect("write history");
+        file
+    }
+
+    /// Startup lines for Bash and Zsh that export `HISTFILE`. They set its size too, but
+    /// don't export that, so only this shell keeps the whole file.
+    pub fn keep_history(&self, shell: &Shell, history: &Path) -> String {
+        let file = shell.export("HISTFILE", history.to_str().expect("UTF-8"));
+        format!("HISTSIZE=100000\nHISTFILESIZE=100000\n{file}")
     }
 
     /// Only this home and a system `PATH`.

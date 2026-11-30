@@ -298,7 +298,9 @@ script, which prints the result between random markers. All other output is igno
 none is ever returned, logged or included in an error. `PATH` values go through temporary
 environment variables, which the script removes, and never through arguments. Inherited
 shell functions and options, such as a function called `test` or `SHELLOPTS=xtrace`, can
-make a lookup fail, but not change the answer. The script turns off `xtrace` and
+make a lookup fail, but not change the answer. `SHELLOPTS` is never passed to `/bin/sh`, or
+to the login shell unless the caller sets it. **If it includes `history`, the next Bash can
+cut the user's history file down as it starts.** The script turns off `xtrace` and
 `allexport`, and removes functions that could replace its commands. Rust then searches the returned `PATH` again and must find the same
 thing, including when nothing is found. That `PATH` must also include the caller's `PATH`
 and prefixes. If the caller set neither, Rust has nothing to compare it with. **This isn't
@@ -384,39 +386,60 @@ name. It never includes a value.
 | --- | --- |
 | `Invalid` | With a login shell, a name that isn't only ASCII letters, digits and `_`, or that starts with a digit. Otherwise, a name that is empty or contains `=` or NUL |
 | `Duplicate` | A `FinalEnv` lists a name twice, or lists `PATH` |
-| `CannotSet` | With a login shell, setting a name that a shell manages, such as `UID`, `PPID`, `RANDOM`, `SECONDS`, `LINENO`, `OPTIND` or `SHLVL` |
+| `CannotSet` | With a login shell, setting a name that a shell manages, such as `UID`, `PPID`, `RANDOM`, `SECONDS`, `LINENO`, `OPTIND`, `SHLVL` or `IFS` |
 | `CannotRemove` | With a login shell, removing a name that is read-only in a shell, can't be unset, or is set again |
 
 The last two lists cover every shell that could be `/bin/sh`, not only this computer's. A
-few names are there because setting them does something else. For example, when Bash sets
-`HISTFILESIZE`, it immediately cuts the user's history file down to that size. Before
+few names are there because setting them does something else. When Bash sets
+`HISTFILESIZE`, it immediately cuts the user's history file down to that size. Some `IFS`
+values make Bash 3.2 split the program's arguments, and no shell uses an inherited `IFS`.
+Zsh can print the values of `REPORTMEMORY` and `REPORTTIME`. Names that only Zsh or ksh
+manages, such as `GID` and `USERNAME`, are refused on every platform too. Before
 saving a name, check it with `final_env::check_name`. It gives the same answer on every
 platform.
 
-**How it works.** The login shell uses `exec` to run one fixed `/bin/sh` script, and the
-script uses `exec` to start the program. The process ID, group, session and cleanup don't
-change. Values go through temporary environment variables with random names. **They are
-never in arguments, which other processes can see, or in error output, even if
-`SHELLOPTS=xtrace` is inherited.** The script removes the temporary variables. Exported
-functions can't change the result. If a startup file loses a value, or the shell changes
-one, the program doesn't start, and the error names the variable. Each value added about
-0.7 ms on an Apple silicon Mac. **This isn't protection against a hostile login shell or startup file.** On
-Windows, or without a login shell, the same final values are set directly.
+**How it works.** The login shell uses `exec` to run one fixed `/bin/sh` script through
+`env`, and the script uses `exec` to start the program. The process ID, group, session,
+cleanup and arguments don't change. Values go through temporary environment variables with
+random names. **They are never in arguments, which other processes can see. The script
+never prints them, and an inherited `SHELLOPTS=xtrace` can't show them.** The script
+removes the temporary variables. Exported functions can't change the result. If a startup
+file loses a value, or the shell changes one, the program doesn't start, and the error
+names the variable. Each value added about 0.7 ms on an Apple silicon Mac. **This isn't
+protection against a hostile login shell or startup file.** On Windows, or without a login
+shell, the same final values are set directly.
+
+**`SHELLOPTS` is never passed on by a login-shell launch.** An inherited one is removed
+before the login shell starts, because with `xtrace`, Bash would print any value that a
+startup file uses. One that a startup file exports is removed before `/bin/sh` starts.
+Otherwise, if it includes `history`, the next Bash can cut the user's `HISTFILE` down to
+500 lines as it starts. An interactive Bash login shell always adds `history` to it.
+`find_program` does the same, unless the caller sets `SHELLOPTS`.
 
 **Limits:**
 
-- `/bin/sh` can change some variables that aren't configured: `PWD`, `OLDPWD`, `SHLVL`, `_`,
-  `IFS` and `OPTIND`. Bash also drops `PS1` and `PS2`, and changes a `POSIXLY_CORRECT` value
-  to `y`. Zsh sets `LOGNAME`, and ksh sets `A__z`. dash drops names that aren't only
-  letters, digits and `_`.
-- **On macOS, `/bin/sh` is protected, so `DYLD_` variables from startup files are lost.**
-  Configured ones reach the program.
-- **An exported `SHELLOPTS`, when Bash is `/bin/sh`:** it loses `xtrace`, because that would
-  show values. It also loses `posix`, unless `POSIXLY_CORRECT` is exported. Bash always
-  turns that on as `sh`, and it would change every Bash that the program starts. Leaving
-  POSIX mode also removes an exported function named `exec`. With `allexport`, an exported
-  `POSIXLY_CORRECT` is lost, unless it's configured. If `history` is also on, Bash exports
-  its own `HISTSIZE` and `HISTFILESIZE`.
+- **`/bin/sh` can replace, add or drop variables that it manages**, unless they're
+  configured. For example:
+  - Most shells change `PWD`, `OLDPWD`, `SHLVL`, `_` or `IFS`.
+  - Bash drops `PS1`, `PS2` and `COMP_WORDBREAKS`, and replaces names such as `BASH`,
+    `BASH_VERSION` and `OPTERR`. It sets an exported `BASH_EXECUTION_STRING` to the script,
+    which has no values in it, and an exported `POSIXLY_CORRECT` to `y`.
+  - Zsh changes names such as `OSTYPE`, `MACHTYPE`, `TTY` and `LOGNAME`. ksh sets `A__z`.
+  - dash and Zsh drop names that aren't only letters, digits and `_`.
+- **Exported functions:** if Bash is `/bin/sh`, it drops any that it can't read, and prints
+  an error with part of the function. This happens when the login shell's Bash is newer.
+  For example, Bash 3.2 can't read a function that uses `;;&`. It happens as Bash starts,
+  so the script can't prevent it.
+- **On macOS, `DYLD_` variables from startup files are lost,** because `env` and `/bin/sh`
+  are protected. Inherited ones are lost too, even with a login shell that isn't protected
+  and would otherwise keep them, such as Homebrew's Bash. **To give a program one, set it in
+  the launch's `EnvPolicy`.** Configured ones reach the program. Without this step, Apple's
+  own login shells lose them.
+- **With Bash as the login shell and a Shift-JIS locale, Bash can misread its own launch
+  line, with or without this step.** Some characters end with a byte that makes Bash miss
+  the closing quote. The launch can then fail or use the wrong arguments, or **Bash can run
+  text from an argument as shell code.** The other login shells and locales that were
+  tested don't do this. Use a UTF-8 locale.
 - Bash 5 doesn't start at all if `POSIXLY_CORRECT` is exported with a function named after
   a special builtin, such as `exec`. The program then doesn't start.
 - A function named `exec` in a Bash login shell can stop the launch. It can't start the
@@ -424,8 +447,12 @@ Windows, or without a login shell, the same final values are set directly.
 - Zsh and ksh treat some names as numbers, such as `COLUMNS` and `TMOUT`. ksh also refuses
   a locale that it can't use. If one of them is `/bin/sh` and would change a value, the
   program doesn't start.
-- A shell can print a configured locale that it can't use as it starts, with or without
-  this step. A login shell with `xtrace` can still print what its own `PS4` asks for.
+- **Startup files can still print values themselves,** with or without this step. One that
+  turns `xtrace` on prints any value that it uses, or that its own `PS4` asks for. A shell
+  can also print a configured locale that it can't use as it starts. All of this comes
+  before the script, and an RPC exit event includes the end of stderr.
+- `RpcSpawnSpec::trace` logs the start of the command. With this step, that's mostly the
+  script, so the program's own arguments may be cut off. It never logs environment values.
 - Startup files can read the temporary variables, as they can read the launch's own values.
   Each value takes up space twice, which counts towards the system's limit.
 - Tested with Bash 3.2, Bash 5.3 and Zsh 5.9 as login shells on macOS, where `/bin/sh` is

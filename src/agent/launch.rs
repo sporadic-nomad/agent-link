@@ -179,8 +179,14 @@ pub(crate) fn login_shell_command<'a>(
 }
 
 /// A line for a login shell's `-c` that uses `exec` to run a fixed `/bin/sh` script. `args`
-/// are the script's `$1` and on. Every word is quoted, because Zsh can expand a plain one
-/// as a global alias.
+/// are the script's `$1` and on. Every argument is quoted, because Zsh can expand a plain
+/// one as a global alias.
+///
+/// `env` keeps an exported `SHELLOPTS` from `/bin/sh`. If it includes `history`, Bash cuts
+/// the user's `HISTFILE` down as it starts, before the script can stop it. An interactive
+/// Bash login shell always adds `history` to it. `env` also starts `/bin/sh` under its own
+/// name, even if Zsh has `ARGV0`. Callers must also remove an inherited `SHELLOPTS` before
+/// the login shell starts, with [`remove_shell_options`].
 #[cfg(unix)]
 pub(crate) fn login_shell_script<'a>(
     shell: &str,
@@ -188,12 +194,28 @@ pub(crate) fn login_shell_script<'a>(
     args: impl IntoIterator<Item = &'a str>,
 ) -> Result<String> {
     let shell = ShellKind::for_unix_shell(Path::new(shell));
-    let mut line = "exec /bin/sh -c".to_owned();
-    for word in [script, "agent-link"].into_iter().chain(args) {
+    let mut line = "exec /usr/bin/env".to_owned();
+    let words = ["-u", SHELL_OPTIONS, "/bin/sh", "-c", script, "agent-link"];
+    for word in words.into_iter().chain(args) {
         line.push(' ');
         line.push_str(&shell.quote_always(word)?);
     }
     Ok(line)
+}
+
+/// Options for every Bash that inherits it.
+#[cfg(unix)]
+const SHELL_OPTIONS: &str = "SHELLOPTS";
+
+/// Removes an inherited `SHELLOPTS` before a login shell starts, unless `policy` sets it.
+/// With `xtrace`, the shell would print values that a startup file uses. Use it for
+/// everything that runs a [`login_shell_script`], so that they all run startup files in the
+/// same way.
+#[cfg(unix)]
+pub(crate) fn remove_shell_options(command: &mut std::process::Command, policy: &EnvPolicy) {
+    if !policy.sets(OsStr::new(SHELL_OPTIONS)) {
+        command.env_remove(SHELL_OPTIONS);
+    }
 }
 
 /// A random value for one script, which nothing else should contain. It isn't a secret.

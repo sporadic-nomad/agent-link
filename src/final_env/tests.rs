@@ -45,6 +45,30 @@ fn the_lists_are_sorted_valid_and_consistent() {
     }
 }
 
+/// A host combines a profile's lists, so a repeated name would stop every launch.
+#[test]
+fn every_built_in_profile_works_with_the_step() {
+    let registry = crate::agent::ProfileRegistry::builtin();
+    let ids = registry.ids();
+    assert!(!ids.is_empty());
+    for id in ids {
+        let profile = registry.get(&id).unwrap();
+        let mut policy = EnvPolicy::default();
+        if let Some(name) = profile.config_dir_env() {
+            policy.set(name, "/accounts/one");
+        }
+        let final_env = FinalEnv::new("/final")
+            .without_inherited(profile.api_key_env())
+            .without_inherited(profile.routing_env())
+            .without_inherited(profile.login_storage_env())
+            .without_inherited(profile.config_dir_env());
+        for shell in [None, Some("/bin/sh")] {
+            let command = final_env.command(shell, &program(), [], &policy);
+            assert!(command.is_ok(), "{id}: {command:?}");
+        }
+    }
+}
+
 /// This is what Windows always does, and so it's tested everywhere.
 #[test]
 fn without_a_login_shell_the_same_values_are_set_directly() {
@@ -190,8 +214,10 @@ mod unix {
             })
             .collect();
         for name in assigned {
-            let known = ["POSIXLY_CORRECT", "LC_ALL", "$1", "SHELLOPTS"];
-            assert!(known.contains(&name), "a working variable: {name}");
+            // The locale variables get their own values back.
+            let locale = ["LC_ALL", "LC_CTYPE", "LANG"].contains(&name);
+            let known = locale || ["POSIXLY_CORRECT", "$1", "SHELLOPTS"].contains(&name);
+            assert!(known, "a working variable: {name}");
         }
     }
 
@@ -229,7 +255,9 @@ mod unix {
 
                 let kind = ShellKind::for_unix_shell(Path::new(shell));
                 let script = kind.quote_always(SCRIPT).unwrap();
-                let start = format!("exec /bin/sh -c {script} 'agent-link' ");
+                let start = format!(
+                    "exec /usr/bin/env '-u' 'SHELLOPTS' '/bin/sh' '-c' {script} 'agent-link' "
+                );
                 let rest = line.strip_prefix(&start).expect("the fixed script");
                 let changes = changes(&command);
                 let mut temporary: Vec<&str> = changes
@@ -241,10 +269,13 @@ mod unix {
                 let [key, listed, path] = temporary[..] else {
                     panic!("{temporary:?}");
                 };
+                // The locale's name shares their random part, and is never set here.
+                let locale = format!("{}_LOCALE", key.rsplit_once('_').unwrap().0);
+                assert_eq!(changes.get(OsStr::new(&locale)), None);
                 let its = kind.quote_always("it's").unwrap();
                 let expected = format!(
                     "'REMOVED' 'GONE' '--' 'KEY' '{key}' 'LISTED' '{listed}' 'PATH' '{path}' \
-                     '--' '/my agents/agent' 'plain' {its}"
+                     '--' '{locale}' '/my agents/agent' 'plain' {its}"
                 );
                 assert_eq!(rest, expected);
                 let get = |name: &str| changes.get(OsStr::new(name)).cloned();
@@ -257,7 +288,8 @@ mod unix {
                 assert_eq!(get("REMOVED"), Some(None));
                 assert_eq!(get("GONE"), Some(None));
                 assert_eq!(get("PATH"), set("/prefix"));
-                assert_eq!(changes.len(), 8, "{changes:?}");
+                assert_eq!(get("SHELLOPTS"), Some(None));
+                assert_eq!(changes.len(), 9, "{changes:?}");
                 for name in [key, listed, path] {
                     assert!(shell_name(OsStr::new(name)).is_ok() && !name.ends_with("PATH"));
                     assert!(!seen.contains(&name.to_owned()), "{name} was used before");
@@ -379,6 +411,17 @@ mod unix {
 
         /// The script, with `/usr/bin/env -0` as its program, and nothing checked first.
         fn script(&self, remove: &[&str], set: &[(&str, &[u8])]) -> Command {
+            let args = ["/usr/bin/env", "-0"].map(String::from);
+            self.script_with(remove, set, &args)
+        }
+
+        /// The script, with any program and arguments.
+        fn script_with(
+            &self,
+            remove: &[&str],
+            set: &[(&str, &[u8])],
+            program: &[String],
+        ) -> Command {
             let mut command = self.command();
             // With nothing else left, "no variables" would look like "didn't start".
             command.env("STARTED", "yes");
@@ -389,7 +432,7 @@ mod unix {
                 command.args([name, temporary.as_str()]);
                 command.env(temporary, OsStr::from_bytes(value));
             }
-            command.args(["--", "/usr/bin/env", "-0"]);
+            command.args(["--", "TEMPORARY_LOCALE"]).args(program);
             command
         }
     }
@@ -578,7 +621,13 @@ mod unix {
     ];
 
     /// Setting these has a side effect instead, which the next tests check.
-    const SIDE_EFFECTS: &[&str] = &["BASH_XTRACEFD", "HISTFILESIZE"];
+    const SIDE_EFFECTS: &[&str] = &[
+        "BASH_XTRACEFD",
+        "HISTFILESIZE",
+        "IFS",
+        "REPORTMEMORY",
+        "REPORTTIME",
+    ];
 
     /// What one shell does with every name that is special in any of them.
     #[derive(Default)]
@@ -693,6 +742,268 @@ mod unix {
             assert!(closed, "BASH_XTRACEFD is no longer needed");
         } else {
             eprintln!("not checked: only older versions of Bash are installed");
+        }
+    }
+
+    /// Why `IFS` is listed: Bash 3.2 splits arguments by some values. Shells ignore an
+    /// inherited one, and removing it is safe.
+    #[test]
+    fn ifs_would_split_arguments_and_is_never_inherited() {
+        let program = ["/usr/bin/env", "-0", "A=don't stop' --extra", "B=b"].map(String::from);
+        let mut split = false;
+        for sh in shells() {
+            let mut command = sh.script_with(&[], &[("IFS", b"'")], &program);
+            let got = run(&mut command);
+            split |=
+                got.is_none_or(|vars| vars.get("A").is_none_or(|a| a != b"don't stop' --extra"));
+
+            let mut command = sh.script_with(&["IFS"], &[("KEY", b"final")], &program);
+            let got = run(command.env("IFS", "'")).expect(sh.path);
+            assert_eq!(got["A"], b"don't stop' --extra", "{}", sh.path);
+            assert_eq!(got["B"], b"b", "{}", sh.path);
+
+            let mut command = sh.command();
+            command
+                .args(["-c", "x=a:b; set -- $x; echo $#"])
+                .env("IFS", ":");
+            let inherited = output(&mut command).stdout.bytes;
+            assert_eq!(inherited, b"1\n", "{} uses an inherited IFS", sh.path);
+        }
+        let has_bash_3 = bashes().any(|sh| !own_variables(&sh).iter().any(|n| n == "BASHOPTS"));
+        if has_bash_3 {
+            assert!(split, "IFS is no longer needed in the list");
+        } else {
+            eprintln!("not checked: Bash 3 isn't installed");
+        }
+    }
+
+    /// Why `REPORTMEMORY` and `REPORTTIME` are listed: Zsh prints values that it can't read
+    /// as numbers, after the script has stopped hiding errors. Removing them is safe.
+    #[test]
+    fn zsh_would_print_report_values() {
+        for sh in shells() {
+            for name in ["REPORTMEMORY", "REPORTTIME"] {
+                for value in ["/s3cret", "1 s3cret"] {
+                    let printed = output(&mut sh.script(&[], &[(name, value.as_bytes())]));
+                    let shown = stderr(&printed).contains("s3cret");
+                    assert_eq!(shown, sh.kind == "zsh", "{} {name}={value}", sh.path);
+                }
+                let mut command = sh.script(&[name], &[("KEY", b"final")]);
+                let removed = output(command.env(name, "1000000"));
+                let got = vars(&removed).expect(sh.path);
+                assert!(!got.contains_key(name), "{} {name}", sh.path);
+            }
+        }
+    }
+
+    /// Text that Bash joins, splits or changes in some locales when it expands `"$@"`: each
+    /// letter alone, before another one, and before an ASCII letter. `env` sets each
+    /// argument as a variable, so a joined or changed one shows up there.
+    #[test]
+    fn every_argument_is_kept_in_every_shell_and_locale() {
+        let letters = ['\u{a1}'..='\u{17f}', '\u{800}'..='\u{13ff}', 'ぁ'..='ヺ']
+            .into_iter()
+            .chain(['一'..='凿', '가'..='꿿'])
+            .flatten();
+        let letters: Vec<char> = letters.collect();
+        let mut texts = ["", "これはテストです", "--resume=id", "it's \"q\" $HOME *"]
+            .map(String::from)
+            .to_vec();
+        texts.extend(
+            letters
+                .iter()
+                .flat_map(|c| [format!("{c}"), format!("{c}x")]),
+        );
+        texts.extend(
+            letters
+                .windows(2)
+                .map(|pair| format!("{}{}", pair[0], pair[1])),
+        );
+        let chunks: Vec<Vec<String>> = texts
+            .chunks(3000)
+            .map(|chunk| {
+                let args = chunk.iter().enumerate();
+                let start = ["/usr/bin/env", "-0"].map(String::from);
+                start
+                    .into_iter()
+                    .chain(args.map(|(i, text)| format!("A{i}={text}")))
+                    .collect()
+            })
+            .collect();
+        in_every_shell(|sh| {
+            for locale in [
+                "C",
+                "en_US.UTF-8",
+                "ja_JP.SJIS",
+                "ja_JP.eucJP",
+                "zh_TW.Big5",
+                "zh_CN.GB18030",
+                "ko_KR.eucKR",
+            ] {
+                for (name, configured) in [("LC_ALL", true), ("LC_CTYPE", false), ("LANG", false)] {
+                    for program in &chunks {
+                        let what = format!("{} {name}={locale}", sh.path);
+                        let set = [(name, locale.as_bytes())];
+                        let set = if configured { &set[..] } else { &[] };
+                        let mut command = sh.script_with(&[], set, program);
+                        if !configured {
+                            command.env(name, locale);
+                        }
+                        let output = output(&mut command);
+                        let got =
+                            vars(&output).unwrap_or_else(|| panic!("{what}: {}", stderr(&output)));
+                        for arg in &program[2..] {
+                            let (arg, text) = arg.split_once('=').unwrap();
+                            let kept = got.get(arg).map(Vec::as_slice);
+                            assert_eq!(kept, Some(text.as_bytes()), "{what} {arg}");
+                        }
+                        let is_arg = |name: &String| {
+                            let number = name.strip_prefix('A');
+                            number.is_some_and(|number| number.parse::<usize>().is_ok())
+                        };
+                        let count = got.keys().filter(|name| is_arg(name)).count();
+                        assert_eq!(count, program.len() - 2, "{what}");
+                    }
+                }
+            }
+        });
+    }
+
+    /// Only the variable that decides the locale changes, and only while `"$@"` is expanded.
+    #[test]
+    fn the_locale_variables_are_never_changed_or_printed() {
+        const NAMES: [&str; 3] = ["LC_ALL", "LC_CTYPE", "LANG"];
+        let values = [
+            None,
+            Some(""),
+            Some("C"),
+            Some("ja_JP.SJIS"),
+            Some("/s3cret"),
+        ];
+        let mut states = Vec::new();
+        for all in values {
+            for ctype in values {
+                states.extend(values.map(|lang| [all, ctype, lang]));
+            }
+        }
+        in_every_shell(|sh| {
+            for state in &states {
+                for configured in [false, true] {
+                    for options in ["", "allexport"] {
+                        let state: Vec<(&str, &str)> = NAMES
+                            .into_iter()
+                            .zip(*state)
+                            .filter_map(|(name, value)| Some((name, value?)))
+                            .collect();
+                        let what = format!("{} {state:?} {configured} {options}", sh.path);
+                        let set: Vec<(&str, &[u8])> =
+                            state.iter().map(|(n, v)| (*n, v.as_bytes())).collect();
+                        let mut command = sh.script(&[], if configured { &set } else { &[] });
+                        if !configured {
+                            command.envs(state.iter().copied());
+                        }
+                        if !options.is_empty() {
+                            command.env("SHELLOPTS", options);
+                        }
+                        let printed = output(&mut command);
+                        let unusable = state.iter().any(|(_, value)| value.contains("s3cret"));
+                        // A shell can print an inherited one as it starts, before the script.
+                        assert!(
+                            !configured || !stderr(&printed).contains("s3cret"),
+                            "{what}: {}",
+                            stderr(&printed)
+                        );
+                        let Some(got) = vars(&printed) else {
+                            // ksh refuses to set some locales, which stops the launch.
+                            let refused = sh.kind == "ksh" && configured && unusable;
+                            assert!(refused, "{what}: {}", stderr(&printed));
+                            continue;
+                        };
+                        if sh.kind == "ksh" && unusable {
+                            continue;
+                        }
+                        let kept: Vec<(&str, &str)> = NAMES
+                            .into_iter()
+                            .filter_map(|n| Some((n, std::str::from_utf8(got.get(n)?).unwrap())))
+                            .collect();
+                        assert_eq!(kept, state, "{what}");
+                        let left = got.keys().find(|name| name.starts_with("TEMPORARY"));
+                        assert_eq!(left, None, "{what}");
+                    }
+                }
+            }
+        });
+    }
+
+    /// If a shell can't use a new locale, it can keep the one that it had, which can change
+    /// arguments. It still mustn't print the new one.
+    #[test]
+    fn an_unusable_locale_after_a_usable_one_changes_no_argument() {
+        let texts = ["これはテストです", "--resume=id", "\u{80f}x", "end"];
+        let start = ["/usr/bin/env", "-0"].map(String::from);
+        let args = texts
+            .iter()
+            .enumerate()
+            .map(|(i, text)| format!("A{i}={text}"));
+        let program: Vec<String> = start.into_iter().chain(args).collect();
+        for sh in shells() {
+            for locale in ["ja_JP.SJIS", "ja_JP.eucJP"] {
+                for inherited in ["LC_ALL", "LC_CTYPE", "LANG"] {
+                    for configured in ["LC_ALL", "LC_CTYPE", "LANG"] {
+                        for options in ["", "allexport"] {
+                            let what = format!("{} {inherited}={locale} {configured}", sh.path);
+                            let set: [(&str, &[u8]); 1] = [(configured, b"/s3cret")];
+                            let mut command = sh.script_with(&[], &set, &program);
+                            command.env(inherited, locale);
+                            if !options.is_empty() {
+                                command.env("SHELLOPTS", options);
+                            }
+                            let output = output(&mut command);
+                            assert!(!stderr(&output).contains("s3cret"), "{what}");
+                            let Some(got) = vars(&output) else {
+                                assert_eq!(sh.kind, "ksh", "{what}: {}", stderr(&output));
+                                continue;
+                            };
+                            for (i, text) in texts.iter().enumerate() {
+                                let kept = got.get(&format!("A{i}")).map(Vec::as_slice);
+                                assert_eq!(kept, Some(text.as_bytes()), "{what} A{i}");
+                            }
+                            assert_eq!(got[configured], b"/s3cret", "{what}");
+                            let left = got.keys().find(|name| name.starts_with("TEMPORARY"));
+                            assert_eq!(left, None, "{what}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// With `execfail`, Bash doesn't exit if `exec` fails. The script must not go on and
+    /// run the program's first argument instead.
+    #[test]
+    fn a_failed_exec_never_runs_an_argument() {
+        let program = ["/nowhere/agent", "/usr/bin/env", "-0"].map(String::from);
+        for sh in shells() {
+            for locale in ["", "C", "en_US.UTF-8", "ja_JP.SJIS"] {
+                for bash_options in ["", "execfail"] {
+                    let mut command = sh.script_with(&[], &[("KEY", b"final")], &program);
+                    if !locale.is_empty() {
+                        command.env("LANG", locale);
+                    }
+                    if !bash_options.is_empty() {
+                        command.env("BASHOPTS", bash_options);
+                    }
+                    let failed = output(&mut command);
+                    let what = format!("{} {locale:?} {bash_options:?}", sh.path);
+                    assert_eq!(vars(&failed), None, "{what}");
+                    assert!(
+                        matches!(failed.code, Some(126 | 127)),
+                        "{what}: {:?}",
+                        failed.code
+                    );
+                    assert!(stderr(&failed).contains("/nowhere/agent"), "{what}");
+                }
+            }
         }
     }
 

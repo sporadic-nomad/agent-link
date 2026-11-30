@@ -705,8 +705,54 @@ mod unix {
         let args: Vec<&str> = args.lines().collect();
         assert_eq!(args[..3], ["-l", "-i", "-c"], "{args:?}");
         assert_eq!(args.len(), 4, "one line: {args:?}");
-        assert!(args[3].starts_with("exec /bin/sh -c "), "{args:?}");
+        let start = "exec /usr/bin/env '-u' 'SHELLOPTS' '/bin/sh' '-c' ";
+        assert!(args[3].starts_with(start), "{args:?}");
         assert!(!args[3].contains("s3cret"), "{args:?}");
+    }
+
+    /// When `history` is on, Bash cuts `HISTFILE` down to 500 lines as it starts, before
+    /// any script can stop it. An exported `SHELLOPTS` would pass that on to `/bin/sh`.
+    #[cfg(feature = "test-support")]
+    #[test]
+    fn a_lookup_never_cuts_down_a_history_file() {
+        use super::common::startup;
+
+        for shell in startup::installed(&["bash", "zsh"]) {
+            for shell_options in ["xtrace", "history"] {
+                let what = format!("{} {shell_options}", shell.path);
+                let home = startup::Home::new();
+                let history = home.long_history();
+                home.startup(&shell, &home.keep_history(&shell, &history));
+                let mut options = options();
+                let vars = [("SHELLOPTS", shell_options)];
+                options.shell = Some(home.inheriting(&shell, &vars));
+                options.cwd = Some(home.dir().to_path_buf());
+                find_program(&["ls"], &home.env(), &options).expect(&what);
+                let lines = std::fs::read_to_string(&history).unwrap().lines().count();
+                assert_eq!(lines, startup::Home::HISTORY_LINES, "{what}");
+            }
+        }
+    }
+
+    /// Without this, the tests that set `SHELLOPTS` would test nothing.
+    #[test]
+    fn a_callers_own_shell_options_still_reach_the_login_shell() {
+        for shell in posix_shells() {
+            let f = Fixture::new();
+            let (tools, agent) = f.tool("tools", "agent", "ok");
+            let seen = f.path("seen");
+            let file = word(&shell, text(&seen));
+            f.startup(&shell, &format!("/usr/bin/env > {file}"));
+            let mut env = f.env();
+            env.remove.retain(|name| name != "SHELLOPTS");
+            env.set("SHELLOPTS", "xtrace").set("PATH", &tools);
+            let found = find_program(&["agent"], &env, &f.options(&shell)).unwrap();
+            assert_eq!(found.program, agent, "{}", shell.name);
+            let seen = std::fs::read_to_string(&seen).unwrap();
+            let mut options = seen.lines().filter_map(|l| l.strip_prefix("SHELLOPTS="));
+            let options = options.next().expect(shell.name);
+            assert!(options.contains("xtrace"), "{}: {options}", shell.name);
+        }
     }
 
     /// Without a `PATH`, `/bin/sh` makes one up, which can include the working folder.

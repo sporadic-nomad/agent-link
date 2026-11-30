@@ -7,16 +7,18 @@ use std::ffi::{OsStr, OsString};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::Path;
 use std::process::Command;
+use std::time::Instant;
 
 use agent_link::Error;
 use agent_link::env::EnvPolicy;
 use agent_link::final_env::{EnvNameError, FinalEnv, check_name};
+use agent_link::program::{ProgramOptions, find_program};
 use agent_link::rpc::{RpcChild, RpcEvent, RpcSpawn, RpcSpawnSpec, preflight};
 use crossbeam_channel::Receiver;
 
 use super::common::logger;
 use super::common::startup::{
-    Home, Report, SYSTEM_PATH, Shell, installed, login_shells, sh_is_bash, wait_for, write_exec,
+    Home, Report, SYSTEM_PATH, Shell, installed, login_shells, wait_for, write_exec,
 };
 use super::{deadline, next_event};
 
@@ -49,6 +51,13 @@ fn outcome_of(
     child: &RpcChild,
     events: &Receiver<RpcEvent>,
 ) -> Result<Report, String> {
+    let report = started(home, child, events)?;
+    assert_eq!(report.args[1..], ["--process-peer", "--flag", "two words"]);
+    Ok(report)
+}
+
+/// [`outcome_of`] with any arguments.
+fn started(home: &Home, child: &RpcChild, events: &Receiver<RpcEvent>) -> Result<Report, String> {
     loop {
         match next_event(events, "the agent") {
             RpcEvent::Line { line, .. } if line.ends_with("ready") => break,
@@ -66,7 +75,6 @@ fn outcome_of(
     let report = home.report();
     assert_eq!(report.pid, child.pid(), "exec keeps the process ID");
     assert_eq!((report.group, report.session), (report.pid, report.pid));
-    assert_eq!(report.args[1..], ["--process-peer", "--flag", "two words"]);
     Ok(report)
 }
 
@@ -251,7 +259,6 @@ fn names_that_shells_use_keep_their_values() {
         let home = Home::new();
         let mut spec = spec(&home, &shell.path);
         let special = [
-            ("IFS", " /:"),
             ("PS4", "> "),
             ("ENV", "/nowhere"),
             ("BASH_ENV", "/nowhere"),
@@ -265,7 +272,7 @@ fn names_that_shells_use_keep_their_values() {
         let mut script = String::new();
         for (name, value) in special {
             spec.env.set(name, value);
-            if name != "IFS" && name != "POSIXLY_CORRECT" {
+            if name != "POSIXLY_CORRECT" {
                 script += &shell.export(name, "C");
             }
         }
@@ -338,82 +345,295 @@ fn command_line(pid: u32) -> String {
     line.expect("the process is listed").1.trim().to_owned()
 }
 
+/// Stops `pid` while it runs the final step and returns its command line then, or `None` if
+/// it got to the program first. Only the step has the names, without the login shell's line.
+fn stop_in_step(pid: u32) -> Option<String> {
+    let in_step = |line: &str| line.contains("FINAL_KEY") && !line.contains("exec /usr/bin/env");
+    let signal = |signal| {
+        // SAFETY: a plain signal to this test's own child, which hasn't been reaped.
+        assert_eq!(unsafe { libc::kill(pid as libc::pid_t, signal) }, 0);
+    };
+    let deadline = deadline();
+    loop {
+        let output = Command::new("/bin/ps")
+            .args(["-ww", "-o", "command=", "-p", &pid.to_string()])
+            .output()
+            .expect("run ps");
+        let line = String::from_utf8_lossy(&output.stdout);
+        if in_step(&line) {
+            signal(libc::SIGSTOP);
+            let line = command_line(pid);
+            if in_step(&line) {
+                return Some(line);
+            }
+            signal(libc::SIGCONT);
+        }
+        if !line.contains("FINAL_KEY") {
+            return None;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "still in the login shell: {line}"
+        );
+    }
+}
+
 /// Checks every process three times: in the startup file, in the final step, and in the
-/// agent. Only Bash as `/bin/sh` can be stopped inside the step: it expands `PS4` for its
-/// first traced command. The `PS4` here also tries to show the secret.
+/// agent. The `PS4` here also tries to show the secret, but only in `/bin/sh`: Bash sets
+/// `POSIXLY_CORRECT` there, and not as a login shell. Each value takes time, so `extra`
+/// values make it easier to stop the step. Returns whether it was stopped.
+fn check_every_stage(shell: &Shell, inherited: bool, extra: usize) -> bool {
+    let home = Home::new();
+    let (before, go) = (home.path("before"), home.path("go"));
+    let mut script = shell.export("FINAL_KEY", "from the startup file");
+    script += &shell.pause(&before, &go);
+    script += &shell.export("PS4", "+ ${POSIXLY_CORRECT+$FINAL_KEY$FINAL_DIR} ");
+    script += &match (shell.name, inherited) {
+        (_, true) => String::new(),
+        ("bash", false) => "set -x; export SHELLOPTS\n".to_owned(),
+        _ => shell.export("SHELLOPTS", "xtrace"),
+    };
+    home.startup(shell, &script);
+    // All of it: an exit event keeps only the end.
+    let stderr = home.path("stderr");
+    let vars = [("SHELLOPTS", "xtrace")];
+    let vars = if inherited { &vars[..] } else { &[] };
+    let login = home.recording_stderr(shell, vars, &stderr);
+    let mut spec = spec(&home, &login);
+    let secret = format!("{SECRET}-value with spaces");
+    spec.env.set("FINAL_KEY", &secret);
+    for i in 0..extra {
+        spec.env.set(format!("EXTRA_{i}"), SECRET);
+    }
+    spec.launch.env = vec![("FINAL_DIR".into(), format!("/{SECRET}"))];
+    let final_path = format!("/{SECRET}-bin:{SYSTEM_PATH}");
+    let spawn = RpcSpawn::from(spec).with_final_env(FinalEnv::new(&final_path));
+    let (child, events) = RpcChild::spawn(spawn).expect("spawn");
+    let what = format!("{} inherited={inherited}", shell.path);
+
+    wait_for(&before);
+    let line = command_line(child.pid());
+    assert!(line.contains("exec /usr/bin/env "), "{what}: {line}");
+    std::fs::write(&go, "").unwrap();
+    let in_step = stop_in_step(child.pid());
+    if in_step.is_some() {
+        // SAFETY: a plain signal to this test's own child, which hasn't been reaped.
+        assert_eq!(
+            unsafe { libc::kill(child.pid() as libc::pid_t, libc::SIGCONT) },
+            0
+        );
+    }
+    let report = outcome_of(&home, &child, &events).expect("the agent");
+    let line = command_line(child.pid());
+    assert_eq!(line, report.args.join(" "), "{what}");
+    assert_eq!(report.var("FINAL_KEY"), Some(secret.as_str()), "{what}");
+    assert_eq!(report.var("PATH"), Some(final_path.as_str()), "{what}");
+
+    child.close_stdin().unwrap();
+    let exit = next_event(&events, "exit");
+    assert!(matches!(exit, RpcEvent::Exit { .. }), "{exit:?}");
+    let stderr = std::fs::read(&stderr).unwrap();
+    let stderr = String::from_utf8_lossy(&stderr);
+    assert!(!stderr.contains(SECRET), "{what}: {stderr}");
+    // It really was on.
+    let traced = stderr.lines().any(|line| line.starts_with('+'));
+    assert!(traced || shell.name != "bash", "{what}: {stderr}");
+    in_step.is_some()
+}
+
 #[test]
 fn values_never_reach_the_process_list_or_stderr() {
-    let stops_in_step = sh_is_bash();
-    if !stops_in_step {
-        eprintln!("skipped in the final step: /bin/sh isn't Bash, so it can't be stopped there");
-    }
     for shell in login_shells() {
         for inherited in [true, false] {
+            let stopped = [300, 600, 900]
+                .into_iter()
+                .any(|extra| check_every_stage(&shell, inherited, extra));
+            assert!(stopped, "{}: never stopped inside the step", shell.path);
+        }
+    }
+}
+
+/// The variable that tells a test that it's the copy with `SHELLOPTS` in its environment.
+const XTRACE_COPY: &str = "AGENT_LINK_TEST_XTRACE_COPY";
+
+/// Here, the startup file uses the configured value, so an `xtrace` in the login shell
+/// would show it. A policy can't set `SHELLOPTS`, and a test can't change its own
+/// environment safely, so this test runs again in a copy of itself. A lookup must run
+/// startup files in the same way as a launch.
+#[test]
+fn an_inherited_xtrace_never_shows_a_value_that_a_startup_file_uses() {
+    if std::env::var_os(XTRACE_COPY).is_none() {
+        let name = "final_env::an_inherited_xtrace_never_shows_a_value_that_a_startup_file_uses";
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", name, "--nocapture"])
+            .env(XTRACE_COPY, "1")
+            .env("SHELLOPTS", "xtrace")
+            .output()
+            .unwrap();
+        let shown = String::from_utf8_lossy(&output.stdout);
+        let passed = output.status.success() && shown.contains("1 passed");
+        assert!(passed, "{shown}{}", String::from_utf8_lossy(&output.stderr));
+        return;
+    }
+    for shell in login_shells() {
+        let home = Home::new();
+        let seen = home.path("seen");
+        let write_seen = format!("/usr/bin/env > {}\n", shell.word(seen.to_str().unwrap()));
+        let auth = match shell.name {
+            "fish" => "set -gx AUTH \"Bearer $FINAL_KEY\"\n",
+            _ => "export AUTH=\"Bearer $FINAL_KEY\"\n",
+        };
+        home.startup(&shell, &format!("{write_seen}{auth}"));
+        let shellopts_seen = || {
+            let text = std::fs::read_to_string(&seen).unwrap();
+            std::fs::remove_file(&seen).unwrap();
+            text.lines().any(|line| line.starts_with("SHELLOPTS="))
+        };
+        let mut spec = spec(&home, &shell.path);
+        spec.env.inherit = true;
+        for name in ["ZDOTDIR", "XDG_CONFIG_HOME", "ENV", "BASH_ENV"] {
+            spec.env.remove(name);
+        }
+        spec.env.set("FINAL_KEY", SECRET);
+        let run_and_exit = |spawn: RpcSpawn| {
+            let (child, events) = RpcChild::spawn(spawn).expect("spawn");
+            let report = outcome_of(&home, &child, &events).expect("the agent");
+            child.close_stdin().unwrap();
+            match next_event(&events, "exit") {
+                RpcEvent::Exit { stderr_tail, .. } => (report, stderr_tail),
+                other => panic!("{other:?}"),
+            }
+        };
+        // Without the step, it's passed on as before, and Bash shows the value.
+        let (before, stderr) = run_and_exit(spec.clone().into());
+        assert!(shellopts_seen(), "{}", shell.path);
+        assert!(before.var("SHELLOPTS").is_some(), "{}", shell.path);
+        let shown = stderr.contains(SECRET);
+        assert_eq!(shown, shell.name == "bash", "{}: {stderr}", shell.path);
+
+        let (after, stderr) = run_and_exit(with_final(spec.clone()));
+        assert!(!shellopts_seen(), "{}", shell.path);
+        assert_eq!(after.var("SHELLOPTS"), None, "{}", shell.path);
+        let auth = format!("Bearer {SECRET}");
+        assert_eq!(after.var("AUTH"), Some(auth.as_str()), "{}", shell.path);
+        assert!(!stderr.contains(SECRET), "{}: {stderr}", shell.path);
+
+        let mut options = ProgramOptions::default();
+        options.shell = Some(shell.path.clone());
+        options.cwd = Some(home.dir().to_path_buf());
+        options.timeout = super::WAIT;
+        find_program(&["ls"], &spec.env, &options).expect("a lookup");
+        assert!(!shellopts_seen(), "lookup with {}", shell.path);
+    }
+}
+
+/// When `history` is on, Bash cuts `HISTFILE` down to 500 lines as it starts, before any
+/// script can stop it. An interactive Bash turns `history` on, and an exported `SHELLOPTS`
+/// passes that on.
+#[test]
+fn the_step_never_cuts_down_a_history_file() {
+    for shell in installed(&["bash", "zsh"]) {
+        for (inherited, exported) in [
+            (Some("xtrace"), None),
+            (Some("history"), None),
+            (None, Some("history")),
+        ] {
+            let what = format!("{} {inherited:?} {exported:?}", shell.path);
             let home = Home::new();
-            let path = |name| home.path(name);
-            let (before, go1) = (path("before"), path("go1"));
-            let (during, go2) = (path("during"), path("go2"));
-            // Bash sets `POSIXLY_CORRECT` when it runs as `/bin/sh`, but not as a login shell.
-            let pause = format!(
-                "/usr/bin/touch {}; until [ -e {} ]; do /bin/sleep 0.05; done",
-                shell.word(during.to_str().unwrap()),
-                shell.word(go2.to_str().unwrap()),
-            );
-            let ps4 = format!("+ ${{POSIXLY_CORRECT+$FINAL_KEY$FINAL_DIR$({pause})}} ");
-            let mut script = shell.export("FINAL_KEY", "from the startup file");
-            script += &shell.pause(&before, &go1);
-            script += &shell.export("PS4", &ps4);
-            script += &match (shell.name, inherited) {
-                (_, true) => String::new(),
-                ("bash", false) => "set -x; export SHELLOPTS\n".to_owned(),
-                _ => shell.export("SHELLOPTS", "xtrace"),
+            let history = home.long_history();
+            let mut script = home.keep_history(&shell, &history);
+            script += match (exported, shell.name) {
+                (None, _) => "",
+                (Some(_), "bash") => "export SHELLOPTS\n",
+                (Some(_), _) => "export SHELLOPTS=history\n",
             };
             home.startup(&shell, &script);
-            // All of it: an exit event keeps only the end.
-            let stderr = path("stderr");
-            let vars = [("SHELLOPTS", "xtrace")];
-            let vars = if inherited { &vars[..] } else { &[] };
-            let login = home.recording_stderr(&shell, vars, &stderr);
-            let mut spec = spec(&home, &login);
-            let secret = format!("{SECRET}-value with spaces");
-            spec.env.set("FINAL_KEY", &secret);
-            spec.launch.env = vec![("FINAL_DIR".into(), format!("/{SECRET}"))];
-            let final_path = format!("/{SECRET}-bin:{SYSTEM_PATH}");
-            let spawn = RpcSpawn::from(spec).with_final_env(FinalEnv::new(&final_path));
-            let (child, events) = RpcChild::spawn(spawn).expect("spawn");
-            let what = format!("{} inherited={inherited}", shell.path);
-
-            wait_for(&before);
-            let line = command_line(child.pid());
-            assert!(line.contains("exec /bin/sh -c "), "{what}: {line}");
-            std::fs::write(&go1, "").unwrap();
-            if stops_in_step {
-                wait_for(&during);
-                let line = command_line(child.pid());
-                assert!(line.contains("sh -c "), "{what}: {line}");
-                assert!(
-                    !line.contains("exec /bin/sh"),
-                    "still in the login shell: {line}"
-                );
-                assert!(line.contains("FINAL_KEY"), "{what}: {line}");
-            }
-            std::fs::write(&go2, "").unwrap();
-            let report = outcome_of(&home, &child, &events).expect("the agent");
-            let line = command_line(child.pid());
-            assert_eq!(line, report.args.join(" "), "{what}");
-            assert_eq!(report.var("FINAL_KEY"), Some(secret.as_str()), "{what}");
-            assert_eq!(report.var("PATH"), Some(final_path.as_str()), "{what}");
-
-            child.close_stdin().unwrap();
-            let exit = next_event(&events, "exit");
-            assert!(matches!(exit, RpcEvent::Exit { .. }), "{exit:?}");
-            let stderr = std::fs::read(&stderr).unwrap();
-            let stderr = String::from_utf8_lossy(&stderr);
-            assert!(!stderr.contains(SECRET), "{what}: {stderr}");
-            // It really was on.
-            let traced = stderr.lines().any(|line| line.starts_with('+'));
-            assert!(traced || shell.name != "bash", "{what}: {stderr}");
+            let vars: Vec<_> = inherited
+                .map(|value| ("SHELLOPTS", value))
+                .into_iter()
+                .collect();
+            let spec = spec(&home, &home.inheriting(&shell, &vars));
+            let report = run(&home, with_final(spec), &what);
+            assert_eq!(report.var("HISTFILE"), history.to_str(), "{what}");
+            let lines = std::fs::read_to_string(&history).unwrap().lines().count();
+            assert_eq!(lines, Home::HISTORY_LINES, "{what}");
         }
+    }
+}
+
+/// In some locales, Bash joins or changes arguments when it expands them.
+#[test]
+fn arguments_reach_the_agent_unchanged_in_every_locale() {
+    let args = [
+        "--append-system-prompt",
+        "これはテストです",
+        "--resume=id",
+        "don't stop' --extra-option",
+        "",
+        "\u{80f}x 中文 한국어 é",
+    ];
+    for shell in login_shells() {
+        let mut ran = 0;
+        for locale in ["ja_JP.SJIS", "ja_JP.eucJP", "en_US.UTF-8"] {
+            for name in ["LC_ALL", "LC_CTYPE", "LANG"] {
+                for configured in [false, true] {
+                    let what = format!("{} {name}={locale} {configured}", shell.path);
+                    let home = Home::new();
+                    let mut spec = spec(&home, &shell.path);
+                    spec.launch = home.agent(&args);
+                    if configured {
+                        spec.env.set(name, locale);
+                    } else {
+                        home.startup(&shell, &shell.export(name, locale));
+                    }
+                    let start = |spawn: RpcSpawn| {
+                        let (child, events) = RpcChild::spawn(spawn).expect("spawn");
+                        started(&home, &child, &events)
+                    };
+                    let before = start(spec.clone().into());
+                    let after = start(with_final(spec));
+                    // In Shift-JIS, Bash can misread its own line as a login shell, with or
+                    // without the step. Then it fails, or changes the arguments itself.
+                    let Some(before) = before.ok().filter(|before| before.args[2..] == args) else {
+                        eprintln!("skipped: the login shell misreads its line: {what}");
+                        continue;
+                    };
+                    ran += 1;
+                    let after = after.unwrap_or_else(|stderr| panic!("{what}: {stderr}"));
+                    assert_eq!(after.args[2..], args, "{what}");
+                    assert_eq!(after.var(name), Some(locale), "{what}");
+                    // No other locale variable, and nothing that held its value.
+                    let mut changed = changed(&before, &after);
+                    changed.remove("PATH");
+                    assert_eq!(changed, BTreeSet::new(), "{what}");
+                }
+            }
+        }
+        assert!(ran > 0, "{}", shell.path);
+    }
+}
+
+/// `/bin/sh` can be an older Bash than the login shell, and drops functions that it can't
+/// read. Bash 3.2 can't read `;;&`.
+#[test]
+fn a_function_that_sh_cannot_read_changes_nothing_else() {
+    for shell in installed(&["bash"]) {
+        let home = Home::new();
+        home.startup(
+            &shell,
+            "simple() { :; }\nexport -f simple\n\
+             eval 'newer() { case $1 in a) : ;;& b) : ;; esac; }' 2> /dev/null \
+             && export -f newer\n",
+        );
+        let mut spec = spec(&home, &shell.path);
+        spec.env.set("FINAL_KEY", SECRET);
+        let before = run(&home, spec.clone(), &shell.path);
+        let after = run(&home, with_final(spec), &shell.path);
+        assert!(after.vars.contains_key("BASH_FUNC_simple%%"));
+        let mut changed = changed(&before, &after);
+        changed.remove("PATH");
+        changed.remove("BASH_FUNC_newer%%");
+        assert_eq!(changed, BTreeSet::new(), "{}", shell.path);
     }
 }
 
@@ -520,7 +740,8 @@ fn a_replaced_exec_starts_the_right_agent_or_none() {
 }
 
 /// Zsh starts a program under the name in `ARGV0`. Under another name, Bash as `/bin/sh`
-/// also runs `BASH_ENV`, and isn't in POSIX mode, so functions could replace `exec`.
+/// would run `BASH_ENV`, and wouldn't be in POSIX mode, so functions could replace `exec`.
+/// `env` starts it under its own name.
 #[test]
 fn another_program_name_does_not_let_functions_replace_commands() {
     for shell in installed(&["zsh"]) {
@@ -549,9 +770,7 @@ fn another_program_name_does_not_let_functions_replace_commands() {
         assert_eq!(report.var("FINAL_KEY"), Some("final"));
         assert_eq!(report.var("REMOVED_KEY"), None);
         assert_eq!(report.var("PATH"), Some(FINAL_PATH));
-        if sh_is_bash() {
-            assert!(home.path("bash-env-ran").exists(), "tests nothing");
-        }
+        assert!(!home.path("bash-env-ran").exists());
     }
 }
 
@@ -599,16 +818,10 @@ fn the_agent_never_starts_if_a_value_is_lost() {
     }
 }
 
-/// The options in `SHELLOPTS`, without `xtrace`, which the step has to turn off.
-fn options(report: &Report) -> Option<BTreeSet<&str>> {
-    let options = report.var("SHELLOPTS")?.split(':');
-    Some(options.filter(|option| *option != "xtrace").collect())
-}
-
-/// Bash as `/bin/sh` would add `POSIXLY_CORRECT` with `allexport`, and always adds `posix`
-/// to `SHELLOPTS`. Both would change every Bash that the agent starts.
+/// Passing it on could cut down a history file, show values, or add POSIX mode and
+/// `POSIXLY_CORRECT` to every Bash that the agent starts.
 #[test]
-fn inherited_shell_options_do_not_change_what_the_agent_inherits() {
+fn an_exported_shellopts_is_never_passed_on_and_nothing_else_changes() {
     for shell in login_shells() {
         for shell_options in [
             "xtrace",
@@ -625,27 +838,13 @@ fn inherited_shell_options_do_not_change_what_the_agent_inherits() {
             spec.env.set("FINAL_KEY", "final").remove("REMOVED_KEY");
             let before = run(&home, spec.clone(), &what);
             let after = run(&home, with_final(spec), &what);
+            assert!(before.var("SHELLOPTS").is_some(), "{what}");
+            assert_eq!(after.var("SHELLOPTS"), None, "{what}");
             assert_eq!(after.var("POSIXLY_CORRECT"), None, "{what}");
             let mut changed = changed(&before, &after);
             changed.remove("PATH");
             changed.remove("SHELLOPTS");
-            // An interactive Bash turns `history` on. With `allexport` too, the next Bash
-            // exports these as it starts.
-            if shell.name == "bash" && shell_options.contains("allexport") {
-                changed.remove("HISTSIZE");
-                changed.remove("HISTFILESIZE");
-            }
             assert_eq!(changed, BTreeSet::new(), "{what}");
-            let (before, mut after) = (options(&before), options(&after));
-            // Bash lists options that are on anyway. Other shells pass the text on.
-            if let (Some(before), Some(after)) = (&before, &mut after) {
-                for default in ["braceexpand", "hashall", "interactive-comments"] {
-                    if !before.contains(default) {
-                        after.remove(default);
-                    }
-                }
-            }
-            assert_eq!(after, before, "{what}");
         }
     }
 }
@@ -710,7 +909,7 @@ fn refusal(home: &Home, env: EnvPolicy, final_env: impl Fn() -> FinalEnv) -> Env
 
 /// Names that at least one shell can't keep, measured with the shells installed here, and
 /// two that do something else when they change.
-const CANNOT_SET: [&str; 42] = [
+const CANNOT_SET: [&str; 45] = [
     "_",
     "A__z",
     "ARGV0",
@@ -738,12 +937,15 @@ const CANNOT_SET: [&str; 42] = [
     "GROUPS",
     "HISTCMD",
     "HISTFILESIZE",
+    "IFS",
     "KSH_VERSION",
     "LINENO",
     "OPTIND",
     "PIPESTATUS",
     "PPID",
     "RANDOM",
+    "REPORTMEMORY",
+    "REPORTTIME",
     "SECONDS",
     "SHELLOPTS",
     "SHLVL",
@@ -948,7 +1150,7 @@ fn cleanup_still_covers_the_whole_process_group() {
         drop(child);
         let deadline = deadline();
         while alive(left) || alive(report.pid as libc::pid_t) {
-            assert!(std::time::Instant::now() < deadline, "{}", shell.path);
+            assert!(Instant::now() < deadline, "{}", shell.path);
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
     }

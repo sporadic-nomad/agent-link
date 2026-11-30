@@ -78,6 +78,8 @@ format. Versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
     seconds after the shell exits, so that one like `tee` can pass on the shell's output,
     unless it moved to another process group or session. If it did, it can't
     write to the shell's output after the lookup: it gets `SIGPIPE` or an error.
+  - `SHELLOPTS` is never passed to `/bin/sh`, or to the login shell unless the caller sets
+    it, so that Bash can't cut down the user's history file as it starts.
   - On Windows, it uses `PATHEXT` as before, but skips relative entries. This hasn't been
     run on Windows.
   - Version-manager shims are returned as they are, and can still choose a version each time
@@ -90,9 +92,14 @@ format. Versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
     the launch's complete `EnvPolicy` again. `EnvPolicy` removals still win.
     `FinalEnv::without_inherited` removes more names, unless the launch sets them. Other
     variables from startup files stay, with a few documented exceptions. **On macOS, these
-    include `DYLD_` variables.** The program must be an absolute path.
-  - Values are never in process arguments or error output. The process ID, group and
-    cleanup don't change. If a value is lost or changed, the program doesn't start.
+    include `DYLD_` variables. With a login shell, `SHELLOPTS` is never passed on.** That
+    stops an inherited `xtrace` from showing values, and Bash from cutting down the user's
+    history file as it starts. The program must be an absolute path.
+  - Values are never in process arguments, and the script never prints them. **A startup
+    file that turns `xtrace` on can still print the values that it uses.** The process ID,
+    group and cleanup don't change, and the script never changes arguments, whatever the
+    locale. **A Bash login shell in a Shift-JIS locale can still misread its own launch
+    line, as before.** If a value is lost or changed, the program doesn't start.
   - The new `rpc::RpcSpawn` holds an `RpcSpawnSpec` and an optional `FinalEnv`, with its own
     `preflight`. `RpcChild::spawn`, and both constructors of `ClaudeSession`,
     `CodexAppServer` and `AcpClient`, now accept `impl Into<RpcSpawn>`, so an

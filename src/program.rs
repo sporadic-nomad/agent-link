@@ -16,6 +16,10 @@
 //!   entries are never used, but those entries stay in the returned `PATH`. `~` isn't
 //!   expanded, although Bash can do that when it looks for a program. If nothing else was
 //!   found and a `~` entry has the program, the error is [`ProgramError::TildeInPath`].
+//! - `SHELLOPTS` is never passed to `/bin/sh`, because Bash could cut the user's history
+//!   file down as it starts. The login shell only gets one that the caller sets. A launch
+//!   with a [`FinalEnv`](crate::final_env::FinalEnv) works the same way, but refuses to set
+//!   it.
 //! - The script first removes inherited functions that could replace its commands. Rust
 //!   then searches the returned `PATH` again, and the lookup fails unless both find the
 //!   same thing, and that `PATH` includes what the caller asked for. **The second search
@@ -247,7 +251,7 @@ mod unix {
     use std::process::{Command, Stdio};
 
     use super::*;
-    use crate::agent::launch::{login_shell_script, random_word};
+    use crate::agent::launch::{login_shell_script, random_word, remove_shell_options};
     use crate::env::prepend_path;
     use crate::proc::capture::{Captured, capture_until_exit};
 
@@ -348,6 +352,7 @@ mod unix {
         let mut command = Command::new(program);
         command.args(args).stdin(Stdio::null());
         env.apply(&mut command);
+        remove_shell_options(&mut command, env);
         // After the policy, so that an inherited value is never read as the caller's.
         for (name, value) in [
             (PATH_VAR, expected.configured),

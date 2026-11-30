@@ -14,15 +14,22 @@
 //! - `PATH` is the final one, as it is. It already includes `path_prepend`.
 //! - All other variables from startup files stay, apart from the limits below.
 //!
-//! **Unix login shells:** the login shell uses `exec` to run one fixed `/bin/sh` script,
-//! which uses `exec` to start the program. So the process ID, group and cleanup don't
-//! change. Values go through temporary variables with random names. **They're never in
-//! arguments, where other processes could see them, or in error output.** The script
-//! removes the temporary variables. It also checks that each value survives, and otherwise
-//! stops without starting the program. **This isn't protection against a hostile login
-//! shell or startup file**, which can already change what a launch runs.
+//! **Unix login shells:** the login shell uses `exec` to run one fixed `/bin/sh` script
+//! through `env`, and the script uses `exec` to start the program. So the process ID, group
+//! and cleanup don't change. Values go through temporary variables with random names.
+//! **They're never in arguments, where other processes could see them, and the script never
+//! prints them.** It removes the temporary variables. It also checks that each value
+//! survives, and otherwise stops without starting the program. **This isn't protection
+//! against a hostile login shell or startup file**, which can already change what a launch
+//! runs.
 //!
-//! **Windows, or no login shell:** the same final values are set directly.
+//! **`SHELLOPTS` is never passed on.** An inherited one is removed before the login shell
+//! starts, because its `xtrace` would print values that startup files use. `env` removes one
+//! that a startup file exports. If it includes `history`, which an interactive Bash always
+//! turns on, the next Bash can cut the user's history file down as it starts.
+//!
+//! **Windows, or no login shell:** the same final values are set directly, and `SHELLOPTS`
+//! is left alone.
 //!
 //! # Names
 //!
@@ -34,19 +41,21 @@
 //!
 //! # Limits
 //!
-//! - `/bin/sh` can change some variables that aren't configured: `PWD`, `OLDPWD`, `SHLVL`,
-//!   `_`, `IFS` and `OPTIND`. Bash also drops `PS1` and `PS2`, and changes a
-//!   `POSIXLY_CORRECT` value to `y`. Zsh sets `LOGNAME`, and ksh sets `A__z`. dash drops
-//!   names that aren't only letters, digits and `_`.
-//! - **On macOS, `/bin/sh` is protected, so `DYLD_` variables from startup files are lost.**
-//!   Configured ones aren't.
-//! - If Bash is `/bin/sh` and `SHELLOPTS` is exported, it loses `xtrace`, because that
-//!   would show values. It also loses `posix`, unless `POSIXLY_CORRECT` is exported. With
-//!   `allexport`, an exported `POSIXLY_CORRECT` is lost too, unless it's configured. If
-//!   `history` is also on, Bash exports its own `HISTSIZE` and `HISTFILESIZE`.
-//! - A shell can print a configured locale that it can't use, as it does without this step.
-//!   This happens as it starts, before the script can stop it. A login shell with `xtrace`
-//!   can also still print what its own `PS4` asks for.
+//! - **`/bin/sh` can replace, add or drop variables that it manages**, unless they're
+//!   configured. Examples are `PWD`, `OLDPWD`, `SHLVL`, `_` and `IFS` in most shells, `PS1`
+//!   and `BASH_VERSION` in Bash, and `OSTYPE` and `TTY` in Zsh. Bash sets an exported
+//!   `BASH_EXECUTION_STRING` to the script, which has no values in it, and an exported
+//!   `POSIXLY_CORRECT` to `y`. dash and Zsh drop names that aren't only letters, digits and
+//!   `_`. Bash drops exported functions that it can't read, such as ones that use newer
+//!   syntax than its own version, and prints part of them.
+//! - **On macOS, `env` and `/bin/sh` are protected, so `DYLD_` variables from startup files
+//!   are lost.** Inherited ones are too, even with a login shell that isn't protected and
+//!   would otherwise keep them, such as Homebrew's Bash. Configured ones reach the program.
+//! - **With Bash as the login shell and a Shift-JIS locale, Bash can misread its own launch
+//!   line**, with or without this step. It can even run text from an argument.
+//! - **Startup files can still print values themselves.** One that turns `xtrace` on prints
+//!   any value that it uses. A shell can also print a configured locale that it can't use
+//!   as it starts. Both happen before the script.
 
 use std::ffi::{OsStr, OsString};
 use std::path::Path;
@@ -153,6 +162,9 @@ pub fn check_name(name: &str) -> Result<(), EnvNameError> {
 /// - **`HISTFILESIZE`:** as soon as it's set, Bash cuts the user's `HISTFILE` down to that
 ///   size.
 /// - **`BASH_XTRACEFD`:** changing it can close the program's own output.
+/// - **`IFS`:** Bash 3.2 splits the program's arguments by some values. No shell uses an
+///   inherited one, so nothing needs it.
+/// - **`REPORTMEMORY` and `REPORTTIME`:** Zsh prints a value that it can't read as a number.
 /// - **`ARGV0`:** Zsh starts the next program under this name, and then drops it.
 /// - **`UID`, `EUID`, `GID`, `EGID` and `USERNAME`:** Zsh tries to switch to that user or
 ///   group.
@@ -183,12 +195,15 @@ const CANNOT_SET: &[&str] = &[
     "GROUPS",
     "HISTCMD",
     "HISTFILESIZE",
+    "IFS",
     "KSH_VERSION",
     "LINENO",
     "OPTIND",
     "PIPESTATUS",
     "PPID",
     "RANDOM",
+    "REPORTMEMORY",
+    "REPORTTIME",
     "SECONDS",
     "SHELLOPTS",
     "SHLVL",
@@ -363,17 +378,18 @@ impl FinalEnv {
         policy: &EnvPolicy,
         changes: &Changes<'_>,
     ) -> Result<Command> {
-        use crate::agent::launch::{login_shell_script, random_word};
+        use crate::agent::launch::{login_shell_script, random_word, remove_shell_options};
 
         let program = program.to_str().ok_or_else(|| {
             Error::InvalidInput("a login shell needs a program path in UTF-8".into())
         })?;
         // Random, so nothing else uses these names. Fish treats names that end in `PATH` as
-        // lists, so they end in a number.
+        // lists, so none does.
         let prefix = format!("AGENT_LINK_FINAL_{}", random_word());
         let temporary: Vec<String> = (0..changes.set.len())
             .map(|i| format!("{prefix}_{i}"))
             .collect();
+        let locale = format!("{prefix}_LOCALE");
         let mut words = Vec::new();
         for name in &changes.remove {
             let name = shell_name(name)?;
@@ -388,7 +404,7 @@ impl FinalEnv {
             check_name(name)?;
             words.extend([name, temporary]);
         }
-        words.extend(["--", program]);
+        words.extend(["--", &locale, program]);
         for arg in args {
             words.push(arg);
         }
@@ -397,9 +413,10 @@ impl FinalEnv {
 
         let mut command = Command::new(shell);
         command.args(shell_args);
-        // Startup files get the same environment as without the step, except for the listed
-        // names.
+        // Startup files get the same environment as without the step, except for an
+        // inherited `SHELLOPTS` and the listed names.
         policy.apply(&mut command);
+        remove_shell_options(&mut command, policy);
         for name in self.remove.iter().filter(|name| !policy.sets(name)) {
             command.env_remove(name);
         }
@@ -416,13 +433,13 @@ impl<'a> Changes<'a> {
     }
 }
 
-/// Arguments: the names to remove, `--`, each final name and its temporary one, `--`, then
-/// the program and its arguments.
+/// Arguments: the names to remove, `--`, each final name and its temporary one, `--`, a
+/// private name for the locale, then the program and its arguments.
 ///
-/// It's one line, because quoting refuses control characters. It has no working variables,
-/// because one could replace a variable with the same name. It uses only reserved words,
-/// assignments and special builtins, which functions can't replace in POSIX mode. `eval`
-/// only gets names that were checked, and never a value.
+/// It's one line, because quoting refuses control characters. A working variable could
+/// replace one with the same name, so its only one uses the private name, which is random.
+/// It uses only reserved words, assignments and special builtins, which functions can't
+/// replace in POSIX mode. `eval` only gets names that were checked, and never a value.
 ///
 /// 1. **POSIX mode first, then `set +x`.** If Zsh has `ARGV0`, it starts Bash under another
 ///    name, and so not in POSIX mode. A function could then replace `set`, but not an
@@ -444,11 +461,28 @@ impl<'a> Changes<'a> {
 ///      Bash 3.2 can see a change that didn't happen, and ksh can fail to parse the next
 ///      `eval`. The subshell keeps that locale out of the program's environment.
 /// 5. **Leave POSIX mode** if `SHELLOPTS` is exported and `POSIXLY_CORRECT` isn't. Otherwise,
-///    every Bash that the program starts would use it. A function could then replace
-///    `exec`, so that one is removed first. This is only for Bash, whose own `SHELLOPTS`
-///    lists `posix`. ksh 93u+ can loop forever in `export -p` if a value isn't valid in its
-///    locale. The subshell is for another shell that inherited such a `SHELLOPTS`. Other
-///    values can look like either name, but that only changes whether this step runs.
+///    every Bash that the program starts would use it. Functions could then replace the
+///    commands after this, so those are removed first. This is only for Bash, whose own
+///    `SHELLOPTS` lists `posix`. ksh 93u+ can loop forever in `export -p` if a value isn't
+///    valid in its locale. The subshell is for another shell that inherited such a
+///    `SHELLOPTS`. Other values can look like either name, but that only changes whether
+///    this step runs.
+/// 6. **Expand `"$@"` in the `C` locale.** In some others, Bash joins or changes arguments.
+///    `LC_ALL`, then `LC_CTYPE`, then `LANG` decides the locale, so this sets the first one
+///    that isn't empty to `C`. The words are expanded before the assignment in front of
+///    `exec` puts its value back, so nothing that was unset has to be set. The private
+///    variable holds the value in between, and isn't exported, even with `allexport`. If
+///    `exec` fails, Bash can go on with `execfail`, and `shift` has already removed the
+///    program, so `exit` stops it from running an argument.
+///
+///    If a shell prints something when the variable is set to its own value, it can't use
+///    that locale, and an assignment in front of `exec` would print the value. It may still
+///    use an earlier locale. So this sets `C`, then sets the value with errors hidden. That
+///    fails, and the shell keeps using `C`.
+///
+/// **Steps 1, 2 and 5 also handle a `SHELLOPTS` that never reaches `/bin/sh`:**
+/// [`login_shell_script`](crate::agent::launch::login_shell_script) removes it, and fixes the
+/// name. They stay as a second layer, and the tests still cover them.
 ///
 /// `: "${2?…}"` prints each error, because `echo` isn't a special builtin. Zsh doesn't
 /// expand `$1` inside it, so `eval` adds the checked name. It runs in a subshell, with
@@ -475,9 +509,21 @@ const SCRIPT: &str = concat!(
     "exit 1; }; ",
     r#"unset -v "$2"; shift 2; done; "#,
     "case ${SHELLOPTS-} in *posix*) case $(export -p) in *POSIXLY_CORRECT=*) ;; ",
-    "*SHELLOPTS=*) unset -f exec; (set +o posix) 2>/dev/null && set +o posix;; ",
-    "esac;; esac; ",
-    r#"exec "$@""#,
+    "*SHELLOPTS=*) unset -f eval exec exit set shift; ",
+    "(set +o posix) 2>/dev/null && set +o posix;; esac;; esac; ",
+    r#"case $- in *a*) set +a; eval "$1=\${LC_ALL:-\${LC_CTYPE:-\${LANG-}}}"; set -a;; "#,
+    r#"*) eval "$1=\${LC_ALL:-\${LC_CTYPE:-\${LANG-}}}";; esac; "#,
+    "case ${LC_ALL:+a}${LC_CTYPE:+c}${LANG:+l} in ",
+    r#"a*) case $({ LC_ALL=$LC_ALL; } 2>&1) in "") "#,
+    r#"eval "shift; LC_ALL=C; LC_ALL=\$$1 exec \"\$@\"; exit 127";; "#,
+    r#"*) eval "LC_ALL=C; { LC_ALL=\$$1; } 2>/dev/null";; esac;; "#,
+    r#"c*) case $({ LC_CTYPE=$LC_CTYPE; } 2>&1) in "") "#,
+    r#"eval "shift; LC_CTYPE=C; LC_CTYPE=\$$1 exec \"\$@\"; exit 127";; "#,
+    r#"*) eval "LC_CTYPE=C; { LC_CTYPE=\$$1; } 2>/dev/null";; esac;; "#,
+    r#"l) case $({ LANG=$LANG; } 2>&1) in "") "#,
+    r#"eval "shift; LANG=C; LANG=\$$1 exec \"\$@\"; exit 127";; "#,
+    r#"*) eval "LANG=C; { LANG=\$$1; } 2>/dev/null";; esac;; "#,
+    r#"esac; shift; exec "$@""#,
 );
 
 #[cfg(test)]
