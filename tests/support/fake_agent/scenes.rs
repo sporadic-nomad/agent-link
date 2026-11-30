@@ -7,6 +7,7 @@ pub const RESET_REFUSAL: &str = "fake: cannot start a new conversation";
 /// Every scene `agent-link-fake-agent` accepts; any other exits 2.
 pub const SCENES: &[&str] = &[
     "trust",
+    "trust-warning",
     "ready",
     "composer",
     "swallow",

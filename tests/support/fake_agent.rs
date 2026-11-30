@@ -55,6 +55,9 @@
 //! - `--unreadable-composer`: draw the composer as `┃ <content>` — no prompt marker, so
 //!   the default pending-input rule reads `None`, as for opencode's `┃  Ask anything…`.
 //!   `--silent-paste`: a paste changes the composer but draws nothing (no echo).
+//! - `--raw-dialog`: draw each word of the trust dialog over the one before, so that only
+//!   the raw output ever holds the whole dialog. `--warning-after-ms N` (default 0): how
+//!   long `trust-warning` shows only its banner before the warning.
 //! - `--exit-on-input`: reads nothing; exits 0 (the normal exit) as soon as input is
 //!   pending, leaving it unread for the shell — an agent that leaves before reading a
 //!   paste (unix: `poll`; Windows: the console handle's wait).
@@ -74,6 +77,7 @@
 //! | Scene | Extra |
 //! |---|---|
 //! | `trust` | Dialog first, pointer on No; Up/Down move it; Enter on Yes ⇒ composer, on No ⇒ `bye`, exit 1. |
+//! | `trust-warning` | As `trust`, but Yes is followed by a warning (`fake bypass warning`, `❯ 1. No, exit`, `  2. Yes, I accept`), which works the same way. Yes there ⇒ composer. |
 //! | `ready`, `composer` | Composer at once. |
 //! | `swallow` | Enter < `--swallow-ms` (default 100) after a paste end is absorbed (`enter-absorbed` line, composer kept). |
 //! | `late-dialog` | Composer, then the dialog `--dialog-after-ms` (default 1500) after start (after the fresh screen if a reset is running then). |
@@ -262,6 +266,8 @@ struct Opts {
     /// How long after the first submit the fake dies with its spinner title left.
     crash_after: Option<Duration>,
     dialog_after: Duration,
+    raw_dialog: bool,
+    warning_after: Duration,
     swallow: Duration,
     submit_display_delay: Duration,
     hold_submit_display: bool,
@@ -351,6 +357,8 @@ impl Opts {
             reply_after: Duration::from_millis(300),
             crash_after: None,
             dialog_after: Duration::from_millis(1500),
+            raw_dialog: false,
+            warning_after: Duration::ZERO,
             swallow: Duration::from_millis(100),
             submit_display_delay: Duration::ZERO,
             hold_submit_display: false,
@@ -417,6 +425,10 @@ impl Opts {
                     opts.silent_paste = true;
                     continue;
                 }
+                "--raw-dialog" => {
+                    opts.raw_dialog = true;
+                    continue;
+                }
                 "--port" => {
                     let port = args.next().ok_or("--port needs a value")?;
                     opts.serve.get_or_insert_with(Serve::default).port =
@@ -470,6 +482,7 @@ impl Opts {
                 "--reset-delay-ms" => &mut opts.reset_delay,
                 "--reset-silence-ms" => &mut opts.reset_silence,
                 "--dialog-after-ms" => &mut opts.dialog_after,
+                "--warning-after-ms" => &mut opts.warning_after,
                 "--swallow-ms" => &mut opts.swallow,
                 "--submit-display-delay-ms" => &mut opts.submit_display_delay,
                 _ => return Err(format!("unknown flag {flag:?}")),
@@ -494,6 +507,13 @@ enum Stage {
     /// Nothing drawn yet (`slow-dialog` before its dialog); input dropped.
     Blank,
     Dialog {
+        yes: bool,
+    },
+    /// Only the banner, until the warning (`trust-warning`). Input dropped.
+    Loading {
+        warning_at: Instant,
+    },
+    Warning {
         yes: bool,
     },
     Question,
@@ -571,7 +591,7 @@ impl App {
             set_title("fake");
         }
         self.stage = match self.opts.scene {
-            "trust" => Stage::Dialog { yes: false },
+            "trust" | "trust-warning" => Stage::Dialog { yes: false },
             "slow-dialog" => Stage::Blank,
             _ => Stage::Chat,
         };
@@ -671,12 +691,17 @@ impl App {
             } => (visible_at, Some(fresh_at)),
             _ => (None, None),
         };
+        let warning_at = match self.stage {
+            Stage::Loading { warning_at } => Some(warning_at),
+            _ => None,
+        };
         // A dialog due during a reset waits for the fresh screen (`fresh_at`).
         let dialog_at = self.dialog_at.filter(|_| fresh_at.is_none());
         [
             visible_at,
             fresh_at,
             dialog_at,
+            warning_at,
             self.replies.front().copied(),
             self.crash_at,
             self.delayed_submits
@@ -720,6 +745,10 @@ impl App {
                 }
                 self.draw();
             }
+        }
+        if matches!(self.stage, Stage::Loading { warning_at } if warning_at <= now) {
+            self.stage = Stage::Warning { yes: false };
+            self.draw();
         }
         // Not during a reset: the dialog then comes with the fresh screen.
         let resetting = matches!(self.stage, Stage::Resetting { .. });
@@ -776,7 +805,7 @@ impl App {
             return;
         }
         match self.stage {
-            Stage::Blank | Stage::Resetting { .. } => {}
+            Stage::Blank | Stage::Loading { .. } | Stage::Resetting { .. } => {}
             Stage::Question => {
                 if matches!(key, Key::Text(b'1')) {
                     self.transcript.push("question answered".into());
@@ -784,15 +813,24 @@ impl App {
                     self.draw();
                 }
             }
-            Stage::Dialog { yes } => match key {
+            Stage::Dialog { yes } | Stage::Warning { yes } => match key {
                 Key::Up | Key::Down => {
-                    self.stage = Stage::Dialog {
-                        yes: matches!(key, Key::Down),
+                    let yes = matches!(key, Key::Down);
+                    self.stage = match self.stage {
+                        Stage::Warning { .. } => Stage::Warning { yes },
+                        _ => Stage::Dialog { yes },
                     };
                     self.draw();
                 }
                 Key::Enter if yes => {
-                    self.stage = Stage::Chat;
+                    let trusted = matches!(self.stage, Stage::Dialog { .. });
+                    self.stage = if trusted && self.opts.scene == "trust-warning" {
+                        Stage::Loading {
+                            warning_at: now + self.opts.warning_after,
+                        }
+                    } else {
+                        Stage::Chat
+                    };
                     self.draw();
                 }
                 Key::Enter => {
@@ -984,6 +1022,13 @@ impl App {
                 format!("{} 2. Yes, trust this folder", pointer(yes)),
                 "enter to confirm".into(),
             ],
+            Stage::Loading { .. } => Vec::new(),
+            Stage::Warning { yes } => vec![
+                "fake bypass warning".into(),
+                format!("{} 1. No, exit", pointer(!yes)),
+                format!("{} 2. Yes, I accept", pointer(yes)),
+                "enter to confirm".into(),
+            ],
             Stage::Chat if composer => vec![
                 format!(
                     "{} {}",
@@ -999,6 +1044,15 @@ impl App {
             Stage::Chat => Vec::new(),
             Stage::Resetting { .. } => vec!["resetting conversation".into()],
         };
+        if self.opts.raw_dialog && matches!(self.stage, Stage::Dialog { .. }) {
+            let mut out = String::new();
+            for word in block.iter().flat_map(|row| row.split_whitespace()) {
+                let _ = write!(out, "\x1b[2;1H\x1b[2K{word}");
+            }
+            out.push_str("\x1b[2;1H\x1b[2K");
+            emit(&out);
+            return;
+        }
         let (rows, cols) = tty::size();
         let (rows, cols) = (usize::from(rows.max(2)), usize::from(cols.max(2)));
         // The banner, as much transcript as fits, and at least one row for the block.

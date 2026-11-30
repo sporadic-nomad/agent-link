@@ -13,10 +13,10 @@ use std::time::{Duration, Instant};
 #[path = "../../../tests/common/fixtures.rs"]
 mod fixtures;
 
-use super::StartupGate;
+use super::{GateEffect, StartupGate};
 use crate::agent::detect::{has_all, has_any};
 use crate::agent::profiles::{ClaudeProfile, CodexProfile};
-use crate::agent::{AgentProfile, AgentState, Dialog, ScreenState, Timing, TrustKey};
+use crate::agent::{AgentProfile, AgentState, Dialog, DialogKind, ScreenState, Timing, TrustKey};
 use crate::screen::{ScreenModel, Vt100Model, normalize};
 use fixtures::Fixture;
 
@@ -215,4 +215,107 @@ fn an_unaccepted_bypass_warning_parks_the_gate() {
             .any(|e| matches!(e, super::GateEffect::Key { .. })),
         "{effects:?}"
     );
+}
+
+/// Plays recorded claude streams, in 256-byte cuts 10 ms apart, as one session.
+struct ClaudeReplay<'p> {
+    profile: &'p dyn AgentProfile,
+    gate: StartupGate,
+    model: Vt100Model,
+    t0: Instant,
+    now_ms: u64,
+    keys: Vec<(DialogKind, TrustKey)>,
+}
+
+impl<'p> ClaudeReplay<'p> {
+    fn new(profile: &'p dyn AgentProfile) -> Self {
+        let mut gate = StartupGate::new(Timing::default(), true);
+        let t0 = Instant::now();
+        gate.launch(t0);
+        Self {
+            profile,
+            gate,
+            model: Vt100Model::new(fixtures::find("claude", "trust").size(), 0, None),
+            t0,
+            now_ms: 0,
+            keys: Vec::new(),
+        }
+    }
+
+    fn record(&mut self, effects: Vec<GateEffect>) {
+        self.keys.extend(effects.iter().filter_map(|e| match e {
+            GateEffect::Key { kind, key } => Some((*kind, *key)),
+            _ => None,
+        }));
+    }
+
+    fn wait(&mut self, ms: u64) {
+        let end = self.now_ms + ms;
+        while self.now_ms < end {
+            self.now_ms = (self.now_ms + 50).min(end);
+            let at = self.t0 + Duration::from_millis(self.now_ms);
+            let screen = self.model.snapshot().text();
+            let effects = self.gate.on_deadline(at, &screen, self.profile);
+            self.record(effects);
+        }
+    }
+
+    /// Clears the screen and plays the scene.
+    fn play(&mut self, scene: &str) {
+        let f = fixtures::find("claude", scene);
+        for bytes in std::iter::once(&b"\x1b[2J\x1b[H"[..]).chain(f.frames()) {
+            self.wait(10);
+            let at = self.t0 + Duration::from_millis(self.now_ms);
+            self.gate.on_output(bytes, at);
+            self.model.process(bytes);
+            let screen = self.model.snapshot().text();
+            let effects = self.gate.evaluate(&screen, self.profile, at);
+            self.record(effects);
+        }
+    }
+}
+
+/// claude's trust-leaving copy on the recorded screens: a minute on the trust prompt, then
+/// the warning. Only the warning gets keys, and only if the original accepts it.
+#[test]
+fn the_claude_copy_leaves_trust_and_accepts_the_warning() {
+    for accepts in [true, false] {
+        let copy = ClaudeProfile::accepting_bypass_warning(accepts)
+            .leaving_trust_to_user()
+            .unwrap();
+        let mut r = ClaudeReplay::new(copy.as_ref());
+        r.play("trust");
+        r.wait(60_000);
+        assert_eq!(
+            (r.gate.state(), r.gate.blocking()),
+            (AgentState::TrustPrompt, false)
+        );
+        assert_eq!(r.keys, []);
+        r.play("bypass-warning");
+        r.wait(1_000);
+        if !accepts {
+            r.wait(60_000);
+            assert_eq!((r.gate.state(), r.keys), (AgentState::TrustPrompt, vec![]));
+            continue;
+        }
+        let down = (DialogKind::BypassWarning, TrustKey::Down);
+        assert_eq!(r.keys, [down]);
+        r.play("bypass-warning-down");
+        r.wait(1_000);
+        let enter = (DialogKind::BypassWarning, TrustKey::Enter);
+        assert_eq!(r.keys[1..], [enter]);
+        assert_eq!(r.gate.state(), AgentState::TrustPrompt);
+    }
+}
+
+/// A trusted folder whose warning was already accepted: the recording goes from the trust
+/// prompt straight to the composer, and no key is ever sent.
+#[test]
+fn the_claude_copy_is_ready_at_the_composer_after_trust() {
+    let copy = ClaudeProfile::new().leaving_trust_to_user().unwrap();
+    let mut r = ClaudeReplay::new(copy.as_ref());
+    r.play("trust");
+    r.wait(60_000);
+    r.play("trust-confirmed");
+    assert_eq!((r.gate.state(), r.keys), (AgentState::Ready, vec![]));
 }

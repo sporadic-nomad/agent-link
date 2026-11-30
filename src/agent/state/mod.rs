@@ -676,8 +676,9 @@ impl CtlState {
     }
 
     /// The gate waits for an agent that may have left unseen: launched (the line typed),
-    /// not ready, and its program was seen or a dialog is on screen — a dialog left to the
-    /// user stays on screen, parking the gate, after its agent exited from it. The shell
+    /// not ready, and its program was seen or a dialog is up — a dialog left to the
+    /// user stays on screen, parking the gate, after its agent exited from it (and nothing
+    /// shows the end of one that the gate found only in the raw output). The shell
     /// then read in front (a trusted answer) means it left: nothing would make the gate
     /// ready any more. Not before its program was seen otherwise: the shell is in front
     /// until it started it.
@@ -1161,12 +1162,13 @@ impl Controller {
         let Some(profile) = self.cfg.profile.as_deref() else {
             return true;
         };
-        let (revision, mut gate, leftover) = {
+        let (revision, mut gate, leftover, read) = {
             let st = self.lock();
             if st.cancel_reason().is_some() {
                 return false;
             }
-            (st.gate_revision, st.gate.clone(), st.leftover.clone())
+            let read = st.view.output_serial;
+            (st.gate_revision, st.gate.clone(), st.leftover.clone(), read)
         };
         let Some((screen, fed, screen_revision)) = self.term.screen_observation() else {
             return false;
@@ -1177,6 +1179,7 @@ impl Controller {
         let screen = screen.text();
         let fresh = leftover.fresh(&screen);
         let now = Instant::now();
+        gate.set_unread_chunks(fed.saturating_sub(read));
         let effects = if deadlines {
             gate.on_deadline(now, fresh, profile)
         } else {

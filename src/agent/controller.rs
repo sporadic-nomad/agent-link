@@ -10,8 +10,9 @@
 //! and control characters — is refused first, `EmptyText`: an Enter alone would submit the
 //! user's draft; so is a reset without a reset command, `Unsupported`):
 //! 1. **Ready gate**: wait until the agent is ready for input, or none runs (a bare shell,
-//!    an agent that left). A dialog the startup gate leaves to the user keeps it waiting,
-//!    and so does a launch line still held back after its Ctrl-C (a relaunch). Once the
+//!    an agent that left). A dialog the startup gate leaves to the user keeps it waiting
+//!    (if the profile leaves it to the user, also one found only in the raw output), and
+//!    so does a launch line still held back after its Ctrl-C (a relaunch). Once the
 //!    agent could have left unseen (its program was seen, or a dialog is up) the foreground
 //!    is read every 250 ms: the shell in front ⇒ it left — an agent that exits from a
 //!    dialog left to the user leaves the dialog on screen, parking the gate. The gate

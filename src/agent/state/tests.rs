@@ -45,6 +45,30 @@ impl AgentProfile for Marker {
     }
 }
 
+/// Like [`Marker`], but it suggests a key and leaves its dialog to the user.
+struct LeavesDialog;
+
+impl AgentProfile for LeavesDialog {
+    fn id(&self) -> &str {
+        "leaves-dialog"
+    }
+
+    fn dialog(&self, text: &str) -> Option<Dialog> {
+        text.contains("DIALOG").then_some(Dialog {
+            kind: DialogKind::Trust,
+            key: Some(crate::agent::TrustKey::Enter),
+        })
+    }
+
+    fn input_ready(&self, screen: &str) -> bool {
+        screen.contains("READY")
+    }
+
+    fn leaves_dialog_to_user(&self, kind: DialogKind) -> bool {
+        kind == DialogKind::Trust
+    }
+}
+
 fn config(profile: Option<Arc<dyn AgentProfile>>, policy: ForegroundPolicy) -> Config {
     Config {
         id: SessionId(7),
@@ -842,6 +866,32 @@ fn an_agent_may_have_left_once_seen_or_while_a_dialog_is_up() {
     assert!(!st.could_have_left(), "held back");
 }
 
+/// Nothing else ends a prompt that was found only in the raw output and left to the user,
+/// so the agent may also have left unseen then.
+#[test]
+fn an_agent_may_have_left_while_a_raw_only_prompt_is_pending() {
+    let t0 = Instant::now();
+    let mut cfg = config(Some(Arc::new(LeavesDialog)), ForegroundPolicy::default());
+    cfg.trust.steer_dialogs = true;
+    let mut st = CtlState::new(Arc::new(cfg));
+    let _ = st.type_launch("agent\n", t0, &look(None, 0), Leftover::default());
+    st.actions.clear();
+    assert!(!st.could_have_left(), "not seen yet");
+    st.output_for_test(b"DIALOG", Some("nothing readable"), t0);
+    assert_eq!(st.agent_state(), AgentState::TrustPrompt);
+    assert!(st.could_have_left(), "a raw-only prompt, program not seen");
+    let late = t0 + Duration::from_secs(60);
+    st.deadlines_for_test(late, "nothing readable", None);
+    assert_eq!(
+        (st.agent_state(), st.blocking()),
+        (AgentState::TrustPrompt, false)
+    );
+    let writes = st.actions.iter().any(|a| matches!(a, Action::Write(_)));
+    assert!(!writes, "a key was sent");
+    st.agent_left();
+    assert_eq!(st.agent_state(), AgentState::ShellOnly);
+}
+
 /// A profile panic is caught by the gate: one `warn`, no key, and the
 /// state keeps working (nothing poisoned).
 #[test]
@@ -1151,6 +1201,19 @@ mod profile_isolation {
         Receiver<()>,
         Resume,
     ) {
+        let (entered_tx, entered) = bounded(1);
+        let (resume, resumed) = bounded(1);
+        let (term, ctl, events) = controller_for(Arc::new(Blocked {
+            dialog,
+            entered: entered_tx,
+            resume: resumed,
+        }));
+        (term, ctl, events, entered, Resume(resume))
+    }
+
+    fn controller_for(
+        profile: Arc<dyn AgentProfile>,
+    ) -> (crate::Terminal, Arc<Controller>, Receiver<Event>) {
         let spec = crate::SpawnSpec::direct(
             "/bin/sh",
             ["-c", "stty raw -echo; printf ready; exec cat"],
@@ -1168,13 +1231,6 @@ mod profile_isolation {
                 text.push_str(&String::from_utf8_lossy(&bytes));
             }
         }
-        let (entered_tx, entered) = bounded(1);
-        let (resume, resumed) = bounded(1);
-        let profile: Arc<dyn AgentProfile> = Arc::new(Blocked {
-            dialog,
-            entered: entered_tx,
-            resume: resumed,
-        });
         let mut cfg = config(Some(profile), ForegroundPolicy::default());
         cfg.id = term.id();
         cfg.timing.dialog_settle = Duration::ZERO;
@@ -1182,7 +1238,120 @@ mod profile_isolation {
         let (tx, _rx) = bounded(1);
         let ctl = Arc::new(Controller::new(cfg, term.handle(), tx));
         ctl.update_quietly(|st, now| st.launch(now));
-        (term, ctl, events, entered, Resume(resume))
+        (term, ctl, events)
+    }
+
+    /// Suggests Enter, and blocks when it's asked who answers the prompt.
+    struct BlockedAnswer {
+        leaves: bool,
+        entered: Sender<()>,
+        resume: Receiver<()>,
+    }
+
+    impl AgentProfile for BlockedAnswer {
+        fn id(&self) -> &str {
+            "blocked-answer"
+        }
+        fn dialog(&self, _: &str) -> Option<Dialog> {
+            Some(Dialog {
+                kind: DialogKind::Trust,
+                key: Some(TrustKey::Enter),
+            })
+        }
+        fn input_ready(&self, _: &str) -> bool {
+            false
+        }
+        fn leaves_dialog_to_user(&self, _: DialogKind) -> bool {
+            let _ = self.entered.send(());
+            let _ = self.resume.recv();
+            self.leaves
+        }
+    }
+
+    /// The question is asked outside the controller's lock, and an answer that is out of
+    /// date when it arrives is ignored.
+    #[test]
+    fn a_delayed_answer_about_a_prompt_never_types_after_invalidation() {
+        for leaves in [false, true] {
+            for change in [
+                Change::None,
+                Change::Relaunch,
+                Change::Resize,
+                Change::Dispose,
+            ] {
+                let (entered_tx, entered) = bounded(1);
+                let (resume, resumed) = bounded(1);
+                let resume = Resume(resume);
+                let (term, ctl, events) = controller_for(Arc::new(BlockedAnswer {
+                    leaves,
+                    entered: entered_tx,
+                    resume: resumed,
+                }));
+                let worker = {
+                    let ctl = Arc::clone(&ctl);
+                    std::thread::spawn(move || ctl.evaluate_gate(false))
+                };
+                entered.recv_timeout(Duration::from_secs(5)).unwrap();
+                let before = ctl.term().output_chunks();
+                match change {
+                    Change::None => {}
+                    Change::Relaunch => ctl.update_quietly(|st, now| st.launch(now)),
+                    Change::Resize => term.resize(crate::PtySize { rows: 25, cols: 81 }).unwrap(),
+                    Change::Dispose => ctl.dispose(),
+                }
+                drop(resume);
+                let case = format!("{change:?}, leaves {leaves}");
+                assert_eq!(worker.join().unwrap(), change == Change::None, "{case}");
+                if change == Change::None && !leaves {
+                    let echoed = events.recv_timeout(Duration::from_secs(5)).unwrap();
+                    assert!(matches!(echoed, Event::Output { bytes, .. } if bytes == b"\r"));
+                } else {
+                    std::thread::sleep(Duration::from_millis(100));
+                    assert_eq!(
+                        ctl.term().output_chunks(),
+                        before,
+                        "a key was typed, {case}"
+                    );
+                }
+                if change == Change::None {
+                    let state = ctl.read(CtlState::agent_state);
+                    assert_eq!(state, AgentState::TrustPrompt, "{case}");
+                }
+                ctl.dispose();
+            }
+        }
+    }
+
+    /// The monitor can be behind the screen. Chunks that the screen already showed when the
+    /// prompt left it are old, and the next one is new.
+    #[test]
+    fn the_gate_knows_how_far_ahead_the_screen_is() {
+        let (term, ctl, _events) = controller_for(Arc::new(LeavesDialog));
+        let shows = |want: bool| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while term.screen().unwrap().text().contains("DIALOG") != want {
+                assert!(Instant::now() < deadline, "the screen never changed");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert!(ctl.evaluate_gate(false));
+            ctl.read(CtlState::agent_state)
+        };
+        term.write(b"DIALOG").unwrap();
+        assert_eq!(shows(true), AgentState::TrustPrompt);
+        term.write(b"\x1b[2J\x1b[H").unwrap();
+        assert_eq!(shows(false), AgentState::Starting);
+        let shown = ctl.term().output_chunks();
+        assert!(shown >= 3, "{shown}");
+        let next = || {
+            ctl.update_quietly(|st, now| st.on_output(b"DIALOG", now));
+            assert!(ctl.evaluate_gate(false));
+            ctl.read(CtlState::agent_state)
+        };
+        for n in 0..shown {
+            assert_eq!(next(), AgentState::Starting, "chunk {n} of {shown}");
+        }
+        assert_eq!(next(), AgentState::TrustPrompt);
+        ctl.dispose();
     }
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]

@@ -236,6 +236,22 @@ format. Versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
     session.** It's never resent.
   - `AfterFirstInput` has only been tested with a fake peer.
   [Both checks](docs/rpc-and-native-adapters.md#checking-a-resumed-sessions-id-resumecheck)
+- A profile can now leave one kind of startup dialog to the user while steering still
+  answers the others. The new `AgentProfile::leaves_dialog_to_user` is `false` by default,
+  and `TrustPolicy` is unchanged, so **existing profiles and time limits work as before**.
+  - `AgentProfile::leaving_trust_to_user` returns a copy of a profile that leaves only the
+    trust dialog to the user, or `None` by default. Of the built-ins, only Claude has one.
+    It still accepts the bypass-permissions warning if the original profile does, however
+    long the user takes to answer the trust dialog.
+  - A dialog left to the user never gets an automatic key, even if the profile suggests
+    one. The agent isn't ready until the dialog is over, and `blocking()` still ends at its
+    normal time. Then `trust_watch` and all key limits start again. Until the new
+    `trust_watch` ends, a blank screen isn't ready, even if an earlier dialog was answered.
+  - The dialog can be on the screen or only in the raw output. **One found only in the raw
+    output keeps `AgentState::TrustPrompt` until the composer or a different dialog
+    appears, or the agent exits.** Old output never counts as a new dialog or hides one.
+  - It hasn't been tested with a real Claude.
+  [Rules and limits](docs/agents-and-delivery.md#leaving-a-startup-dialog-to-the-user)
 - Recorded how Claude 2.1.332, Codex 0.172.0, OpenCode 2.4.2, Pi 1.7.0 and Antigravity
   1.5.20 launch on macOS arm64. The model lookup samples are made up and show only each
   list's format. **The OpenCode profile's `OPENCODE_PERMISSION` value doesn't give the main

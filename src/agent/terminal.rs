@@ -152,11 +152,14 @@ pub enum AgentState {
     ShellOnly,
     /// Launched; waiting for the startup to settle.
     Starting,
-    /// A startup dialog is on screen: being answered, or left to the user (no key for it,
-    /// steering off, its key budget used up, or the trust window over). Never `Ready` while
-    /// it is there; one left to the user keeps this state — with `blocking` lifted once the
-    /// startup settled, so the user can answer it — until it leaves the screen, or a waiting
-    /// delivery finds the shell back in front (the agent exited from it): `ShellOnly`.
+    /// A startup dialog is on screen: being answered, or left to the user (by the profile,
+    /// no key for it, steering off, its key budget used up, or the trust window over). Never
+    /// `Ready` while it is there; one left to the user keeps this state — with `blocking`
+    /// lifted once the startup settled, so the user can answer it — until it leaves the
+    /// screen, or a waiting delivery finds the shell back in front (the agent exited from
+    /// it): `ShellOnly`. With steering on, a dialog that the profile leaves to the user
+    /// ([`AgentProfile::leaves_dialog_to_user`]) can also be found only in the raw output.
+    /// It then keeps this state until the composer or another dialog appears.
     TrustPrompt,
     /// Safe for programmatic input.
     Ready,

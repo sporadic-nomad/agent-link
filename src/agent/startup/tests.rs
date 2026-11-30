@@ -9,6 +9,8 @@ use super::{GateEffect, StartupGate};
 use crate::agent::{AgentProfile, AgentState, Dialog, DialogKind, Timing, TrustKey};
 use crate::screen::normalize;
 
+mod pending;
+
 /// Screens: `trust dialog` with a `>` (or `❯`) pointer on `no` (Down) or `yes` (Enter), or
 /// none (unreadable); `bypass warning` (a dialog the profile does not answer: no key);
 /// `update prompt` (another kind, answered with Enter); `composer ready` is the ready screen.

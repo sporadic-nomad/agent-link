@@ -152,12 +152,58 @@ Read current state at any time without blocking on I/O:
 - `term.state() -> AgentState`:
   - `ShellOnly`: no agent running yet, no profile, or the agent exited back to the shell.
   - `Starting`: launched; waiting for startup output to settle.
-  - `TrustPrompt`: a startup dialog is on screen (being steered, or waiting for user input). Never transitions to `Ready` while visible.
+  - `TrustPrompt`: a startup dialog is on screen (being steered, or waiting for user input). Never transitions to `Ready` while visible. A dialog that [the profile leaves to the user](#leaving-a-startup-dialog-to-the-user) can also be found only in the raw output.
   - `Ready`: startup gate settled, through composer recognition or its timed fallback; delivery still checks readiness and ownership before input.
   - `Exited`: PTY session ended.
 - `term.blocking() -> bool`: `true` during startup settle and automated dialog steering; lifted once startup settles (including if a `TrustPrompt` is left for the user to answer), on monitor overflow/failure, or on teardown.
 - `term.activity() -> Activity`: `Working`, `Idle`, or `Unknown`.
 - `term.status() -> (AgentState, bool, Activity)`: reads all three atomically under one lock.
+
+### Leaving a startup dialog to the user
+
+`TrustPolicy::steer_dialogs` covers every startup dialog. To have the user answer one kind
+while the others are still answered, use a profile whose `leaves_dialog_to_user(kind)` is
+`true` for that kind. For example, a host may not want to trust the user's home folder by
+itself, but still want Claude's bypass-permissions warning to be accepted there:
+
+```rust
+use agent_link::agent::{AgentSpec, PreTrust, ProfileRegistry, TrustPolicy};
+
+let claude = ProfileRegistry::builtin().get("claude").unwrap();
+let profile = claude.leaving_trust_to_user().expect("Claude has this copy");
+let mut agent = AgentSpec::new(profile);
+// Steering on, but no trust flags.
+agent.trust = TrustPolicy { pre_trust: PreTrust::Off, steer_dialogs: true };
+```
+
+`leaving_trust_to_user()` returns a copy of the profile that leaves only
+`DialogKind::Trust` to the user, or `None` if it has no such copy. **Of the built-ins, only
+Claude has one.** It still accepts the warning if the original profile does, so
+`ClaudeProfile::accepting_bypass_warning(false)` still leaves both to the user. Without a
+copy, turn steering off instead.
+
+With steering on:
+
+- The dialog never gets an automatic key, whatever key the profile suggests, and even if
+  its selection can't be read. If `leaves_dialog_to_user` panics, no key is sent, and
+  readiness falls back to the timers, as after any other profile panic.
+- The agent isn't ready while the dialog is open, even after `trust_watch` ends.
+  `blocking()` still ends at its normal time, so the user can answer.
+- When the dialog is over, `trust_watch` and all key limits start again, however long it
+  took. A dialog that follows within the new `trust_watch` is answered as usual. If
+  nothing follows, a blank screen is ready only when the new `trust_watch` ends. The normal
+  composer makes it ready at once. A dialog that was answered earlier no longer counts.
+- A dialog on the screen is over when it leaves the screen. **One found only in the raw
+  output stays open until the composer or a different dialog appears, or the agent
+  exits,** because nothing else shows that it's gone. If neither is recognised, the agent
+  never becomes ready. Right after readiness, only the screen is checked, as for other dialogs.
+- Old output never counts as a new dialog or hides a newer one, even if both are in the
+  same output. If a newer dialog is found only in the raw output while this one is still on
+  the screen, it's answered once this one is gone.
+
+With steering off, the profile isn't asked, and every dialog is left to the user as before.
+**This has been tested only with a fake clock, recorded Claude 2.1.293 screens and a
+scripted agent, not with a real Claude.**
 
 Changes arrive as `Event::AgentState { id, state, blocking }` and `Event::Activity { id, state }` on all receivers (`AgentTerminal` registers its monitor receiver last, so host receivers always receive the triggering PTY output before the controller's state transition).
 
@@ -575,7 +621,7 @@ All `Duration` fields in `AgentSpec::timing` are clamped to `24 hours` at spawn.
 
 | ID | Launchers | PTY Unattended Flags / Env | Pre-trust (`FlagsOnly`) | Reset | Composer Verification |
 | --- | --- | --- | --- | --- | --- |
-| `claude` | `claude` | `--permission-mode bypassPermissions` (if `accepts_bypass_warning()`) | None (steers Trust + BypassWarning; Bypass persists in `~/.claude/settings.json`) | `/clear` | Measured (`ClaudeProfile::accepting_bypass_warning(false)` omits flag) |
+| `claude` | `claude` | `--permission-mode bypassPermissions` (if `accepts_bypass_warning()`) | None (steers Trust + BypassWarning, or [only BypassWarning](#leaving-a-startup-dialog-to-the-user); Bypass persists in `~/.claude/settings.json`) | `/clear` | Measured (`ClaudeProfile::accepting_bypass_warning(false)` omits flag) |
 | `codex` | `codex` | `--dangerously-bypass-approvals-and-sandbox` (plus `-c check_for_update_on_startup=false` always; see [updates](permissions-and-probes.md#automatic-updates)) | `-c projects={"<cwd>"={trust_level="trusted"}}` (non-persistent; skipped under `cmd.exe`) | `/clear` | Measured (also steers FullAccess & UpdatePrompt; vetoes `model: loading`) |
 | `pi` | `pi` | *(none needed)* | `--approve` (non-persistent; dialog steering uses `PiTrust::Persist` by default or `PiTrust::SessionOnly`) | `/new` | Measured (reads between `────` rules) |
 | `opencode` | `opencode` | `OPENCODE_PERMISSION={"*":"allow"}` env default | None (no startup dialog) | `/new` | **Unreadable** (`SubmitUnverified` on submit; opt-in `UnreadableComposer::EnterOnce`: one unverified Enter, `UnverifiedEnter`) |
@@ -677,6 +723,8 @@ Implement `agent::AgentProfile` (`Send + Sync`) to support another CLI or custom
   - `dialog(&self, text: &str) -> Option<Dialog>` — report startup prompts here. The startup gate can steer them using `key`. A `None` key leaves the prompt to the user. The method accepts screen text or raw rolling output, which you can normalize with `screen::normalize(text)`.
   - `input_ready(&self, screen: &str) -> bool` — recognize the ready composer; return `false` for dialogs or unreadable screens.
 - **Important defaulted methods:**
+  - `leaves_dialog_to_user(&self, kind: DialogKind) -> bool` — `true` means that the gate recognises this kind of startup dialog but never sends it a key. Always give the same answer for a kind. The default is `false`. [Rules](#leaving-a-startup-dialog-to-the-user)
+  - `leaving_trust_to_user(&self) -> Option<Arc<dyn AgentProfile>>` — a copy that leaves only `DialogKind::Trust` to the user. The default is `None`.
   - `question_dialog(&self, screen: &str) -> bool` — recognize a question currently taking keyboard input. The default returns `false`. Claude, Codex, OpenCode and Cursor override it for the measured layouts above. Use `detect::dialog_at_bottom` with markers from a recorded version of the CLI. It skips blank rows and recognized rules or box edges below the footer. A redrawn empty composer such as `❯` closes the block.
   - `launchers(&self) -> &'static [&'static str]`
   - `launch(&self, perms, trust, cwd, shell) -> LaunchPlan`

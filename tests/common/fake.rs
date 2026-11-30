@@ -33,13 +33,16 @@ pub const DIALOG_HEADER: &str = "fake trust dialog";
 /// line for the `ready` scene contains `fake-agent ready`.
 pub const READY_MARKER: &str = "fake-agent ready · esc to interrupt";
 pub const QUESTION_FOOTER: &str = "press 1 to answer";
+/// The header of the `trust-warning` scene's second dialog (normalised).
+pub const WARNING_HEADER: &str = "fake bypass warning";
 const YES: &str = "yes, trust this folder";
+const ACCEPT: &str = "yes, i accept";
 const NO: &str = "no, exit";
 
 fn pointer() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
-        Regex::new(r"[❯›>] ?(?:[0-9]+\. ?)?(yes, trust this folder|no, exit)")
+        Regex::new(r"[❯›>] ?(?:[0-9]+\. ?)?(yes, trust this folder|yes, i accept|no, exit)")
             .expect("pattern compiles")
     })
 }
@@ -50,6 +53,8 @@ pub struct FakeProfile {
     id: &'static str,
     program: String,
     args: Vec<String>,
+    /// The trust dialog is left to the user, although it still suggests a key.
+    leaves_trust: bool,
     #[cfg(feature = "questions")]
     question_reads: Option<crossbeam_channel::Sender<()>>,
     /// The question read off the screen offers a typed answer (as Claude's single-choice
@@ -72,6 +77,7 @@ impl FakeProfile {
             id: "fake",
             program,
             args,
+            leaves_trust: false,
             #[cfg(feature = "questions")]
             question_reads: None,
             #[cfg(feature = "questions")]
@@ -121,6 +127,7 @@ pub fn unlaunchable_profile() -> Arc<dyn AgentProfile> {
         id: "fake-unlaunchable",
         program: "false".into(),
         args: Vec::new(),
+        leaves_trust: false,
         #[cfg(feature = "questions")]
         question_reads: None,
         #[cfg(feature = "questions")]
@@ -148,7 +155,17 @@ impl AgentProfile for FakeProfile {
 
     fn dialog(&self, text: &str) -> Option<Dialog> {
         let text = normalize(text);
-        if !has_all(&text, &[DIALOG_HEADER, YES]) {
+        let trust = has_all(&text, &[DIALOG_HEADER, YES]);
+        let warning = has_all(&text, &[WARNING_HEADER, ACCEPT]);
+        // The latest one counts.
+        if warning && (!trust || text.rfind(WARNING_HEADER) > text.rfind(DIALOG_HEADER)) {
+            let dialog = from_last(&text, WARNING_HEADER);
+            return Some(Dialog {
+                kind: DialogKind::BypassWarning,
+                key: steer_two(dialog, pointer(), ACCEPT, NO),
+            });
+        }
+        if !trust {
             return None;
         }
         let dialog = from_last(&text, DIALOG_HEADER);
@@ -160,6 +177,17 @@ impl AgentProfile for FakeProfile {
 
     fn input_ready(&self, screen: &str) -> bool {
         normalize(screen).contains(READY_MARKER) && self.dialog(screen).is_none()
+    }
+
+    fn leaves_dialog_to_user(&self, kind: DialogKind) -> bool {
+        self.leaves_trust && kind == DialogKind::Trust
+    }
+
+    fn leaving_trust_to_user(&self) -> Option<Arc<dyn AgentProfile>> {
+        Some(Arc::new(Self {
+            leaves_trust: true,
+            ..self.clone()
+        }))
     }
 
     fn question_dialog(&self, screen: &str) -> bool {

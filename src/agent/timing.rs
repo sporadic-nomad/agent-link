@@ -16,6 +16,9 @@ use std::time::Duration;
 ///   first key after [`dialog_settle`](Self::dialog_settle) (a dialog seen inside the window
 ///   keeps it open until then). A dialog left unanswered keeps
 ///   the agent not ready (past the window) until it leaves the screen.
+/// - When a dialog that the profile leaves to the user
+///   ([`leaves_dialog_to_user`](super::AgentProfile::leaves_dialog_to_user)) is over, the
+///   window and the key budgets start again, however long that took.
 ///
 /// Every duration is capped at one day when a terminal is spawned (a larger value, e.g.
 /// `Duration::MAX` meant as "never", would overflow `Instant` arithmetic).

@@ -106,6 +106,11 @@ Call `TrustPolicy::unattended()` (`PreTrust::FlagsOnly, steer_dialogs: true`) fo
 - **Pi** answering its default `PiTrust::Persist` dialog saves `~/.pi/agent/trust.json`; use `PiProfile::with_trust(PiTrust::SessionOnly)` or `--approve` (`PreTrust::FlagsOnly`) to avoid writing `trust.json`.
 - **Codex** `-c projects=...` pre-trust flag writes nothing to disk (not used under `cmd.exe`).
 
+`steer_dialogs` covers every startup dialog. To leave only the trust dialog to the user, use
+`AgentProfile::leaving_trust_to_user()` with steering on and `PreTrust::Off`. Of the
+built-ins, only Claude supports this.
+[Rules and limits](agents-and-delivery.md#leaving-a-startup-dialog-to-the-user)
+
 ### Foreground Trust (`ForegroundPolicy`)
 
 `AgentSpec::foreground_policy` governs strict delivery (`SendOptions::strict`) and relaunch checks:

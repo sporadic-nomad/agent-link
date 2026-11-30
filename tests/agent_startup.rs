@@ -218,6 +218,99 @@ fn a_dialog_left_to_the_user_parks_until_answered() {
     screen_contains(term.terminal(), READY_MARKER, WAIT);
 }
 
+/// The trust-leaving copy of the fake's profile, as a direct child with steering on. The
+/// file records every byte that the fake reads.
+fn leaving_trust(
+    scene: &str,
+    flags: &[&str],
+    timing: Timing,
+) -> (AgentTerminal, Receiver<Event>, PathBuf, TempDir) {
+    let home = tempfile::tempdir().unwrap();
+    let log = home.path().join("input-log");
+    let mut args = vec![scene, "--input-log", log.to_str().unwrap()];
+    args.extend(flags);
+    let size = PtySize { rows: 24, cols: 80 };
+    let spec = SpawnSpec::direct(fake_agent_path(), &args, home.path(), size);
+    let profile = fake_profile(scene, flags).leaving_trust_to_user().unwrap();
+    let agent = AgentSpec {
+        timing,
+        trust: TrustPolicy::unattended(),
+        ..AgentSpec::new(profile)
+    };
+    let (term, events) = spawn_agent(spec, agent);
+    (term, events, log, home)
+}
+
+/// The user takes longer than the trust window to answer. The trust prompt never gets an
+/// automatic key. After a blank screen, the warning is accepted automatically.
+#[test]
+fn trust_is_left_to_the_user_but_the_warning_is_still_accepted() {
+    let window = Duration::from_secs(4);
+    let timing = Timing {
+        trust_watch: window,
+        // A slow first exec can't settle before the fake draws.
+        startup_max: LAUNCH_WAIT,
+        ..Timing::default()
+    };
+    let (term, events, log, _home) =
+        leaving_trust("trust-warning", &["--warning-after-ms", "1000"], timing);
+    let seen = states_until(&term, &events, LAUNCH_WAIT, |s, b| s == TrustPrompt && !b);
+    assert!(!seen.iter().any(|s| s.0 == Ready), "{seen:?}");
+    // Past the end of the window: nothing changes and nothing is typed.
+    while let Ok(event) = events.recv_timeout(window + Duration::from_millis(500)) {
+        assert!(!matches!(event, Event::AgentState { .. }), "{event:?}");
+    }
+    assert_eq!((term.state(), term.blocking()), (TrustPrompt, false));
+    screen_contains(term.terminal(), "❯ 1. No, exit", WAIT);
+    assert_eq!(fs::read(&log).unwrap(), b"");
+    // The user answers: Down to "Yes", Enter.
+    term.terminal().write(b"\x1b[B").unwrap();
+    screen_contains(term.terminal(), "❯ 2. Yes, trust this folder", WAIT);
+    assert_eq!(fs::read(&log).unwrap(), b"\x1b[B");
+    term.terminal().write(b"\r").unwrap();
+    let seen = states_until(&term, &events, LAUNCH_WAIT, is_ready);
+    // Not ready on the blank screen. The warning is masked while it's answered.
+    let blank = position(&seen, (Starting, false));
+    let warning = position(&seen, (TrustPrompt, true));
+    assert!(blank < warning, "{seen:?}");
+    assert_eq!(seen.last(), Some(&(Ready, false)), "{seen:?}");
+    screen_contains(term.terminal(), READY_MARKER, WAIT);
+    // The user's two keys, then two automatic ones for the warning.
+    assert_eq!(fs::read(&log).unwrap(), b"\x1b[B\r\x1b[B\r");
+}
+
+/// The same when the trust prompt can be found only in the raw output.
+#[test]
+fn a_raw_only_trust_prompt_is_left_to_the_user_too() {
+    let flags = ["--raw-dialog", "--warning-after-ms", "300"];
+    let (term, events, log, _home) = leaving_trust("trust-warning", &flags, long_window());
+    let seen = states_until(&term, &events, LAUNCH_WAIT, |s, b| s == TrustPrompt && !b);
+    assert!(!seen.iter().any(|s| s.0 == Ready), "{seen:?}");
+    while let Ok(event) = events.recv_timeout(Duration::from_secs(1)) {
+        assert!(!matches!(event, Event::AgentState { .. }), "{event:?}");
+    }
+    let screen = term.terminal().screen().unwrap().text();
+    assert!(!screen.to_lowercase().contains("trust"), "{screen}");
+    assert_eq!(fs::read(&log).unwrap(), b"");
+    term.terminal().write(b"\x1b[B\r").unwrap();
+    let seen = states_until(&term, &events, LAUNCH_WAIT, is_ready);
+    let warning = position(&seen, (TrustPrompt, true));
+    assert!(!seen[..warning].iter().any(|s| s.0 == Ready), "{seen:?}");
+    screen_contains(term.terminal(), READY_MARKER, WAIT);
+    assert_eq!(fs::read(&log).unwrap(), b"\x1b[B\r\x1b[B\r");
+}
+
+/// The user declines, so the agent exits. The only key it got was the user's.
+#[test]
+fn declining_a_trust_prompt_left_to_the_user_ends_the_session() {
+    let (term, events, log, _home) = leaving_trust("trust-warning", &[], Timing::default());
+    states_until(&term, &events, LAUNCH_WAIT, |s, b| s == TrustPrompt && !b);
+    term.terminal().write(b"\r").unwrap();
+    let seen = states_until(&term, &events, WAIT, |s, _| s == Exited);
+    assert!(!seen.iter().any(|s| s.0 == Ready), "{seen:?}");
+    assert_eq!(fs::read(&log).unwrap(), b"\r");
+}
+
 #[test]
 fn a_direct_agent_is_armed_at_spawn() {
     let home = tempfile::tempdir().unwrap();

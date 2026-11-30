@@ -12,7 +12,7 @@
 //! | `signals()` | no Braille title spinner; OSC 9;4 not measured; sync frames only under a VS Code identity |
 
 use std::path::Path;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 use regex::Regex;
 
@@ -537,6 +537,8 @@ fn bypass_pointer() -> &'static Regex {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ClaudeProfile {
     accept_bypass_warning: bool,
+    /// Only set by [`leaving_trust_to_user`](AgentProfile::leaving_trust_to_user).
+    leave_trust: bool,
 }
 
 impl ClaudeProfile {
@@ -550,6 +552,7 @@ impl ClaudeProfile {
     pub const fn accepting_bypass_warning(accept: bool) -> Self {
         Self {
             accept_bypass_warning: accept,
+            leave_trust: false,
         }
     }
 
@@ -732,6 +735,17 @@ impl AgentProfile for ClaudeProfile {
             return None;
         }
         self.dialog_in(&text)
+    }
+
+    fn leaves_dialog_to_user(&self, kind: DialogKind) -> bool {
+        self.leave_trust && kind == DialogKind::Trust
+    }
+
+    fn leaving_trust_to_user(&self) -> Option<Arc<dyn AgentProfile>> {
+        Some(Arc::new(Self {
+            leave_trust: true,
+            ..*self
+        }))
     }
 
     fn question_dialog(&self, screen: &str) -> bool {
@@ -1075,6 +1089,55 @@ mod tests {
             keyed(&yes_first),
             Some((DialogKind::BypassWarning, Some(TrustKey::Up)))
         );
+    }
+
+    /// The copy leaves only the trust prompt to the user. Nothing else changes, including
+    /// whether it accepts the warning.
+    #[test]
+    fn the_trust_leaving_copy_keeps_the_warning_choice() {
+        use crate::agent::{ProfileRegistry, TrustPolicy};
+
+        let kinds = [
+            DialogKind::Trust,
+            DialogKind::FullAccess,
+            DialogKind::BypassWarning,
+            DialogKind::UpdatePrompt,
+        ];
+        let left = |p: &dyn AgentProfile| kinds.map(|kind| p.leaves_dialog_to_user(kind));
+        for accept in [false, true] {
+            let original = ClaudeProfile::accepting_bypass_warning(accept);
+            assert_eq!(left(&original), [false; 4]);
+            let copy = original.leaving_trust_to_user().unwrap();
+            let again = copy.leaving_trust_to_user().unwrap();
+            for copy in [copy, again] {
+                assert_eq!(copy.id(), original.id());
+                assert_eq!(left(copy.as_ref()), [true, false, false, false]);
+                for text in [
+                    screen(&[" ❯ No, exit", "   Yes, I trust this folder"]),
+                    screen(&["   No, exit", " ❯ Yes, I trust this folder"]),
+                    screen(&["   No, exit", "   Yes, I trust this folder"]),
+                    warning(&["  ❯ No, exit", "    Yes, I accept"]),
+                    warning(&["    No, exit", "  ❯ Yes, I accept"]),
+                    "Claude Code\n esc to interrupt".into(),
+                ] {
+                    assert_eq!(copy.classify(&text), original.classify(&text), "{text}");
+                }
+                let launch = |p: &dyn AgentProfile| {
+                    let (perms, trust) = (Permissions::Unattended, TrustPolicy::unattended());
+                    p.launch(&perms, &trust, Path::new("/x"), ShellKind::Posix)
+                };
+                assert_eq!(launch(copy.as_ref()), launch(&original));
+            }
+        }
+        // The built-in constructors still leave nothing to the user.
+        assert_eq!(left(&ClaudeProfile::new()), [false; 4]);
+        let builtin = ProfileRegistry::builtin();
+        for id in builtin.ids() {
+            let profile = builtin.get(&id).unwrap();
+            let copy = profile.leaving_trust_to_user();
+            assert_eq!(copy.is_some(), id == "claude", "{id}");
+            assert_eq!(left(profile.as_ref()), [false; 4], "{id}");
+        }
     }
 
     #[test]

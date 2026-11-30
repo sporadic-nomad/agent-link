@@ -208,6 +208,55 @@ fn no_in_the_trust_dialog_says_bye_and_exits_1() {
     assert!(!screen.bracketed_paste, "bracketed paste is off after exit");
 }
 
+/// The profile reads both prompts, and the latest one counts. `--raw-dialog` keeps the
+/// trust dialog off the screen, but not out of the output.
+#[test]
+fn the_warning_follows_the_trust_dialog() {
+    let profile = fake_profile("trust-warning", &[]);
+    let (term, events, _home) = direct(&["trust-warning", "--warning-after-ms", "300"]);
+    screen_contains(&term, "❯ 1. No, exit", LAUNCH_WAIT);
+    assert_eq!(
+        profile.classify(&term.screen().unwrap().text()),
+        dialog(TrustKey::Down)
+    );
+    term.write(b"\x1b[B\r").unwrap();
+    let blank = wait_screen(&term, WAIT, |s| {
+        profile.classify(&s.text()) == ScreenState::Unknown
+    });
+    assert_eq!(content(&blank), ["fake-agent v1 (trust-warning)"]);
+    let screen = screen_contains(&term, "fake bypass warning", WAIT);
+    assert_eq!(
+        content(&screen)[1..],
+        [
+            "fake bypass warning",
+            "❯ 1. No, exit",
+            "  2. Yes, I accept",
+            "enter to confirm"
+        ]
+    );
+    let warning = |key| {
+        ScreenState::Dialog(Dialog {
+            kind: DialogKind::BypassWarning,
+            key: Some(key),
+        })
+    };
+    assert_eq!(profile.classify(&screen.text()), warning(TrustKey::Down));
+    term.write(TrustKey::Down.bytes()).unwrap();
+    let screen = screen_contains(&term, "❯ 2. Yes, I accept", WAIT);
+    assert_eq!(profile.classify(&screen.text()), warning(TrustKey::Enter));
+    term.write(b"\x1b[A\r").unwrap();
+    assert_eq!(exit_code(&term, &events), Some(1), "No in the warning");
+
+    let (term, events, _home) = direct(&["trust-warning", "--raw-dialog"]);
+    let raw = common::output_until(&events, "confirm\x1b[2;1H\x1b[2K");
+    let trust = profile.dialog(&raw).unwrap();
+    assert_eq!(ScreenState::Dialog(trust), dialog(TrustKey::Down));
+    let text = term.screen().unwrap().text();
+    assert_eq!(profile.classify(&text), ScreenState::Unknown, "{text}");
+    term.write(b"\x1b[B\r").unwrap();
+    screen_contains(&term, "fake bypass warning", WAIT);
+}
+
 #[test]
 fn the_question_scenes_wait_for_a_typed_answer() {
     for (scene, trigger, draft) in [

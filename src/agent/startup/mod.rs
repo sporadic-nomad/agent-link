@@ -20,9 +20,24 @@
 //! short while after readiness the screen is still checked for a dialog (codex draws a
 //! ready-looking composer before its dialogs).
 //!
+//! With steering on, the profile can leave a kind of dialog to the user
+//! (`leaves_dialog_to_user`). It never gets a key, and it's **pending** until it ends:
+//! - Found on the screen: until it leaves the screen. Each check that still shows it clears
+//!   its raw output, so that it can't be found there afterwards. A newer dialog stays.
+//! - Found only in the raw output: until the composer or another dialog appears, or the
+//!   agent exits. Nothing else can show that it's gone.
+//!
+//! While it's pending, raw output is collected even after the window, and no timer readies
+//! the gate. `blocking` lifts as usual. When it ends, the window and the key budgets start
+//! again before any other dialog is handled, and what came before no longer counts towards
+//! readiness. Output is kept, but its old matches don't count again (`pending`). After
+//! readiness, only the screen is read, as for any other dialog.
+//!
 //! Profile code is host code: a panic in it is caught, reported once, and the profile is
-//! not called again (screens read as unknown; readiness falls back to the timers).
+//! not called again (screens read as unknown; readiness falls back to the timers). If a
+//! dialog was pending, the window starts again first.
 
+mod pending;
 #[cfg(test)]
 mod replay_tests;
 mod rolling;
@@ -32,6 +47,7 @@ mod tests;
 use std::hash::{Hash, Hasher};
 use std::time::{Duration, Instant};
 
+use pending::{OldMatches, Pending};
 use rolling::{RollingText, Utf8Stream};
 
 use super::{AgentProfile, AgentState, Dialog, DialogKind, ScreenState, Timing, TrustKey};
@@ -102,6 +118,14 @@ pub(crate) struct StartupGate {
     dialog_watch_until: Option<Instant>,
     decoder: Utf8Stream,
     output: RollingText,
+    /// Where `output` ended at the last check.
+    checked: u64,
+    /// The dialog left to the user that hasn't ended yet. Only with steering on.
+    pending: Option<Pending>,
+    /// Which matches in `output` are older than a dialog that ended.
+    old: OldMatches,
+    /// Chunks that the screen of the next check already shows, but `on_output` hasn't had.
+    unread: u64,
     /// The current screen's last classification.
     last_screen: ScreenState,
     approve_attempts: u32,
@@ -152,6 +176,10 @@ impl StartupGate {
             dialog_watch_until: None,
             decoder: Utf8Stream::default(),
             output: RollingText::new(cap),
+            checked: 0,
+            pending: None,
+            old: OldMatches::default(),
+            unread: 0,
             last_screen: ScreenState::Unknown,
             approve_attempts: 0,
             dialog_seen_at: None,
@@ -191,7 +219,7 @@ impl StartupGate {
     }
 
     /// `Exited` once the session ended; `ShellOnly` while no agent runs; `Ready`; a dialog
-    /// on the last screen read ⇒ `TrustPrompt`; else `Starting`.
+    /// on the last screen read, or a pending one ⇒ `TrustPrompt`; else `Starting`.
     pub(crate) fn state(&self) -> AgentState {
         if self.ended {
             AgentState::Exited
@@ -199,7 +227,7 @@ impl StartupGate {
             AgentState::ShellOnly
         } else if self.ready {
             AgentState::Ready
-        } else if matches!(self.last_screen, ScreenState::Dialog(_)) {
+        } else if self.unanswered().is_some() {
             AgentState::TrustPrompt
         } else {
             AgentState::Starting
@@ -242,6 +270,8 @@ impl StartupGate {
         self.ready_evidence = false;
         self.decoder.reset();
         self.output.clear();
+        self.pending = None;
+        self.old.clear();
         self.last_screen = ScreenState::Unknown;
         self.fresh_budgets();
     }
@@ -297,11 +327,12 @@ impl StartupGate {
         self.output.clear();
     }
 
-    /// The dialog the last screen read showed.
-    fn dialog_on_screen(&self) -> Option<Dialog> {
+    /// The dialog that keeps the gate from being ready: the one the last screen read
+    /// showed, or a pending one.
+    fn unanswered(&self) -> Option<DialogKind> {
         match self.last_screen {
-            ScreenState::Dialog(dialog) => Some(dialog),
-            _ => None,
+            ScreenState::Dialog(dialog) => Some(dialog.kind),
+            _ => self.pending.map(|pending| pending.kind),
         }
     }
 
@@ -310,22 +341,30 @@ impl StartupGate {
     }
 
     /// `noteOutput`, raw bookkeeping per chunk: the rolling buffer for the whole trust
-    /// window — independent of readiness, which can come during the pause between the
-    /// shell's echo of the launch line and the agent's dialog — and, until ready, the
-    /// quiet countdown. Output is decoded only for the buffer (the window reopens with a
+    /// window, and while a dialog is pending — independent of readiness, which can come
+    /// during the pause between the shell's echo of the launch line and the agent's dialog
+    /// — and, until ready, the quiet countdown. Output is decoded only for the buffer (the window reopens with a
     /// fresh decoder).
     pub(crate) fn on_output(&mut self, bytes: &[u8], now: Instant) {
         if !self.running {
             return;
         }
-        if self.window_open(now) {
+        if self.window_open(now) || self.pending.is_some() {
             let text = self.decoder.decode(bytes);
             self.output.push(&text);
         }
+        self.old.chunk_read(&self.output);
         if self.ready {
             return;
         }
         self.quiet_deadline = Some(now + self.timing.startup_quiet);
+    }
+
+    /// Call before each check: how many chunks its screen already shows that
+    /// [`on_output`](Self::on_output) hasn't had yet. The screen can be ahead of the
+    /// monitor.
+    pub(crate) fn set_unread_chunks(&mut self, chunks: u64) {
+        self.unread = chunks;
     }
 
     /// `evaluateStartupScreen` on `screen` (the current screen's rows joined by `\n`):
@@ -347,8 +386,20 @@ impl StartupGate {
         }
         if self.ready {
             self.watch_after_ready(screen, profile, now);
-            return;
+        } else {
+            self.evaluate_startup(screen, profile, now);
         }
+        self.checked = self.output.end();
+        if self.profile_failed {
+            // Nothing can tell any more when a dialog is gone, so only the timers are left.
+            self.last_screen = ScreenState::Unknown;
+            if self.pending.is_some() {
+                self.end_pending(now);
+            }
+        }
+    }
+
+    fn evaluate_startup(&mut self, screen: &str, profile: &dyn AgentProfile, now: Instant) {
         let state = guard(&mut self.profile_failed, &mut self.out, || {
             profile.classify(screen)
         })
@@ -360,8 +411,7 @@ impl StartupGate {
                 // bypass warning): it gets its own budgets.
                 self.fresh_budgets();
             }
-            self.saw_dialog = true;
-            self.approve(dialog, screen, now);
+            self.dialog_found(dialog, true, screen, profile, now);
             return;
         }
         if matches!(prev, ScreenState::Dialog(_)) {
@@ -370,23 +420,131 @@ impl StartupGate {
             self.fresh_budgets();
         }
         if state == ScreenState::InputReady {
+            self.pending = None;
             self.saw_ready = true;
             self.ready_evidence = true;
             self.mark_ready(now);
             return;
         }
+        if self.pending.is_some_and(|pending| pending.on_screen) {
+            self.end_pending(now);
+        }
         // Unknown: the raw buffer may hold a dialog the screen read missed (detection only —
-        // stale buffer text never holds readiness back).
-        if self.window_open(now) {
-            let found = guard(&mut self.profile_failed, &mut self.out, || {
-                profile.dialog(self.output.text())
-            });
-            if let Some(dialog) = found.flatten() {
-                self.saw_dialog = true;
-                let source = self.output.text().to_owned();
-                self.approve(dialog, &source, now);
+        // stale buffer text never holds readiness back, unless the dialog is left to the
+        // user).
+        if self.window_open(now) || self.pending.is_some() {
+            if let Some((dialog, from)) = self.dialog_in_output(profile) {
+                let source = self.output.since(from).to_owned();
+                self.dialog_found(dialog, false, &source, profile, now);
             }
         }
+    }
+
+    /// The latest dialog in the raw buffer that isn't an old match, and the position that
+    /// it was read from.
+    fn dialog_in_output(&mut self, profile: &dyn AgentProfile) -> Option<(Dialog, u64)> {
+        let mut from = self.output.start();
+        // Each round skips one kind's old matches, so this ends.
+        loop {
+            let found = guard(&mut self.profile_failed, &mut self.out, || {
+                profile.dialog(self.output.since(from))
+            });
+            let dialog = found.flatten()?;
+            match self.old.end(dialog.kind) {
+                Some(end) if end > from => from = end,
+                _ => return Some((dialog, from)),
+            }
+        }
+    }
+
+    /// A dialog was found on the screen, or only in the raw buffer. `source` is the text it
+    /// was read from. If a different dialog was pending, that one ends first, so the limits
+    /// start again before this one's keys are handled.
+    fn dialog_found(
+        &mut self,
+        dialog: Dialog,
+        on_screen: bool,
+        source: &str,
+        profile: &dyn AgentProfile,
+        now: Instant,
+    ) {
+        self.saw_dialog = true;
+        let kind = dialog.kind;
+        let Some(left) = self.left_to_user(kind, profile) else {
+            return; // The profile panicked: no key.
+        };
+        if self.pending.is_some_and(|pending| pending.kind != kind) {
+            self.end_pending(now);
+        }
+        if left {
+            self.keep_pending(kind, on_screen, profile, now);
+        }
+        self.approve(dialog, left, source, now);
+    }
+
+    /// Whether the profile leaves this kind to the user. Nothing is answered with steering
+    /// off, so the profile isn't asked then, or again about a pending dialog. `None`: it
+    /// panicked, now or before.
+    fn left_to_user(&mut self, kind: DialogKind, profile: &dyn AgentProfile) -> Option<bool> {
+        if !self.steer_dialogs {
+            return Some(false);
+        }
+        if self.pending.is_some_and(|pending| pending.kind == kind) {
+            return Some(true);
+        }
+        guard(&mut self.profile_failed, &mut self.out, || {
+            profile.leaves_dialog_to_user(kind)
+        })
+    }
+
+    /// The dialog left to the user is there at this check. On the screen, this clears its
+    /// raw output, unless that holds a newer dialog, which is found once this one is gone.
+    fn keep_pending(
+        &mut self,
+        kind: DialogKind,
+        on_screen: bool,
+        profile: &dyn AgentProfile,
+        now: Instant,
+    ) {
+        let first = self.pending.is_none();
+        let first_on_screen = !self.pending.is_some_and(|pending| pending.on_screen);
+        if first && !self.window_open(now) {
+            // Nothing was collected since the window closed.
+            self.decoder.reset();
+            self.output.clear();
+        }
+        self.pending = Some(Pending { kind, on_screen });
+        if !on_screen {
+            return;
+        }
+        if first_on_screen {
+            // What the last check had read is older than this dialog.
+            self.output.drop_before(self.checked);
+        }
+        let newer = self
+            .dialog_in_output(profile)
+            .is_some_and(|(dialog, _)| dialog.kind != kind);
+        if !newer {
+            self.output.clear();
+        }
+    }
+
+    /// The pending dialog ended. Its matches in the output are old from now on. The trust
+    /// window and every key limit start again, and a dialog answered earlier no longer
+    /// counts towards readiness. The output and the decoder are kept: what arrived with the
+    /// change may be part of the next dialog. `blocking` and its timers don't change.
+    fn end_pending(&mut self, now: Instant) {
+        let Some(pending) = self.pending.take() else {
+            return;
+        };
+        self.old.ended(pending.kind, &self.output, self.unread);
+        self.trust_watch_until = Some(now + self.timing.trust_watch);
+        self.trust_confirmed = false;
+        self.fresh_budgets();
+        self.note(format!(
+            "{:?} dialog left to the user is over: startup limits restarted",
+            pending.kind
+        ));
     }
 
     /// Not in the panel's gate: while the post-ready watch runs, a dialog on the current
@@ -409,19 +567,26 @@ impl StartupGate {
         self.fresh_budgets();
         self.open_window(now);
         self.max_deadline = Some(now + self.timing.startup_max);
-        self.saw_dialog = true;
         self.note(format!(
             "{:?} dialog after ready: not ready until it is answered",
             dialog.kind
         ));
-        self.approve(dialog, screen, now);
+        self.dialog_found(dialog, true, screen, profile, now);
     }
 
     /// `approveTrustPrompt`: one bounded step toward the profile's answer — an arrow key
     /// toward the wanted option, or Enter once it is selected. `source` is the text the
-    /// dialog was read from.
-    fn approve(&mut self, dialog: Dialog, source: &str, now: Instant) {
+    /// dialog was read from. Not in the panel's gate: nothing for a dialog that the profile
+    /// leaves to the user (`left`), whatever key it suggests.
+    fn approve(&mut self, dialog: Dialog, left: bool, source: &str, now: Instant) {
         if !self.running {
+            return;
+        }
+        if left {
+            self.note_once(format!(
+                "{:?} dialog: the profile leaves it to the user",
+                dialog.kind
+            ));
             return;
         }
         if !self.window_open(now) {
@@ -560,13 +725,14 @@ impl StartupGate {
     /// `markAgentReady`: the startup UI settled. The overlay lifts; input waits until a
     /// dialog was answered, the ready screen was seen, or the trust window is over — and,
     /// unlike the panel's gate, never while the last screen read shows a dialog (parked in
-    /// `TrustPrompt` until it leaves the screen; the next output re-runs the evaluation).
+    /// `TrustPrompt` until it leaves the screen; the next output re-runs the evaluation) or
+    /// a dialog left to the user is pending.
     fn mark_ready(&mut self, now: Instant) {
         self.quiet_deadline = None;
         self.max_deadline = None;
         self.settled = true;
         self.blocking = false;
-        if self.dialog_on_screen().is_some() {
+        if self.unanswered().is_some() {
             return;
         }
         if !self.trust_confirmed && !self.ready_evidence && self.window_open(now) {
@@ -635,10 +801,15 @@ impl StartupGate {
                     self.report_markers(at);
                     if self.settled && !self.ready {
                         self.mark_ready(at);
-                        if let Some(dialog) = self.dialog_on_screen() {
+                        if let ScreenState::Dialog(dialog) = self.last_screen {
                             self.note(format!(
                                 "trust window over with a {:?} dialog on screen: not ready until it leaves the screen",
                                 dialog.kind
+                            ));
+                        } else if let Some(pending) = self.pending {
+                            self.note(format!(
+                                "trust window over with a {:?} dialog only in the raw output: not ready until the composer or another dialog appears",
+                                pending.kind
                             ));
                         }
                     }

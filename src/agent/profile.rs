@@ -7,6 +7,7 @@
 
 use std::fmt;
 use std::path::Path;
+use std::sync::Arc;
 
 use super::launch::{
     check_overrides, env_keys, merge_launch_env, refuse_end_of_options, split_operands,
@@ -664,6 +665,26 @@ pub trait AgentProfile: Send + Sync {
     /// the next key toward the profile's answer. When `text` holds several dialogs (a
     /// rolling buffer), the latest one counts.
     fn dialog(&self, text: &str) -> Option<Dialog>;
+
+    /// Whether this kind of startup dialog is always left to the user. With
+    /// [`TrustPolicy::steer_dialogs`] on, the startup gate still recognises the dialog, but
+    /// never sends it a key, whatever key [`dialog`](Self::dialog) suggests. The agent isn't
+    /// ready until the dialog is gone, however long that takes. Its startup limits then
+    /// start again, so a dialog that follows can still be answered. With steering off, the
+    /// gate doesn't ask, because it answers nothing. Always give the same answer for a kind.
+    /// Default: `false`.
+    fn leaves_dialog_to_user(&self, _kind: DialogKind) -> bool {
+        false
+    }
+
+    /// A copy of this profile that leaves only [`DialogKind::Trust`] to the user, and
+    /// otherwise works the same. A host can use it, with steering on, in a folder that it
+    /// mustn't trust by itself. Don't add pre-trust flags there. Default: `None`, for a
+    /// profile that has no such copy. Of the built-ins, only Claude has one, and it still
+    /// accepts the bypass warning if this profile does.
+    fn leaving_trust_to_user(&self) -> Option<Arc<dyn AgentProfile>> {
+        None
+    }
 
     /// The ready composer is on `screen`. Pass the **current screen** only, never a rolling
     /// buffer: old output in a buffer can fake readiness under a dialog. Return false
