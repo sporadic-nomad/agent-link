@@ -73,9 +73,6 @@ pub(super) fn preview(
             if !launch.extra_args.is_empty() || !launch.field_args.is_empty() {
                 options.extra_args.extend_from_slice(&launch.field_args);
                 options.extra_args.extend_from_slice(&launch.extra_args);
-                if options.extra_args.iter().any(|arg| arg == "--") {
-                    return Err(ArgumentProblem::Reserved("--".into()).into());
-                }
                 RpcLaunch::for_profile(profile, &options).map_err(|error| match error {
                     agent_link::Error::ManagedArgument(name) => {
                         ArgumentProblem::Reserved(name.into()).into()

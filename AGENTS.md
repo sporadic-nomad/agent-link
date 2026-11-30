@@ -43,7 +43,9 @@ optional display snapshots are fenced to output but are not parser checkpoints.
 The separate `agent-link-config` crate (`config/`) holds agent settings for a host's UI.
 For now, it describes each driver (`DriverRegistry`), checks the host's roles, accounts
 folder and secret store (`Host`), and loads and changes the saved settings in a repository
-that the host implements (`SettingsStore`). It creates private account folders and manages versioned secrets. Its worker starts lazily.
+that the host implements (`SettingsStore`). Its launch resolver selects an instance, applies
+overrides and builds redacted previews and conversation bindings without reading secrets.
+The crate also creates private account folders and manages versioned secrets. Its secret worker starts lazily.
 Use the repository's journal guards across engines, and call `start_secret_recovery()` at host startup. It uses only `agent-link`'s `agent` feature. Like the core, it must stay generic: hosts supply every
 role, label, folder and service name. It can't be published until an `agent-link` release
 has the APIs it uses.
@@ -195,7 +197,7 @@ that merely reproduce an implementation expression or unnecessarily expose priva
 | Application tool attachment/configuration | `src/tools/tests.rs`, `tests/tool_attachments.rs`; affected native adapter tests for MCP admission |
 | Async adapters or cancellation | `tests/tokio_api.rs` and async module tests |
 | README and runnable examples | `tests/readme.rs`, `tests/example_behaviors.rs` and the compiled examples |
-| Driver descriptions, form fields, host configuration, saved settings, changes or account rules | `cargo test --locked -p agent-link-config --all-features -- --test-threads=1` (`config/tests/document.rs` has the exact saved format, and `config/tests/mutations.rs` the exact form of each change) |
+| Driver descriptions, form fields, host configuration, saved settings, changes, account rules or launch resolution | `cargo test --locked -p agent-link-config --all-features -- --test-threads=1` (`config/tests/document.rs` has the exact saved format, `config/tests/mutations.rs` covers the exact form of each change, and `config/tests/resolve.rs` covers launch resolution) |
 | HTTP/SSE presentation | `cargo test --locked -p agent-link-http --all-features -- --test-threads=1`; offline bounded socket fixtures |
 | Local daemon/IPC | `cargo test --locked -p agent-link-daemon --all-features -- --test-threads=1`; offline bounded IPC/process fixtures |
 | Durable supervision, ownership or persistence | `cargo test --locked -p agent-link-supervisor --all-features -- --test-threads=1`; isolated ledger and crash/launcher fixtures |

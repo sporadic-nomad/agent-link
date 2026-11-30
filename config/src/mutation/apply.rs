@@ -123,8 +123,13 @@ impl<'a> Change<'a> {
                 crate::check::check_optional(&value)
                     .map_err(|why| invalid(&id, "extra_args", why))?;
                 let profile = drivers.profile(&driver.id).expect("registered driver");
-                crate::resolve::extra_args(driver, profile.as_ref(), value.as_deref(), None)
-                    .map_err(|why| rejected(&id, "extra_args", why))?;
+                crate::resolve::check_extra_args_edit(
+                    driver,
+                    profile.as_ref(),
+                    instance,
+                    value.as_deref(),
+                )
+                .map_err(|why| rejected(&id, "extra_args", why))?;
                 instance.extra_args = value;
             }
             M::SetInstanceCredentialInheritance {

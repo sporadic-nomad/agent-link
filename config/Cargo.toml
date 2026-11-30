@@ -25,7 +25,7 @@ serde = { version = "1", features = ["derive"] }
 # number in an unknown driver's settings can change each time they're loaded and saved.
 serde_json = { version = "1", features = ["float_roundtrip"] }
 thiserror = "2"
-# Already used in the workspace. Split words without invoking a shell.
+# SHA-256 fingerprints for account and launch keys.
 sha2 = "0.10.9"
 
 [target.'cfg(unix)'.dependencies]

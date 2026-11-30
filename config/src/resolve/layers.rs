@@ -102,11 +102,12 @@ pub(super) fn choices(
         // Restoring both instance defaults restores their configured pairing. An
         // explicit choice of that same model still needs evidence to carry an effort.
         if instance_model && instance_effort {
+            effort = base_effort;
             effort_model = base_model;
         }
         if let Some(previous) = effort {
             let known = model.and_then(|m| status.model_efforts.get(m));
-            if (effort_model != model || (once && effort_inherited))
+            if (effort_model != model || (once && effort_inherited && !instance_effort))
                 && !(support.efforts.contains(previous)
                     && known.is_some_and(|v| v.contains(previous)))
             {

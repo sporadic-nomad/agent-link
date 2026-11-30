@@ -126,6 +126,26 @@ impl Fixture {
                 .register(profile.driver().without_terminal())
                 .unwrap();
         }
+        registry
+            .register(
+                TestProfile {
+                    terminal_args: &["--", "operand"],
+                    incompatible_args: Some(("--first", "--second")),
+                    ..TestProfile::new("operands")
+                }
+                .driver()
+                .with_field(FieldDescriptor::text(
+                    "first_field",
+                    "First",
+                    FieldTarget::argument("--first"),
+                ))
+                .with_field(FieldDescriptor::switch(
+                    "second_field",
+                    "Second",
+                    FieldTarget::argument("--second"),
+                )),
+            )
+            .unwrap();
         let config = HostConfig::new(
             vec![RoleDescriptor::new(
                 role(),
@@ -1136,6 +1156,8 @@ fn combined_field_and_operator_args_obey_the_profile_on_both_transports() {
     f.edit("robot")
         .driver_fields
         .insert("detail".into(), StoredValue::plain(PRIVATE));
+    let err = edit_extra(&f, "robot", Some("--alternate")).unwrap_err();
+    assert!(!format!("{err:?}{err}").contains(PRIVATE));
     f.edit("robot").extra_args = Some("--alternate".into());
     for transport in [Terminal, AppSession] {
         let err = f.get(direct("robot"), transport, &[], None).unwrap_err();
@@ -1218,6 +1240,122 @@ fn null_saved_selection_effort_and_servers_inherit() {
             .unwrap_err(),
         ResolveError::UnsupportedMcp
     );
+}
+
+/// Exercise the public editor against the current fixture at revision 9.
+fn edit_extra(
+    f: &Fixture,
+    agent: &str,
+    value: Option<&str>,
+) -> Result<MutationOutcome, MutationError> {
+    let repo = MemoryRepository::with_row(9, serde_json::to_string(&f.settings).unwrap());
+    let before = repo.row();
+    let change = MutationRequest::from_json(json!({"expected_revision":9,"mutation":{
+        "type":"set_instance_extra_args","instance_id":agent,"value":value}}))
+    .unwrap();
+    let outcome = SettingsStore::new(f.host.clone(), repo.clone()).mutate(
+        change,
+        &MutationContext::new(f.host.drivers(), None, |_| None),
+    );
+    if outcome.is_err() {
+        assert_eq!(repo.row(), before);
+    }
+    outcome
+}
+
+#[test]
+fn resetting_to_instance_model_restores_its_own_effort() {
+    let mut f = Fixture::new();
+    let i = f.edit("robot");
+    i.model = Some("base".into());
+    i.model_options.insert("effort".into(), "deep".into());
+    let reset = LaunchPatch {
+        model: Some(None),
+        ..Default::default()
+    };
+    let saved = [patch(Some("unknown"), None)];
+    let base = f.launch("robot");
+    for (earlier, inherited) in [(saved.as_slice(), false), (&[][..], true)] {
+        let r = resolve(
+            &f.host,
+            &f.settings,
+            direct("robot"),
+            AppSession,
+            LaunchOverrides {
+                saved: earlier,
+                once: Some(&reset),
+                effort_inherited: inherited,
+            },
+            &f.status,
+        )
+        .unwrap();
+        assert_eq!(r.record(), base.record());
+        assert_eq!(r.launch_key(), base.launch_key());
+    }
+}
+
+#[test]
+fn terminal_separator_edits_and_launches_respect_trailing_operands() {
+    let mut f = Fixture::new();
+    for agent in ["cursor", "claude", "operands"] {
+        let args = "-- hello";
+        match agent {
+            "cursor" => f.settings = edit_extra(&f, agent, Some(args)).unwrap().settings,
+            _ => {
+                let err = edit_extra(&f, agent, Some(args)).unwrap_err();
+                assert!(err.to_string().contains("--"));
+                f.edit(agent).extra_args = Some(args.into());
+            }
+        }
+        let result = f.get(direct(agent), Terminal, &[], None);
+        if agent == "operands" {
+            assert_eq!(
+                result.unwrap_err(),
+                ResolveError::Arguments(ArgumentProblem::Reserved("--".into()))
+            );
+        } else {
+            assert_eq!(result.unwrap().extra_args(), ["--", "hello"]);
+        }
+    }
+}
+
+#[test]
+fn field_only_conflicts_name_fields_and_allow_independent_argument_edits() {
+    let mut f = Fixture::new();
+    let fields = &mut f.edit("operands").driver_fields;
+    fields.insert("first_field".into(), StoredValue::plain(PRIVATE));
+    fields.insert("second_field".into(), StoredValue::plain(true));
+    for extra in [Some("--additional"), None] {
+        f.settings = edit_extra(&f, "operands", extra).unwrap().settings;
+        assert_eq!(
+            f.settings.instances[&id("operands")].extra_args.as_deref(),
+            extra
+        );
+        let err = f.get(direct("operands"), Terminal, &[], None).unwrap_err();
+        let message = err.to_string();
+        assert!(
+            message.contains("first_field") && message.contains("second_field"),
+            "{message}"
+        );
+        assert!(!message.contains("extra arguments"));
+        assert!(!format!("{err:?}{err}").contains(PRIVATE));
+    }
+}
+
+#[test]
+fn field_separators_name_the_field_on_transports_that_refuse_them() {
+    let mut f = Fixture::new();
+    for (agent, field, transport) in [
+        ("robot", "detail", AppSession),
+        ("operands", "first_field", Terminal),
+    ] {
+        f.edit(agent)
+            .driver_fields
+            .insert(field.into(), StoredValue::plain("--"));
+        let err = f.get(direct(agent), transport, &[], None).unwrap_err();
+        assert_eq!(err, ResolveError::Field(field.into()));
+        assert!(edit_extra(&f, agent, Some("--additional")).is_ok());
+    }
 }
 
 #[test]

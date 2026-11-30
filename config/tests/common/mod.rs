@@ -52,6 +52,8 @@ pub struct TestProfile {
     pub incompatible_args: Option<(&'static str, &'static str)>,
     /// Variables that its RPC launches always set.
     pub rpc_env: &'static [&'static str],
+    /// Initial terminal arguments, including any operands after the options.
+    pub terminal_args: &'static [&'static str],
     /// Variables that its terminal launches always set.
     pub terminal_env: &'static [&'static str],
     /// Variables that its terminal launches set only if the host doesn't.
@@ -122,6 +124,11 @@ impl AgentProfile for TestProfile {
 
     fn launch(&self, _: &Permissions, _: &TrustPolicy, _: &Path, _: ShellKind) -> LaunchPlan {
         let mut plan = LaunchPlan::new(self.id.as_str());
+        plan.args = self
+            .terminal_args
+            .iter()
+            .map(|arg| arg.to_string())
+            .collect();
         plan.env = pairs(self.terminal_env);
         plan.env_defaults = pairs(self.terminal_env_defaults);
         plan

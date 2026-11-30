@@ -78,7 +78,8 @@ pub enum ArgumentProblem {
     Conflict(String),
 }
 
-pub(crate) use arguments::extra_args;
+pub(crate) use arguments::check_extra_args_edit;
+use arguments::extra_args;
 
 /// Local admission failures. Only the requested instance is examined.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -129,6 +130,9 @@ pub enum ResolveError {
     /// One registered field cannot be applied to this launch.
     #[error("this launch cannot apply the {0} field")]
     Field(String),
+    /// The profile refused the active argument fields together. Only field keys are reported.
+    #[error("this launch cannot combine the configured fields {}", .0.join(", "))]
+    FieldCombination(Vec<String>),
     /// The profile refused the resolved settings for this transport.
     #[error("the profile refuses the selected launch options")]
     ProfileChoice,
@@ -334,12 +338,14 @@ fn resolve_for(
         support,
         changes.effort_inherited,
     )?;
+    let field_args = arguments::field_args(driver, profile.as_ref(), instance, transport)?;
     let args = extra_args(
         driver,
         profile.as_ref(),
         instance.extra_args.as_deref(),
         Some(transport),
     )?;
+    arguments::check_combined(driver, profile.as_ref(), &field_args, &args)?;
     let version = status
         .cli_version
         .as_deref()
@@ -357,7 +363,7 @@ fn resolve_for(
             .inherit_credentials
             .unwrap_or(account_decision.is_none()),
         extra_args: args,
-        field_args: vec![],
+        field_args,
         environment: BTreeMap::new(),
     };
     for var in &instance.environment {
@@ -367,12 +373,7 @@ fn resolve_for(
             .environment
             .insert(var.name.clone(), var.value.clone());
     }
-    apply_fields(&mut inputs, instance, driver, profile.as_ref())?;
-    if !inputs.field_args.is_empty() {
-        let mut words = inputs.field_args.clone();
-        words.extend_from_slice(&inputs.extra_args);
-        arguments::check_profile(driver, profile.as_ref(), &words)?;
-    }
+    apply_field_environment(&mut inputs, instance, driver);
     let mut env_keys: BTreeSet<_> = inputs.environment.keys().cloned().collect();
     if instance.config_dir.is_some() {
         env_keys.extend(driver.config_dir_env.clone());
@@ -428,46 +429,27 @@ fn active_field<'a>(instance: &'a AgentInstanceConfig, key: &str) -> Option<&'a 
         .filter(|v| !matches!(v, StoredValue::Plain { value } if value.as_bool() == Some(false)))
 }
 
-/// Unknown saved fields are preserved by storage and never applied. Validate the actual
-/// option/value pair: registration only tried a sample with this profile.
-fn apply_fields(
+/// Add the environment fields registered for this transport. Secret entries stay references.
+fn apply_field_environment(
     inputs: &mut ResolvedInputs,
     instance: &AgentInstanceConfig,
     driver: &DriverDescriptor,
-    profile: &dyn AgentProfile,
-) -> Result<(), ResolveError> {
+) {
     for field in &driver.fields {
-        let Some(value) = active_field(instance, &field.key) else {
+        let FieldTarget::Environment { name } = &field.target else {
             continue;
         };
         if !field.transports.contains(&inputs.transport) {
             continue;
         }
-        let refused = || ResolveError::Field(field.key.clone());
-        match &field.target {
-            FieldTarget::Environment { name } => {
-                let value = match value {
-                    StoredValue::Plain { value } if value.as_bool() == Some(true) => {
-                        StoredValue::plain("1")
-                    }
-                    value => value.clone(),
-                };
-                inputs.environment.insert(name.clone(), value);
-            }
-            FieldTarget::Argument { option } => {
-                let StoredValue::Plain { value } = value else {
-                    return Err(refused());
-                };
-                let start = inputs.field_args.len();
-                inputs.field_args.push(option.clone());
-                if let Some(text) = value.as_str() {
-                    inputs.field_args.push(text.into());
+        if let Some(value) = active_field(instance, &field.key) {
+            let value = match value {
+                StoredValue::Plain { value } if value.as_bool() == Some(true) => {
+                    StoredValue::plain("1")
                 }
-                profile
-                    .check_user_args(&inputs.field_args[start..])
-                    .map_err(|_| refused())?;
-            }
+                value => value.clone(),
+            };
+            inputs.environment.insert(name.clone(), value);
         }
     }
-    Ok(())
 }
