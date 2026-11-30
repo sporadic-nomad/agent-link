@@ -4,10 +4,11 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{OsStr, OsString};
+use std::hash::{BuildHasher, Hasher, RandomState};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::Path;
 use std::process::Command;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use agent_link::Error;
 use agent_link::env::EnvPolicy;
@@ -18,7 +19,7 @@ use crossbeam_channel::Receiver;
 
 use super::common::logger;
 use super::common::startup::{
-    Home, Report, SYSTEM_PATH, Shell, installed, login_shells, wait_for, write_exec,
+    Home, Report, SYSTEM_PATH, Shell, installed, login_shells, processes, wait_for, write_exec,
 };
 use super::{deadline, next_event};
 
@@ -327,58 +328,65 @@ fn inherited_names_can_be_removed_and_the_rest_stay() {
     }
 }
 
-/// Every process's command line.
-fn process_list() -> String {
-    let output = Command::new("/bin/ps")
-        .args(["-A", "-ww", "-o", "pid=,command="])
-        .output()
-        .expect("run ps");
-    assert!(output.status.success(), "{output:?}");
-    String::from_utf8_lossy(&output.stdout).into_owned()
+/// [`SECRET`] with more text that nothing else has. Other programs can have the same text
+/// in their command lines, such as an editor, or these tests in another terminal.
+fn unique_secret() -> String {
+    let random = RandomState::new().build_hasher().finish();
+    format!("{SECRET}-{random:016x}")
 }
 
-fn command_line(pid: u32) -> String {
-    let list = process_list();
-    let shown: Vec<&str> = list.lines().filter(|line| line.contains(SECRET)).collect();
-    assert!(
-        shown.is_empty(),
-        "a value is in the process list: {shown:?}"
-    );
-    let mut lines = list.lines().filter_map(|line| line.trim().split_once(' '));
-    let line = lines.find(|(id, _)| *id == pid.to_string());
-    line.expect("the process is listed").1.trim().to_owned()
+/// The command line of `pid`, which must not change in the meantime. No process's can show
+/// `secret`, which must be [unique](unique_secret).
+fn command_line(pid: u32, secret: &str) -> String {
+    let deadline = deadline();
+    loop {
+        let list = processes();
+        let lines = list.iter().map(|process| process.line.as_str());
+        let shown: Vec<&str> = lines.filter(|line| line.contains(secret)).collect();
+        assert!(
+            shown.is_empty(),
+            "a value is in the process list: {shown:?}"
+        );
+        let process = list.into_iter().find(|process| process.pid == pid);
+        let process = process.expect("the process is listed");
+        if process.is_readable() {
+            return process.line;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "ps can't read its command line: {}",
+            process.line
+        );
+    }
 }
 
-/// Stops `pid` while it runs the final step and returns its command line then, or `None` if
-/// it got to the program first. Only the step has the names, without the login shell's line.
-fn stop_in_step(pid: u32) -> Option<String> {
-    let in_step = |line: &str| line.contains("FINAL_KEY") && !line.contains("exec /usr/bin/env");
+/// Checks `pid`'s command line while it runs the final step, and then lets it go on.
+/// Returns whether it was seen there before it got to the program. Only the step has the
+/// names, without the login shell's line.
+///
+/// **It's stopped each time before it's checked**, and runs only for a moment in between.
+/// So however long `ps` takes, the step can't end without being seen.
+fn check_in_step(pid: u32, secret: &str) -> bool {
     let signal = |signal| {
         // SAFETY: a plain signal to this test's own child, which hasn't been reaped.
         assert_eq!(unsafe { libc::kill(pid as libc::pid_t, signal) }, 0);
     };
     let deadline = deadline();
     loop {
-        let output = Command::new("/bin/ps")
-            .args(["-ww", "-o", "command=", "-p", &pid.to_string()])
-            .output()
-            .expect("run ps");
-        let line = String::from_utf8_lossy(&output.stdout);
-        if in_step(&line) {
-            signal(libc::SIGSTOP);
-            let line = command_line(pid);
-            if in_step(&line) {
-                return Some(line);
-            }
-            signal(libc::SIGCONT);
-        }
+        signal(libc::SIGSTOP);
+        let line = command_line(pid, secret);
+        signal(libc::SIGCONT);
         if !line.contains("FINAL_KEY") {
-            return None;
+            return false;
+        }
+        if !line.contains("exec /usr/bin/env") {
+            return true;
         }
         assert!(
             Instant::now() < deadline,
             "still in the login shell: {line}"
         );
+        std::thread::sleep(Duration::from_millis(5));
     }
 }
 
@@ -386,7 +394,7 @@ fn stop_in_step(pid: u32) -> Option<String> {
 /// agent. The login shell has `xtrace` on, inherited or from the startup file, and the
 /// error output of every stage must not show a value. `/bin/sh` never gets `xtrace`, so the
 /// unit tests check how the script handles it. Each value takes time, so `extra` values
-/// make it easier to stop the step. Returns whether it was stopped.
+/// make the step longer. Returns whether the step was seen.
 fn check_every_stage(shell: &Shell, inherited: bool, extra: usize) -> bool {
     let home = Home::new();
     let (before, go) = (home.path("before"), home.path("go"));
@@ -404,33 +412,27 @@ fn check_every_stage(shell: &Shell, inherited: bool, extra: usize) -> bool {
     let vars = if inherited { &vars[..] } else { &[] };
     let login = home.recording_stderr(shell, vars, &stderr);
     let mut spec = spec(&home, &login);
-    let secret = format!("{SECRET}-value with spaces");
-    spec.env.set("FINAL_KEY", &secret);
+    let secret = unique_secret();
+    let value = format!("{secret}-value with spaces");
+    spec.env.set("FINAL_KEY", &value);
     for i in 0..extra {
-        spec.env.set(format!("EXTRA_{i}"), SECRET);
+        spec.env.set(format!("EXTRA_{i}"), &secret);
     }
-    spec.launch.env = vec![("FINAL_DIR".into(), format!("/{SECRET}"))];
-    let final_path = format!("/{SECRET}-bin:{SYSTEM_PATH}");
+    spec.launch.env = vec![("FINAL_DIR".into(), format!("/{secret}"))];
+    let final_path = format!("/{secret}-bin:{SYSTEM_PATH}");
     let spawn = RpcSpawn::from(spec).with_final_env(FinalEnv::new(&final_path));
     let (child, events) = RpcChild::spawn(spawn).expect("spawn");
     let what = format!("{} inherited={inherited}", shell.path);
 
     wait_for(&before);
-    let line = command_line(child.pid());
+    let line = command_line(child.pid(), &secret);
     assert!(line.contains("exec /usr/bin/env "), "{what}: {line}");
     std::fs::write(&go, "").unwrap();
-    let in_step = stop_in_step(child.pid());
-    if in_step.is_some() {
-        // SAFETY: a plain signal to this test's own child, which hasn't been reaped.
-        assert_eq!(
-            unsafe { libc::kill(child.pid() as libc::pid_t, libc::SIGCONT) },
-            0
-        );
-    }
+    let in_step = check_in_step(child.pid(), &secret);
     let report = outcome_of(&home, &child, &events).expect("the agent");
-    let line = command_line(child.pid());
+    let line = command_line(child.pid(), &secret);
     assert_eq!(line, report.args.join(" "), "{what}");
-    assert_eq!(report.var("FINAL_KEY"), Some(secret.as_str()), "{what}");
+    assert_eq!(report.var("FINAL_KEY"), Some(value.as_str()), "{what}");
     assert_eq!(report.var("PATH"), Some(final_path.as_str()), "{what}");
 
     child.close_stdin().unwrap();
@@ -438,21 +440,21 @@ fn check_every_stage(shell: &Shell, inherited: bool, extra: usize) -> bool {
     assert!(matches!(exit, RpcEvent::Exit { .. }), "{exit:?}");
     let stderr = std::fs::read(&stderr).unwrap();
     let stderr = String::from_utf8_lossy(&stderr);
-    assert!(!stderr.contains(SECRET), "{what}: {stderr}");
+    assert!(!stderr.contains(&secret), "{what}: {stderr}");
     // It really was on.
     let traced = stderr.lines().any(|line| line.starts_with('+'));
     assert!(traced || shell.name != "bash", "{what}: {stderr}");
-    in_step.is_some()
+    in_step
 }
 
 #[test]
 fn values_never_reach_the_process_list_or_stderr() {
     for shell in login_shells() {
         for inherited in [true, false] {
-            let stopped = [300, 600, 900]
+            let seen = [300, 600, 900]
                 .into_iter()
                 .any(|extra| check_every_stage(&shell, inherited, extra));
-            assert!(stopped, "{}: never stopped inside the step", shell.path);
+            assert!(seen, "{}: never seen inside the step", shell.path);
         }
     }
 }

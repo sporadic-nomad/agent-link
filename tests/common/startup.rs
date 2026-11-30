@@ -4,6 +4,7 @@
 use std::collections::BTreeMap;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::time::Instant;
 
 use agent_link::agent::{RpcLaunch, ShellKind};
@@ -103,6 +104,44 @@ pub fn wait_for(path: &Path) {
         );
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
+}
+
+/// One process in the list that any user can see.
+pub struct Process {
+    pub pid: u32,
+    pub parent: u32,
+    /// Its command line, if [`is_readable`](Self::is_readable).
+    pub line: String,
+}
+
+impl Process {
+    /// Whether `ps` could read the command line. Otherwise, it shows only a name, such as
+    /// `(bash)` or `[bash]`. **That says nothing about the process, so list it again.** On
+    /// macOS, long arguments and environments often can't be read for a moment, even if the
+    /// process is stopped.
+    pub fn is_readable(&self) -> bool {
+        !self.line.starts_with(['(', '['])
+    }
+}
+
+/// Every process, from `ps`.
+pub fn processes() -> Vec<Process> {
+    let output = Command::new("/bin/ps")
+        .args(["-A", "-ww", "-o", "pid=,ppid=,command="])
+        .output()
+        .expect("run ps");
+    assert!(output.status.success(), "{output:?}");
+    let process = |text: &str| {
+        let (pid, rest) = text.trim().split_once(' ')?;
+        let (parent, line) = rest.trim_start().split_once(' ')?;
+        Some(Process {
+            pid: pid.parse().ok()?,
+            parent: parent.parse().ok()?,
+            line: line.trim().to_owned(),
+        })
+    };
+    let list = String::from_utf8_lossy(&output.stdout);
+    list.lines().filter_map(process).collect()
 }
 
 pub fn write_exec(path: &Path, body: &str) {

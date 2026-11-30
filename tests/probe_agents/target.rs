@@ -17,9 +17,9 @@ use agent_link::program::{ProgramError, ProgramOptions, ResolvedProgram, find_pr
 use serde_json::{Value, json};
 
 use super::common::startup::{
-    Home, SYSTEM_PATH, Shell, installed, login_shells, wait_for, write_exec,
+    Home, Process, SYSTEM_PATH, Shell, installed, login_shells, processes, wait_for, write_exec,
 };
-use super::common::{fake_agent_path, logger};
+use super::common::{deadline, fake_agent_path, logger};
 use super::{WAIT, result};
 
 /// In every login output. None of them may be shown or kept.
@@ -1279,20 +1279,22 @@ fn values_stay_out_of_the_process_list() {
         std::thread::scope(|scope| {
             let running = scope.spawn(|| check(&*profile("codex"), &target, &options));
             wait_for(&reached);
-            let list = std::process::Command::new("/bin/ps")
-                .args(["-axww", "-o", "ppid=,args="])
-                .output()
-                .unwrap();
-            std::fs::write(&go, "").unwrap();
-            let list = String::from_utf8_lossy(&list.stdout).into_owned();
             // The login shell is this process's child. Its line names neither the program
-            // nor an argument, so only the fixed step shows that it's the check.
-            let parent = std::process::id().to_string();
-            let ours = |line: &&str| {
-                let (ppid, args) = line.trim_start().split_once(' ').unwrap_or_default();
-                ppid == parent && args.contains("exec /usr/bin/env ")
+            // nor an argument, so only the fixed step shows that it's the check. `ps` can't
+            // always read the line, so this can take more than one list.
+            let parent = std::process::id();
+            let ours = |process: &Process| {
+                process.parent == parent && process.line.contains("exec /usr/bin/env ")
             };
-            let lines: Vec<_> = list.lines().filter(ours).collect();
+            let deadline = deadline();
+            let lines = loop {
+                let list = processes().into_iter().filter(ours);
+                let lines: Vec<_> = list.map(|process| process.line).collect();
+                if !lines.is_empty() || Instant::now() >= deadline {
+                    break lines;
+                }
+            };
+            std::fs::write(&go, "").unwrap();
             let report = running.join().unwrap();
             assert_eq!(report.result, result(true, None));
             assert!(!lines.is_empty(), "the check wasn't in the list");
