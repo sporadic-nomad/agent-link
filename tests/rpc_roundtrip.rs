@@ -8,6 +8,9 @@
 #![cfg(feature = "rpc")]
 
 mod common;
+#[cfg(all(unix, feature = "test-support"))]
+#[path = "rpc_roundtrip/final_env.rs"]
+mod final_env;
 
 use std::time::{Duration, Instant};
 

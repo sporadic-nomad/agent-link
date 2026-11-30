@@ -26,7 +26,7 @@ use crate::portable::{
     EventContext, EventKind, EventV1, Provider, RequestId, TextPhase, TextUpdate,
 };
 use crate::protocol::{Completion, Queue, lock};
-use crate::rpc::{RpcChild, RpcEvent, RpcSpawnSpec, RpcUtf8Mode, RpcWriteOutcome, RpcWriteStatus};
+use crate::rpc::{RpcChild, RpcEvent, RpcSpawn, RpcUtf8Mode, RpcWriteOutcome, RpcWriteStatus};
 use crate::{Error, SessionId};
 use crossbeam_channel::{Receiver, Sender, bounded};
 use serde_json::{Value, json};
@@ -92,12 +92,18 @@ pub struct AcpClient {
     shared: Arc<Shared>,
 }
 impl AcpClient {
+    /// Starts an [`RpcSpawnSpec`](crate::rpc::RpcSpawnSpec), or an [`RpcSpawn`] with a
+    /// final environment step.
+    ///
     /// Validates budgets before spawning, forces strict UTF-8 and finite framing,
     /// and reserves two transport slots for ordinary/control writes. No handshake
     /// is sent until [`Self::initialize`]. Other transport settings are preserved.
-    pub fn spawn(spec: RpcSpawnSpec, limits: AcpLimits) -> crate::Result<(Self, AcpEvents)> {
+    pub fn spawn(
+        spawn: impl Into<RpcSpawn>,
+        limits: AcpLimits,
+    ) -> crate::Result<(Self, AcpEvents)> {
         Self::spawn_with_options(
-            spec,
+            spawn,
             AcpOptions {
                 limits,
                 ..AcpOptions::default()
@@ -107,9 +113,13 @@ impl AcpClient {
     /// Spawns with explicit native-envelope retention. Omission does not remove
     /// permission metadata, native request outcomes or latest prompt evidence.
     pub fn spawn_with_options(
-        mut spec: RpcSpawnSpec,
+        spawn: impl Into<RpcSpawn>,
         options: AcpOptions,
     ) -> crate::Result<(Self, AcpEvents)> {
+        Self::start(spawn.into(), options)
+    }
+    fn start(mut spawn: RpcSpawn, options: AcpOptions) -> crate::Result<(Self, AcpEvents)> {
+        let spec = &mut spawn.spec;
         let limits = options.limits;
         validate_limits(limits)?;
         #[cfg(feature = "tools")]
@@ -132,7 +142,7 @@ impl AcpClient {
         spec.limits.max_stdin_line_bytes = limits.max_frame_bytes;
         spec.limits.max_pending_stdin_lines = 2;
         spec.limits.max_pending_stdin_bytes = limits.max_frame_bytes * 2;
-        let (child, incoming) = RpcChild::spawn(spec)?;
+        let (child, incoming) = RpcChild::spawn(spawn)?;
         let (wake, wakes) = bounded(1);
         let shared = Arc::new(Shared {
             generation: child.id(),

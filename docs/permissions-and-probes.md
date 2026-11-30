@@ -62,7 +62,7 @@ The [permission validation record](permission-validation.md) gives the measured 
 1. `env_defaults` apply **only** if your `EnvPolicy` does not already set that key.
 2. Explicit `env` (e.g. from `Permissions::Custom`) overrides `EnvPolicy::set`.
 3. `EnvPolicy::remove` wins over both.
-4. On Unix login-shell launches, shell startup files (`.zshrc`, `.bashrc`, etc.) execute afterward and can override environment variables again.
+4. On Unix login-shell launches, shell startup files (`.zshrc`, `.bashrc`, etc.) execute afterward and can override environment variables again. An RPC launch with a [`FinalEnv`](#keeping-the-final-environment-final_env) then applies steps 1-3 again.
 
 ---
 
@@ -205,7 +205,8 @@ Refusing a key also refuses the keys below it and the tables above it. For examp
 
 `program::find_program` (feature `agent`) finds an agent's program and the `PATH` its
 process should get, so that a check and a launch can use the same ones. **It only looks
-them up. Existing launches and probes don't use the result yet.**
+them up.** To use the result for an RPC launch, pass it on as a
+[final environment](#keeping-the-final-environment-final_env). Probes don't use it yet.
 
 ```rust
 use agent_link::agent::ProfileRegistry;
@@ -301,6 +302,109 @@ a launch runs.
 - Tested with Bash 3.2 and Zsh 5.9 as login shells on macOS. Fish isn't installed there, so
   its tests were skipped. The script alone was also tested with dash, ksh and Zsh's `sh`
   mode. BusyBox isn't installed there, and nothing has been run on Linux.
+
+---
+
+## Keeping the Final Environment (`final_env`)
+
+On Unix, RPC launches run startup files **after** the launch's environment is set. They can
+bring back a key that the launch removed, or change its config folder, its `PATH` or a
+profile default such as `OPENCODE_PERMISSION`. A `FinalEnv` (feature `agent`) sets all of
+it again after they run. **It's optional, and launches without one haven't changed.**
+
+```rust
+use agent_link::final_env::FinalEnv;
+use agent_link::program::find_program;
+use agent_link::rpc::{RpcChild, RpcSpawn};
+
+// Look up the program with the launch's complete environment, shell and folder.
+let mut env = spec.env.clone();
+spec.launch.merge_env_into(&mut env);
+let found = find_program(profile.launchers(), &env, &options)?;
+spec.launch.launcher = found.program.to_str().unwrap().into();
+
+let final_env = FinalEnv::new(found.path)
+    .without_inherited(profile.api_key_env())
+    .without_inherited(profile.login_storage_env());
+let spawn = RpcSpawn::from(spec).with_final_env(final_env);
+spawn.preflight()?;
+let (child, events) = RpcChild::spawn(spawn)?;
+```
+
+`RpcChild`, `ClaudeSession`, `CodexAppServer` and `AcpClient` all accept an `RpcSpawn` or a
+plain `RpcSpawnSpec`. To check an `RpcSpawn` before replacing a running child, use
+`RpcSpawn::preflight`. The final values are worked out when the process starts, after all
+merges and adapter changes, such as Claude's resume argument:
+
+- **Values:** every variable in the launch's complete `EnvPolicy`, including profile
+  defaults, launch and tool values. If a name is set twice, the last value is used. Values
+  stay exactly the same, with any quotes, newlines, shell syntax or bytes that aren't UTF-8.
+- **Removals:** `EnvPolicy::remove` still wins over a value. `without_inherited` is for
+  inherited names, and **a value that the launch sets wins over it**. Startup files don't
+  get these inherited values either.
+- **`PATH`:** exactly the one in `FinalEnv::new`. `find_program` has already added
+  `path_prepend`, so it isn't added again. This `PATH` is used even if the policy removes
+  `PATH`.
+- **Program:** it must be an absolute path, such as the one from `find_program`. A shell
+  would search for a name again, perhaps in the working folder, and Zsh could run one of its
+  own commands instead.
+- **Everything else:** other variables from startup files stay, apart from the limits below.
+
+**Names are checked before anything starts.** A problem returns `Error::EnvName` with the
+name. It never includes a value.
+
+| `EnvNameError` | Cause |
+| --- | --- |
+| `Invalid` | With a login shell, a name that isn't only ASCII letters, digits and `_`, or that starts with a digit. Otherwise, a name that is empty or contains `=` or NUL |
+| `Duplicate` | A `FinalEnv` lists a name twice, or lists `PATH` |
+| `CannotSet` | With a login shell, setting a name that a shell manages, such as `UID`, `PPID`, `RANDOM`, `SECONDS`, `LINENO`, `OPTIND` or `SHLVL` |
+| `CannotRemove` | With a login shell, removing a name that is read-only in a shell, can't be unset, or is set again |
+
+The last two lists cover every shell that could be `/bin/sh`, not only this computer's. A
+few names are there because setting them does something else. For example, when Bash sets
+`HISTFILESIZE`, it immediately cuts the user's history file down to that size. Before
+saving a name, check it with `final_env::check_name`. It gives the same answer on every
+platform.
+
+**How it works.** The login shell uses `exec` to run one fixed `/bin/sh` script, and the
+script uses `exec` to start the program. The process ID, group, session and cleanup don't
+change. Values go through temporary environment variables with random names. **They are
+never in arguments, which other processes can see, or in error output, even if
+`SHELLOPTS=xtrace` is inherited.** The script removes the temporary variables. Exported
+functions can't change the result. If a startup file loses a value, or the shell changes
+one, the program doesn't start, and the error names the variable. Each value added about
+0.7 ms on an Apple silicon Mac. **This isn't protection against a hostile login shell or startup file.** On
+Windows, or without a login shell, the same final values are set directly.
+
+**Limits:**
+
+- `/bin/sh` can change some variables that aren't configured: `PWD`, `OLDPWD`, `SHLVL`, `_`,
+  `IFS` and `OPTIND`. Bash also drops `PS1` and `PS2`, and changes a `POSIXLY_CORRECT` value
+  to `y`. Zsh sets `LOGNAME`, and ksh sets `A__z`. dash drops names that aren't only
+  letters, digits and `_`.
+- **On macOS, `/bin/sh` is protected, so `DYLD_` variables from startup files are lost.**
+  Configured ones reach the program.
+- **An exported `SHELLOPTS`, when Bash is `/bin/sh`:** it loses `xtrace`, because that would
+  show values. It also loses `posix`, unless `POSIXLY_CORRECT` is exported. Bash always
+  turns that on as `sh`, and it would change every Bash that the program starts. Leaving
+  POSIX mode also removes an exported function named `exec`. With `allexport`, an exported
+  `POSIXLY_CORRECT` is lost, unless it's configured. If `history` is also on, Bash exports
+  its own `HISTSIZE` and `HISTFILESIZE`.
+- Bash 5 doesn't start at all if `POSIXLY_CORRECT` is exported with a function named after
+  a special builtin, such as `exec`. The program then doesn't start.
+- A function named `exec` in a Bash login shell can stop the launch. It can't start the
+  program with other values.
+- Zsh and ksh treat some names as numbers, such as `COLUMNS` and `TMOUT`. ksh also refuses
+  a locale that it can't use. If one of them is `/bin/sh` and would change a value, the
+  program doesn't start.
+- A shell can print a configured locale that it can't use as it starts, with or without
+  this step. A login shell with `xtrace` can still print what its own `PS4` asks for.
+- Startup files can read the temporary variables, as they can read the launch's own values.
+  Each value takes up space twice, which counts towards the system's limit.
+- Tested with Bash 3.2, Bash 5.3 and Zsh 5.9 as login shells on macOS, where `/bin/sh` is
+  Bash 3.2. The script alone was also tested with Bash 5.3, dash, ksh and Zsh's `sh` mode.
+  Fish and BusyBox aren't installed there, so their tests were skipped. Nothing has been run
+  on Linux or Windows.
 
 ---
 

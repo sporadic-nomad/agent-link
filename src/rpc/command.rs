@@ -2,6 +2,7 @@
 //! [`RpcChild::spawn`](super::RpcChild::spawn), so both apply the same spec validation
 //! before a process exists. Starting the command or its launcher can still fail later.
 
+use std::path::Path;
 use std::process::{Command, Stdio};
 
 use super::RpcSpawnSpec;
@@ -11,6 +12,7 @@ use crate::agent::RpcLaunch;
 use crate::agent::launch::login_shell_command;
 use crate::env::EnvPolicy;
 use crate::error::{Error, Result};
+use crate::final_env::FinalEnv;
 
 /// The command `spawn` runs: program, args, env, cwd, piped stdio and process isolation.
 pub(super) struct Planned {
@@ -20,10 +22,16 @@ pub(super) struct Planned {
     pub(super) resolved: std::path::PathBuf,
 }
 
+/// [`plan_with`] without a final environment step.
+pub(super) fn plan(spec: &RpcSpawnSpec) -> Result<Planned> {
+    plan_with(spec, None)
+}
+
 /// Builds `spec`'s command, or refuses it: [`Error::InvalidInput`] for an empty launcher, a
 /// cwd that is not a directory, an empty shell or a word the shell quoting refuses (unix);
-/// [`Error::NotFound`] for a launcher not on the child's `PATH` (Windows).
-pub(super) fn plan(spec: &RpcSpawnSpec) -> Result<Planned> {
+/// [`Error::NotFound`] for a launcher not on the child's `PATH` (Windows). With `final_env`,
+/// also what [`FinalEnv::command`] refuses.
+pub(super) fn plan_with(spec: &RpcSpawnSpec, final_env: Option<&FinalEnv>) -> Result<Planned> {
     spec.limits.validate()?;
     if spec.launch.launcher.is_empty() {
         return Err(Error::InvalidInput("rpc launcher is empty".into()));
@@ -35,9 +43,8 @@ pub(super) fn plan(spec: &RpcSpawnSpec) -> Result<Planned> {
         )));
     }
     let env = child_env(spec);
-    let mut planned = program(spec, &env)?;
+    let mut planned = program(spec, &env, final_env)?;
     let cmd = &mut planned.command;
-    env.apply(cmd);
     cmd.current_dir(&spec.cwd)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -47,7 +54,8 @@ pub(super) fn plan(spec: &RpcSpawnSpec) -> Result<Planned> {
 }
 
 /// The host's policy with launch defaults and explicit overrides. Removals stay removed;
-/// Unix login-shell rc files run afterward and can change the environment again.
+/// Unix login-shell rc files run afterward and can change the environment again, unless
+/// there is a [`FinalEnv`].
 pub(super) fn child_env(spec: &RpcSpawnSpec) -> EnvPolicy {
     let mut env = spec.env.clone();
     spec.launch.merge_env_into(&mut env);
@@ -58,7 +66,7 @@ pub(super) fn child_env(spec: &RpcSpawnSpec) -> EnvPolicy {
 /// ([`login_shell_argv`](crate::shell::login_shell_argv)) — where most users put the `PATH`
 /// entries for npm globals and version managers — as one `exec` command.
 #[cfg(unix)]
-fn program(spec: &RpcSpawnSpec, _env: &EnvPolicy) -> Result<Planned> {
+fn program(spec: &RpcSpawnSpec, env: &EnvPolicy, final_env: Option<&FinalEnv>) -> Result<Planned> {
     let shell = match &spec.shell {
         Some(shell) if shell.is_empty() => {
             return Err(Error::InvalidInput("rpc shell is empty".into()));
@@ -66,10 +74,18 @@ fn program(spec: &RpcSpawnSpec, _env: &EnvPolicy) -> Result<Planned> {
         Some(shell) => shell.clone(),
         None => crate::shell::login_shell(),
     };
-    let command = shell_command(&spec.launch, &shell)?;
-    let (program, args) = crate::shell::login_shell_argv(&shell, &command);
-    let mut command = Command::new(program);
-    command.args(args);
+    let command = if let Some(final_env) = final_env {
+        let launcher = Path::new(&spec.launch.launcher);
+        let args = spec.launch.args.iter().map(String::as_str);
+        final_env.command(Some(&shell), launcher, args, env)?
+    } else {
+        let line = shell_command(&spec.launch, &shell)?;
+        let (program, args) = crate::shell::login_shell_argv(&shell, &line);
+        let mut command = Command::new(program);
+        command.args(args);
+        env.apply(&mut command);
+        command
+    };
     Ok(Planned { command })
 }
 
@@ -81,16 +97,27 @@ fn program(spec: &RpcSpawnSpec, _env: &EnvPolicy) -> Result<Planned> {
 /// a `.cmd`'s arguments under cmd.exe rules (since Rust 1.77.2; the crate's MSRV is above
 /// it). An unresolvable launcher is an error before any spawn attempt, naming it.
 #[cfg(not(unix))]
-fn program(spec: &RpcSpawnSpec, env: &EnvPolicy) -> Result<Planned> {
+fn program(spec: &RpcSpawnSpec, env: &EnvPolicy, final_env: Option<&FinalEnv>) -> Result<Planned> {
     let bin = spec.launch.launcher.as_str();
+    if final_env.is_some() {
+        // Checked before the search, as on Unix.
+        FinalEnv::check_program(Path::new(bin))?;
+    }
     let resolved =
         crate::resolve::find_in_path_os(&env.effective_path(), &[bin]).ok_or_else(|| {
             Error::NotFound(format!(
                 "`{bin}` was not found on PATH — install the {bin} CLI, or pick a different agent for this project"
             ))
         })?;
-    let mut command = Command::new(&resolved);
-    command.args(&spec.launch.args);
+    let command = if let Some(final_env) = final_env {
+        let args = spec.launch.args.iter().map(String::as_str);
+        final_env.command(None, &resolved, args, env)?
+    } else {
+        let mut command = Command::new(&resolved);
+        command.args(&spec.launch.args);
+        env.apply(&mut command);
+        command
+    };
     Ok(Planned { command, resolved })
 }
 

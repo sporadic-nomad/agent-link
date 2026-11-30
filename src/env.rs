@@ -6,7 +6,9 @@
 //! The crate owns how a policy is applied; *what* goes in (tool paths, user settings,
 //! keys that must never reach a child) stays with the host.
 //!
-//! Use one as `SpawnSpec::env` (PTY sessions) and `RpcSpawnSpec::env` (stdio children).
+//! Use one as `SpawnSpec::env` (PTY sessions) and `RpcSpawnSpec::env` (stdio children). On
+//! Unix, RPC launches run login-shell startup files afterwards, which can change it. To
+//! prevent that, add a `final_env::FinalEnv` (feature `agent`).
 //! Applied in this order: clear (only when `inherit` is false) → `set` → `remove` → `PATH`
 //! prepend, so a key both set and removed ends up removed. Resolve a child's launcher
 //! against [`EnvPolicy::effective_path`], never against this process's `PATH`:
@@ -227,6 +229,20 @@ impl EnvPolicy {
         }
     }
 
+    /// Each variable that the child gets from `set`, once: the last duplicate, and only if
+    /// it isn't removed. It ignores `path_prepend`.
+    #[cfg(feature = "agent")]
+    pub(crate) fn resolved_sets(&self) -> Vec<(&OsStr, &OsStr)> {
+        let is_last = |i: usize, key: &OsStr| {
+            let mut later = self.set[i + 1..].iter();
+            !later.any(|(other, _)| same_key(other, key))
+        };
+        let sets = self.set.iter().enumerate();
+        sets.filter(|(i, (key, _))| is_last(*i, key) && !self.removes(key))
+            .map(|(_, (key, value))| (key.as_os_str(), value.as_os_str()))
+            .collect()
+    }
+
     /// The value the child gets for `key` from `set` (the last duplicate), unless removed.
     fn set_value(&self, key: &OsStr) -> Option<&OsStr> {
         if self.removes(key) {
@@ -268,7 +284,7 @@ impl EnvPolicy {
 }
 
 /// Environment keys are case-insensitive on Windows.
-fn same_key(a: &OsStr, b: &OsStr) -> bool {
+pub(crate) fn same_key(a: &OsStr, b: &OsStr) -> bool {
     if cfg!(windows) {
         a.as_encoded_bytes()
             .eq_ignore_ascii_case(b.as_encoded_bytes())

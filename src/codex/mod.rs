@@ -29,7 +29,7 @@
 //! unsupported reverse methods receive -32601.
 //! No host callbacks, runtime, vendor SDK, reconnection or persistence are installed.
 //!
-//! [`CodexAppServer::spawn`] accepts an explicit [`RpcSpawnSpec`]. Profile launches keep
+//! [`CodexAppServer::spawn`] accepts an explicit [`RpcSpawnSpec`](crate::rpc::RpcSpawnSpec). Profile launches keep
 //! their YOLO/unattended default; select `Permissions::AgentDefault` or `Custom` in
 //! `RpcLaunchOptions` to request a different policy. Native thread settings can override
 //! launch defaults; inspect [`Snapshot::thread`] for the returned effective settings.
@@ -70,7 +70,7 @@ use crossbeam_channel::{Sender, bounded};
 use serde_json::{Value, json};
 
 use crate::protocol::{Completion, Queue, lock};
-use crate::rpc::{RpcChild, RpcSpawnSpec, RpcUtf8Mode, RpcWriteReceipt};
+use crate::rpc::{RpcChild, RpcSpawn, RpcUtf8Mode, RpcWriteReceipt};
 use crate::{Error, SessionId};
 
 #[derive(Clone)]
@@ -136,14 +136,20 @@ pub struct CodexAppServer {
 }
 
 impl CodexAppServer {
+    /// Starts an [`RpcSpawnSpec`](crate::rpc::RpcSpawnSpec), or an [`RpcSpawn`] with a
+    /// final environment step.
+    ///
     /// Validates every adapter/transport budget before spawning. Forces strict UTF-8,
     /// caps stdout at max_frame_bytes, and uses two maximum-sized stdin slots: one
     /// ordinary write and one reserved control write. Remaining transport settings
     /// (stderr limits, trace, environment, launch) are honored. Adds one dispatcher
     /// thread; spawn failure tears down the child. No protocol request is sent yet.
-    pub fn spawn(spec: RpcSpawnSpec, limits: CodexLimits) -> crate::Result<(Self, CodexEvents)> {
+    pub fn spawn(
+        spawn: impl Into<RpcSpawn>,
+        limits: CodexLimits,
+    ) -> crate::Result<(Self, CodexEvents)> {
         Self::spawn_with_options(
-            spec,
+            spawn,
             CodexOptions {
                 limits,
                 ..CodexOptions::default()
@@ -156,9 +162,14 @@ impl CodexAppServer {
     /// envelopes only; request outcomes, terminal state and approval details remain.
     /// RpcSpawnSpec::trace independently opts into sensitive transport logging.
     pub fn spawn_with_options(
-        mut spec: RpcSpawnSpec,
+        spawn: impl Into<RpcSpawn>,
         options: CodexOptions,
     ) -> crate::Result<(Self, CodexEvents)> {
+        Self::start(spawn.into(), options)
+    }
+
+    fn start(mut spawn: RpcSpawn, options: CodexOptions) -> crate::Result<(Self, CodexEvents)> {
+        let spec = &mut spawn.spec;
         let limits = options.limits;
         #[cfg(feature = "tools")]
         if let Some(tools) = &spec.launch.tools {
@@ -173,7 +184,7 @@ impl CodexAppServer {
         spec.limits.max_stdin_line_bytes = limits.max_frame_bytes;
         spec.limits.max_pending_stdin_lines = 2;
         spec.limits.max_pending_stdin_bytes = limits.max_frame_bytes * 2;
-        let (child, incoming) = RpcChild::spawn(spec)?;
+        let (child, incoming) = RpcChild::spawn(spawn)?;
         let (wake, wakes) = bounded(1);
         let shared = Arc::new(Shared {
             generation: child.id(),

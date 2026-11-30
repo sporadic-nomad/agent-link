@@ -107,7 +107,7 @@ impl ShellKind {
 
     /// [`quote`](Self::quote) that also quotes plain words. Zsh can expand an unquoted
     /// word anywhere in a command as a global alias.
-    // Used by the unix `program` lookup only.
+    // Used by the Unix login-shell scripts only.
     #[cfg_attr(not(unix), allow(dead_code))]
     pub(crate) fn quote_always(self, arg: &str) -> Result<String> {
         self.validate_word(arg)?;
@@ -176,6 +176,33 @@ pub(crate) fn login_shell_command<'a>(
         .map(|word| shell.quote(word))
         .collect::<Result<Vec<_>>>()?;
     Ok(quoted.join(" "))
+}
+
+/// A line for a login shell's `-c` that uses `exec` to run a fixed `/bin/sh` script. `args`
+/// are the script's `$1` and on. Every word is quoted, because Zsh can expand a plain one
+/// as a global alias.
+#[cfg(unix)]
+pub(crate) fn login_shell_script<'a>(
+    shell: &str,
+    script: &'a str,
+    args: impl IntoIterator<Item = &'a str>,
+) -> Result<String> {
+    let shell = ShellKind::for_unix_shell(Path::new(shell));
+    let mut line = "exec /bin/sh -c".to_owned();
+    for word in [script, "agent-link"].into_iter().chain(args) {
+        line.push(' ');
+        line.push_str(&shell.quote_always(word)?);
+    }
+    Ok(line)
+}
+
+/// A random value for one script, which nothing else should contain. It isn't a secret.
+#[cfg(unix)]
+pub(crate) fn random_word() -> String {
+    use std::hash::{BuildHasher, Hasher, RandomState};
+
+    let random = || RandomState::new().build_hasher().finish();
+    format!("{:016x}{:016x}", random(), random())
 }
 
 /// Characters cmd.exe acts on in an interactive line, quoted or not (`!` only with delayed

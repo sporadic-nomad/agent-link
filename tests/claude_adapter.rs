@@ -340,3 +340,52 @@ fn launch_options_and_a_resume_id_reach_the_real_child_in_order() {
     assert_eq!(report["reads_session_state"], "1");
     session.close();
 }
+
+/// The adapter adds its resume argument before the step is built, so the agent gets both.
+/// Old inputs still work.
+#[cfg(unix)]
+#[test]
+fn the_final_environment_step_keeps_the_resume_argument() {
+    use agent_link::final_env::FinalEnv;
+    use agent_link::rpc::RpcSpawn;
+    use common::startup::{Home, SYSTEM_PATH, login_shells};
+
+    for shell in login_shells() {
+        let home = Home::new();
+        home.startup(&shell, &shell.export("CLAUDE_CONFIG_DIR", "/startup"));
+        let mut launch = home.agent(&[]);
+        launch.args = vec!["--claude-peer".into(), "persistent".into()];
+        let spec = || {
+            let mut spec = RpcSpawnSpec::new(launch.clone(), home.dir());
+            spec.shell = Some(shell.path.clone());
+            spec.env = home.env();
+            spec.env.set("CLAUDE_CONFIG_DIR", "/accounts/one");
+            spec
+        };
+        let resume = || Some("exact id".to_owned());
+        let (old, _events) = ClaudeSession::spawn(spec(), Limits::default(), resume()).unwrap();
+        let before = home.report();
+        old.close();
+        assert_eq!(before.var("CLAUDE_CONFIG_DIR"), Some("/startup"));
+
+        let spawn = || RpcSpawn::from(spec()).with_final_env(FinalEnv::new(SYSTEM_PATH));
+        let (new, _events) = ClaudeSession::spawn(spawn(), Limits::default(), resume()).unwrap();
+        let after = home.report();
+        new.close();
+        assert_eq!(after.var("CLAUDE_CONFIG_DIR"), Some("/accounts/one"));
+        assert_eq!(after.var("PATH"), Some(SYSTEM_PATH));
+        assert_eq!(after.args, before.args, "{}", shell.name);
+        let args = ["--claude-peer", "persistent", "--resume=exact id"];
+        assert_eq!(after.args[1..], args, "{}", shell.name);
+
+        let options = Options::default();
+        let (session, _events) = ClaudeSession::spawn_with_options(spawn(), options, None).unwrap();
+        assert_eq!(home.report().args[1..], args[..2]);
+        let ready = session.initialize(deadline()).unwrap();
+        assert!(matches!(
+            &*ready.wait_until(deadline()).unwrap(),
+            Outcome::Response(_)
+        ));
+        session.close();
+    }
+}

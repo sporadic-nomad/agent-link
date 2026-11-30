@@ -545,3 +545,40 @@ fn explicit_lower_transport_stdout_limit_remains_authoritative() {
     ));
     app.close();
 }
+
+/// Both constructors accept old and new inputs.
+#[cfg(unix)]
+#[test]
+fn the_final_environment_step_reaches_the_app_server() {
+    use agent_link::final_env::FinalEnv;
+    use agent_link::rpc::RpcSpawn;
+    use common::startup::{Home, SYSTEM_PATH, login_shells};
+
+    for shell in login_shells() {
+        let home = Home::new();
+        home.startup(&shell, &shell.export("CODEX_HOME", "/startup"));
+        let mut launch = home.agent(&[]);
+        launch.args = vec!["--codex-peer".into(), "normal".into()];
+        let spec = || {
+            let mut spec = RpcSpawnSpec::new(launch.clone(), home.dir());
+            spec.shell = Some(shell.path.clone());
+            spec.env = home.env();
+            spec.env.set("CODEX_HOME", "/accounts/one");
+            spec
+        };
+        let spawn = || RpcSpawn::from(spec()).with_final_env(FinalEnv::new(SYSTEM_PATH));
+        let (old, _events) = CodexAppServer::spawn(spec(), CodexLimits::default()).unwrap();
+        assert_eq!(home.report().var("CODEX_HOME"), Some("/startup"));
+        old.close();
+        let (new, _events) = CodexAppServer::spawn(spawn(), CodexLimits::default()).unwrap();
+        assert_eq!(home.report().var("CODEX_HOME"), Some("/accounts/one"));
+        new.close();
+        let options = CodexOptions::default();
+        let (app, _events) = CodexAppServer::spawn_with_options(spawn(), options).unwrap();
+        let report = home.report();
+        assert_eq!(report.var("CODEX_HOME"), Some("/accounts/one"));
+        assert_eq!(report.args[1..], ["--codex-peer", "normal"]);
+        result(&app.initialize("test", "1", deadline()).unwrap());
+        app.close();
+    }
+}

@@ -31,6 +31,7 @@ Pick the smallest layer that fits how you talk to the agent:
 | Best-effort OpenCode replies from its TUI's own server | `AgentTerminal::spawn_with_ambient_feed`, `agent::turns::ambient::AmbientFeed` | `turns` | [Ambient OpenCode feed](pty-ambient-turns.md#opencode) |
 | Attach application CLI/MCP tools to an agent run | `tools::AgentTools` | `tools` | [Application Tools](application-tools.md) |
 | Find an agent's program and the final `PATH` for its process | `program::find_program` | `agent` | [Finding a program](permissions-and-probes.md#finding-a-program-program) |
+| Keep a launch's environment after shell startup files run | `final_env::FinalEnv`, `rpc::RpcSpawn` | `agent`, `rpc` | [The final environment](permissions-and-probes.md#keeping-the-final-environment-final_env) |
 | Check whether CLIs are installed & signed in | `probe::probe_agents`, `probe_agents_detailed` | `probe` | [Permissions & Probes](permissions-and-probes.md) |
 | Raw JSON-lines over stdio | `rpc::RpcChild` | `rpc` | [RPC & Native Adapters](rpc-and-native-adapters.md#generic-json-lines-rpc-rpc) |
 | Bounded Codex app-server protocol | `codex::CodexAppServer` | `codex` | [RPC & Native Adapters](rpc-and-native-adapters.md#codex-app-server-codex) |
@@ -103,7 +104,7 @@ These contracts guide host integration:
 1. [Getting Started](getting-started.md) — installation, quickstart recipes for PTY shells, interactive agents, and stdio RPC.
 2. [PTY & Screen](pty-and-screen.md) — `Terminal`, `SpawnSpec`, `ScreenConfig`, `Vt100Model`, `EnvPolicy`, `TerminalIdentity`, foreground detection, and process helpers.
 3. [Agents & Delivery](agents-and-delivery.md) — `AgentTerminal`, built-in profiles, startup dialogs, `SendOptions`, `Ticket`, `Revalidate`, `Timing`, and custom `AgentProfile`s.
-4. [Permissions & Probes](permissions-and-probes.md) — `Permissions`, `TrustPolicy`, `AgentProfile::compatibility()`, `program::find_program`, `probe_agents_detailed`, and diagnostic tracing.
+4. [Permissions & Probes](permissions-and-probes.md) — `Permissions`, `TrustPolicy`, `AgentProfile::compatibility()`, `program::find_program`, `final_env::FinalEnv`, `probe_agents_detailed`, and diagnostic tracing.
 5. [RPC & Native Adapters](rpc-and-native-adapters.md) — `RpcChild`, `portable::EventV1`, `CodexAppServer`, `AcpClient`, `ClaudeSession`, and `approvals::Executor`.
 6. [Async & Presentation](async-and-presentation.md) — `tokio` adapters, `attach_recovery`, `observers::ObserverHub`, and `transcript::Projector`.
 7. [Workspace Crates](workspace-crates.md) — `agent-link-supervisor`, `agent-link-daemon`, and `agent-link-http`.

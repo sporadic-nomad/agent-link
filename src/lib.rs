@@ -15,6 +15,7 @@
 //! | run an agent CLI headless over stdio (JSON lines) | `rpc::RpcChild` (module `rpc`) | `rpc` |
 //! | use native Codex threads, turns and approvals over owned stdio | `codex::CodexAppServer` | `codex` |
 //! | find an agent's program and the `PATH` for its process | `program::find_program` | `agent` |
+//! | keep an RPC launch's environment after shell startup files run | `final_env::FinalEnv` | `agent` |
 //! | tell whether an agent CLI is installed and signed in | `probe::probe_agents` | `probe` |
 //! | consume any of these from async code | module `async_api` | `tokio` |
 //!
@@ -100,7 +101,9 @@
 //! queue limits reject excess input; output-framing or pipe failures end publication with a
 //! typed transport error, after which the child should be dropped or killed. Payload
 //! logging requires explicit trace opt-in. `rpc::preflight` validates a spec before spawn
-//! so replacements can be checked before tearing down an existing child. See `rpc`.
+//! so replacements can be checked before tearing down an existing child. On Unix, startup
+//! files can change the launch's environment, unless it has a `final_env::FinalEnv`. See
+//! `rpc`.
 //!
 //! # Native Codex adapter
 //!
@@ -206,8 +209,10 @@ extern crate self as agent_link;
 //   agent/profiles/          ProfileRegistry + builtin profiles (claude, codex, pi,
 //                            opencode, cursor)
 //   program.rs     [agent]   find_program: login-shell lookup of a program and final PATH
-//   rpc/mod.rs     [rpc]     RpcChild, RpcSpawnSpec, RpcLimits, RpcEvent, preflight,
-//                            forward_rpc, frame_line
+//   final_env.rs   [agent]   FinalEnv, EnvNameError, check_name: the final environment step
+//                            after startup files, and the only code that builds it
+//   rpc/mod.rs     [rpc]     RpcChild, RpcSpawn, RpcSpawnSpec, RpcLimits, RpcEvent,
+//                            preflight, forward_rpc, frame_line
 //   rpc/command.rs           child command construction and pre-spawn validation
 //   rpc/child.rs             child exit check (PID reserved), tree kill, bounded reap
 //   rpc/pump.rs              stderr / reader / writer threads, event publisher
@@ -232,6 +237,8 @@ pub mod async_api;
 pub mod codex;
 pub mod env;
 pub mod error;
+#[cfg(feature = "agent")]
+pub mod final_env;
 pub mod identity;
 #[cfg(feature = "observers")]
 pub mod observers;

@@ -13,6 +13,8 @@ pub mod delivery;
 pub mod fake;
 pub mod fixtures;
 pub mod logger;
+#[cfg(all(unix, feature = "agent", feature = "test-support"))]
+pub mod startup;
 
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard, PoisonError};

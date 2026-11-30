@@ -111,6 +111,9 @@ refuses arguments that contain control characters, including line breaks.
 ### How the child is started
 
 - **Unix:** spawns via login shell (`<shell> -l -i -c 'exec ...'`, or `<shell> -c` for `sh`) in a new session (`setsid`).
+  Its startup files can change the launch's environment. To keep it, use `RpcSpawn` with a
+  [`FinalEnv`](permissions-and-probes.md#keeping-the-final-environment-final_env). `RpcChild`
+  and all three native adapters accept an `RpcSpawn` or an `RpcSpawnSpec`.
 - **Windows:** resolves launcher directly on `env.effective_path()` with `CREATE_NO_WINDOW`.
 - **Threads per child:** `stderr`, `reader`, `writer`, plus an on-demand `deadlines` worker started on the first `send_line_tracked` call. All threads are detached on teardown.
 

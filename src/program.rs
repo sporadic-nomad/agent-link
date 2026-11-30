@@ -1,6 +1,7 @@
 //! Finds an agent's program and the `PATH` its process should get (feature `agent`), so
-//! that a check and a launch can use the same ones. [`find_program`] only looks them up:
-//! **existing launches and probes don't use the result yet.**
+//! that a check and a launch can use the same ones. [`find_program`] only looks them up.
+//! To use the result for an RPC launch, pass it on as a
+//! [`FinalEnv`](crate::final_env::FinalEnv). **Probes don't use it yet.**
 //!
 //! **Unix:** startup files can change `PATH`, so the lookup runs the same login shell as an
 //! RPC launch, with the same environment and working folder. The shell then uses `exec` to
@@ -242,13 +243,11 @@ fn can_execute(path: &Path) -> bool {
 
 #[cfg(unix)]
 mod unix {
-    use std::collections::hash_map::RandomState;
-    use std::hash::{BuildHasher, Hasher};
     use std::os::unix::ffi::{OsStrExt, OsStringExt};
     use std::process::{Command, Stdio};
 
     use super::*;
-    use crate::agent::ShellKind;
+    use crate::agent::launch::{login_shell_script, random_word};
     use crate::env::prepend_path;
     use crate::proc::capture::{Captured, capture_until_exit};
 
@@ -333,13 +332,9 @@ mod unix {
             Some(shell) => shell.clone(),
             None => crate::shell::login_shell(),
         };
-        let marker = marker();
-        let kind = ShellKind::for_unix_shell(Path::new(&shell));
-        let mut line = "exec /bin/sh -c".to_owned();
-        for word in [SCRIPT, "agent-link", &marker].iter().chain(programs) {
-            line.push(' ');
-            line.push_str(&kind.quote_always(word).map_err(invalid_input)?);
-        }
+        let marker = random_word();
+        let args = std::iter::once(marker.as_str()).chain(programs.iter().copied());
+        let line = login_shell_script(&shell, SCRIPT, args).map_err(invalid_input)?;
         let (program, args) = crate::shell::login_shell_argv(&shell, &line);
         let prefix = (!env.path_prepend.is_empty()).then(|| env.prefixed(OsString::new()));
         let home = env.child_var(OsStr::new("HOME"));
@@ -377,12 +372,6 @@ mod unix {
             }
             reported => expected.confirm(reported?),
         }
-    }
-
-    /// A random value for one lookup. It only has to differ from other output.
-    fn marker() -> String {
-        let random = || RandomState::new().build_hasher().finish();
-        format!("{:016x}{:016x}", random(), random())
     }
 
     /// Reads a result only from a shell that succeeded and whose output was kept in full.

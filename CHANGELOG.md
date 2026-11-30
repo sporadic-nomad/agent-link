@@ -60,7 +60,8 @@ format. Versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   [RPC launches](docs/rpc-and-native-adapters.md#choosing-the-program-model-and-extra-arguments) ·
   [Direct launches](docs/agents-and-delivery.md#direct-launches)
 - The new `program` module (feature `agent`) finds an agent's program and the final `PATH`
-  for its process. **Existing launches and probes don't use it yet.**
+  for its process. **Launches use the result only if the host passes it on, and probes
+  don't use it yet.**
   - `find_program` returns a `ResolvedProgram` or a `ProgramError`. Only
     `ProgramError::NotFound` means that the program is missing.
   - On Unix, it runs startup files in the same login shell as an RPC launch. A `PATH` set by
@@ -83,6 +84,25 @@ format. Versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
     they run.
   - The new `EnvPolicy::configured_path` returns only a `PATH` that the caller set.
   [How it works, errors and limits](docs/permissions-and-probes.md#finding-a-program-program)
+- An RPC launch can now keep its environment after Unix login-shell startup files run, with
+  the new `final_env::FinalEnv` (feature `agent`). **Launches without one haven't changed.**
+  - It sets the exact final `PATH` from `find_program`, and sets and removes everything in
+    the launch's complete `EnvPolicy` again. `EnvPolicy` removals still win.
+    `FinalEnv::without_inherited` removes more names, unless the launch sets them. Other
+    variables from startup files stay, with a few documented exceptions. **On macOS, these
+    include `DYLD_` variables.** The program must be an absolute path.
+  - Values are never in process arguments or error output. The process ID, group and
+    cleanup don't change. If a value is lost or changed, the program doesn't start.
+  - The new `rpc::RpcSpawn` holds an `RpcSpawnSpec` and an optional `FinalEnv`, with its own
+    `preflight`. `RpcChild::spawn`, and both constructors of `ClaudeSession`,
+    `CodexAppServer` and `AcpClient`, now accept `impl Into<RpcSpawn>`, so an
+    `RpcSpawnSpec` still works. **A call that relied on the old type, such as
+    `RpcChild::spawn(value.into())`, now needs a type annotation.**
+  - `final_env::check_name` finds names that a shell can't keep, such as `UID`, on every
+    platform. Before anything starts, a launch with a `FinalEnv` returns the new
+    `Error::EnvName` with an `EnvNameError` for a name that it can't use.
+  - Windows sets the same values directly. This hasn't been run on Windows.
+  [How it works, errors and limits](docs/permissions-and-probes.md#keeping-the-final-environment-final_env)
 - Recorded how Claude 2.1.332, Codex 0.172.0, OpenCode 2.4.2, Pi 1.7.0 and Antigravity
   1.5.20 launch on macOS arm64. The model lookup samples are made up and show only each
   list's format. **The OpenCode profile's `OPENCODE_PERMISSION` value doesn't give the main

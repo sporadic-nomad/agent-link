@@ -16,6 +16,8 @@
 //!   drain output. This is independent of provider turn completion.
 //! - Dropping the handle (or [`RpcChild::kill`]) kills the child's process group (Windows:
 //!   its process tree) and reaps it.
+//! - [`RpcSpawn`] adds a [`FinalEnv`] to a spec, so that startup files can't change the
+//!   launch's environment.
 //! - [`preflight`] validates the spec and builds its platform-specific command without
 //!   starting a process. A host can check a replacement before tearing down the current
 //!   child, but success does not guarantee spawn or agent startup.
@@ -84,6 +86,7 @@ use self::stderr_ring::StderrRing;
 use crate::agent::RpcLaunch;
 use crate::env::EnvPolicy;
 use crate::error::{Error, Result};
+use crate::final_env::FinalEnv;
 use crate::pty::SessionId;
 
 /// Memory limits for one RPC transport. Frame sizes count bytes, including CR/LF
@@ -228,7 +231,8 @@ pub struct RpcSpawnSpec {
     pub launch: RpcLaunch,
     /// The child's working directory; it must be a directory.
     pub cwd: PathBuf,
-    /// The child's environment.
+    /// The child's environment. On Unix, login-shell startup files can change it, unless
+    /// an [`RpcSpawn`] has a [`FinalEnv`].
     pub env: EnvPolicy,
     /// unix only: the shell that runs the launch (`<shell> -l -i -c 'exec …'`, `<shell> -c`
     /// for a shell named `sh`). `None`: the user's login shell (`shell::login_shell`).
@@ -272,6 +276,83 @@ impl RpcSpawnSpec {
             limits: RpcLimits::default(),
             stdout_utf8: RpcUtf8Mode::default(),
         }
+    }
+}
+
+/// What [`RpcChild::spawn`] and the native adapters start: an [`RpcSpawnSpec`], and
+/// optionally a [`FinalEnv`]. A plain spec converts into one, with no final step.
+///
+/// ```no_run
+/// use agent_link::agent::{ProfileRegistry, RpcLaunchOptions};
+/// use agent_link::final_env::FinalEnv;
+/// use agent_link::program::{ProgramOptions, find_program};
+/// use agent_link::rpc::{RpcChild, RpcSpawn, RpcSpawnSpec};
+///
+/// let profile = ProfileRegistry::builtin().get("pi").expect("a built-in profile");
+/// let launch = profile.rpc_launch_with_options(&RpcLaunchOptions::default())?;
+/// let mut spec = RpcSpawnSpec::new(launch, "/path/to/project");
+/// // Look up the program with the launch's complete environment, shell and folder.
+/// let mut env = spec.env.clone();
+/// spec.launch.merge_env_into(&mut env);
+/// let mut options = ProgramOptions::default();
+/// options.cwd = Some(spec.cwd.clone());
+/// let found = find_program(profile.launchers(), &env, &options)?;
+/// spec.launch.launcher = found.program.to_str().expect("a UTF-8 path").to_owned();
+///
+/// let final_env = FinalEnv::new(found.path).without_inherited(["EXAMPLE_API_KEY"]);
+/// let spawn = RpcSpawn::from(spec).with_final_env(final_env);
+/// spawn.preflight()?;
+/// let (child, events) = RpcChild::spawn(spawn)?;
+/// # drop((child, events));
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
+#[non_exhaustive]
+pub struct RpcSpawn {
+    /// What to run.
+    pub spec: RpcSpawnSpec,
+    /// Applied after everything else that sets the environment. `None` changes nothing.
+    pub final_env: Option<FinalEnv>,
+}
+
+impl RpcSpawn {
+    /// Sets the final environment step, replacing any already set.
+    #[must_use]
+    pub fn with_final_env(mut self, final_env: FinalEnv) -> Self {
+        self.final_env = Some(final_env);
+        self
+    }
+
+    /// [`preflight`], including the final environment step, if there is one. It also
+    /// returns [`Error::EnvName`] for a name that the step can't use, and
+    /// [`Error::InvalidInput`] if the launcher isn't an absolute path.
+    ///
+    /// # Errors
+    ///
+    /// Everything that [`RpcChild::spawn`] refuses before anything starts.
+    pub fn preflight(&self) -> Result<()> {
+        command::plan_with(&self.spec, self.final_env.as_ref()).map(|_| ())
+    }
+}
+
+impl From<RpcSpawnSpec> for RpcSpawn {
+    fn from(spec: RpcSpawnSpec) -> Self {
+        Self {
+            spec,
+            final_env: None,
+        }
+    }
+}
+
+/// Leaves out the arguments: they can be private.
+impl std::fmt::Debug for RpcSpawn {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RpcSpawn")
+            .field("launcher", &self.spec.launch.launcher)
+            .field("arg_count", &self.spec.launch.args.len())
+            .field("cwd", &self.spec.cwd)
+            .field("env", &self.spec.env)
+            .field("final_env", &self.final_env)
+            .finish_non_exhaustive()
     }
 }
 
@@ -406,12 +487,13 @@ impl RpcChild {
         lock(&self.child).reap_status.clone()
     }
 
-    /// Starts `spec`'s child and returns it with its bounded event receiver:
+    /// Starts an [`RpcSpawnSpec`], or an [`RpcSpawn`] with a final environment step, and
+    /// returns the child with its bounded event receiver:
     /// **drain it or drop it** — a full one stops the reader and so the child's stdout; a
     /// dropped one discards the lines).
     ///
-    /// Errors: everything [`preflight`] refuses, refused the same way before anything
-    /// starts; [`Error::Spawn`] when the process (`spawn <launcher> rpc child: …`) or one of
+    /// Errors: everything [`RpcSpawn::preflight`] refuses (for a plain spec, the same as
+    /// [`preflight`]), refused the same way before anything starts; [`Error::Spawn`] when the process (`spawn <launcher> rpc child: …`) or one of
     /// its threads cannot be started — a child already running is then killed and reaped
     /// before the error returns.
     ///
@@ -419,8 +501,13 @@ impl RpcChild {
     /// the launcher afterward. A missing launcher can therefore produce a successful
     /// spawn followed by [`RpcEvent::Exit`]. Inspect its stderr tail and use
     /// [`Self::try_wait`] to observe the shell's exit status.
-    pub fn spawn(spec: RpcSpawnSpec) -> Result<(RpcChild, Receiver<RpcEvent>)> {
-        let mut planned = command::plan(&spec)?;
+    pub fn spawn(spawn: impl Into<RpcSpawn>) -> Result<(RpcChild, Receiver<RpcEvent>)> {
+        Self::start(spawn.into())
+    }
+
+    fn start(spawn: RpcSpawn) -> Result<(RpcChild, Receiver<RpcEvent>)> {
+        let RpcSpawn { spec, final_env } = spawn;
+        let mut planned = command::plan_with(&spec, final_env.as_ref())?;
         let launcher = spec.launch.launcher.as_str();
         // Minted before the child exists; a failed spawn skips an id.
         let id = SessionId::next();
@@ -673,6 +760,8 @@ fn strip_line_ending(mut s: String) -> String {
 /// On Unix, this does not check that the shell or launcher exists or can execute. The
 /// launcher is resolved by the login shell after it starts. A missing launcher can pass
 /// preflight and [`RpcChild::spawn`], then fail with [`RpcEvent::Exit`].
+///
+/// This doesn't cover a final environment step: use [`RpcSpawn::preflight`] for that.
 ///
 /// Call before tearing down a child being replaced so a validation error leaves that
 /// child running. Success does not reserve resources or guarantee spawn or agent startup

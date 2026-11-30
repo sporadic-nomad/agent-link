@@ -99,6 +99,8 @@ mod http_stub;
 mod input;
 #[path = "../common/opencode_stub.rs"]
 mod opencode_stub;
+#[path = "fake_agent/process_peer.rs"]
+mod process_peer;
 #[path = "fake_agent/scenes.rs"]
 mod scenes;
 #[cfg(feature = "tools")]
@@ -133,6 +135,11 @@ const PROGRESS_FOR: Duration = Duration::from_millis(400);
 const SPINNER: [char; 10] = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
 
 fn main() {
+    process_peer::report();
+    if std::env::args().nth(1).as_deref() == Some("--process-peer") {
+        process_peer::run();
+        return;
+    }
     #[cfg(feature = "tools")]
     if std::env::args().nth(1).as_deref() == Some("--tool-launch-peer") {
         tools_peer::run();

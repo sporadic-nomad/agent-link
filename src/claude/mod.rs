@@ -21,7 +21,7 @@ use crate::agent::{AgentProfile, RpcLaunch, RpcLaunchOptions};
 use crate::portable::{CompletionStatus, EventContext, EventKind, EventV1, Provider};
 use crate::protocol::{Completion, Queue, lock};
 use crate::rpc::{
-    RpcChild, RpcEvent, RpcSpawnSpec, RpcUtf8Mode, RpcWriteOutcome, RpcWriteReceipt, RpcWriteStatus,
+    RpcChild, RpcEvent, RpcSpawn, RpcUtf8Mode, RpcWriteOutcome, RpcWriteReceipt, RpcWriteStatus,
 };
 use crate::{Error, SessionId};
 
@@ -426,17 +426,18 @@ pub struct ClaudeSession {
     shared: Arc<Shared>,
 }
 impl ClaudeSession {
-    /// Spawn explicit owned stdio. For resume, supply an exact nonempty provider ID;
+    /// Spawn explicit owned stdio from an [`RpcSpawnSpec`](crate::rpc::RpcSpawnSpec), or
+    /// an [`RpcSpawn`] with a final environment step. For resume, supply an exact nonempty provider ID;
     /// appends `--resume=ID` and rejects conflicting resume/continue/session flags.
     /// Forces strict UTF-8 and bounded frame/write limits. Does not initialize yet.
     /// The supplied launch controls permissions; built-in profiles default unattended.
     pub fn spawn(
-        spec: RpcSpawnSpec,
+        spawn: impl Into<RpcSpawn>,
         limits: Limits,
         resume: Option<String>,
     ) -> crate::Result<(Self, Events)> {
         Self::spawn_with_options(
-            spec,
+            spawn,
             Options {
                 limits,
                 ..Options::default()
@@ -447,10 +448,18 @@ impl ClaudeSession {
     /// Spawn with explicit event retention. Omission never erases snapshots, ticket
     /// outcomes or the immutable native details attached to an approval capability.
     pub fn spawn_with_options(
-        mut spec: RpcSpawnSpec,
+        spawn: impl Into<RpcSpawn>,
         options: Options,
         resume: Option<String>,
     ) -> crate::Result<(Self, Events)> {
+        Self::start(spawn.into(), options, resume)
+    }
+    fn start(
+        mut spawn: RpcSpawn,
+        options: Options,
+        resume: Option<String>,
+    ) -> crate::Result<(Self, Events)> {
+        let spec = &mut spawn.spec;
         let limits = options.limits;
         #[cfg(feature = "tools")]
         if let Some(tools) = &spec.launch.tools {
@@ -517,7 +526,7 @@ impl ClaudeSession {
         spec.limits.max_stdin_line_bytes = limits.frame_bytes;
         spec.limits.max_pending_stdin_lines = 2;
         spec.limits.max_pending_stdin_bytes = limits.frame_bytes * 2;
-        let (child, incoming) = RpcChild::spawn(spec)?;
+        let (child, incoming) = RpcChild::spawn(spawn)?;
         let shared = Arc::new(Shared {
             generation: child.id(),
             limits,

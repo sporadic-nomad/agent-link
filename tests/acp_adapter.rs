@@ -187,3 +187,40 @@ fn incompatible_protocol_is_terminal() {
     ));
     assert_eq!(app.failure(), Some(Failure::Protocol));
 }
+
+/// Both constructors accept old and new inputs.
+#[cfg(unix)]
+#[test]
+fn the_final_environment_step_reaches_the_agent() {
+    use agent_link::final_env::FinalEnv;
+    use agent_link::rpc::RpcSpawn;
+    use common::startup::{Home, SYSTEM_PATH, login_shells};
+
+    for shell in login_shells() {
+        let home = Home::new();
+        home.startup(&shell, &shell.export("OPENCODE_PERMISSION", "ask"));
+        let mut launch = home.agent(&[]);
+        launch.args = vec!["--acp-peer".into(), "normal".into()];
+        launch.env_defaults = vec![("OPENCODE_PERMISSION".into(), "allow".into())];
+        let spec = || {
+            let mut spec = RpcSpawnSpec::new(launch.clone(), home.dir());
+            spec.shell = Some(shell.path.clone());
+            spec.env = home.env();
+            spec
+        };
+        let spawn = || RpcSpawn::from(spec()).with_final_env(FinalEnv::new(SYSTEM_PATH));
+        let (old, _events) = AcpClient::spawn(spec(), AcpLimits::default()).unwrap();
+        assert_eq!(home.report().var("OPENCODE_PERMISSION"), Some("ask"));
+        old.close();
+        let (new, _events) = AcpClient::spawn(spawn(), AcpLimits::default()).unwrap();
+        assert_eq!(home.report().var("OPENCODE_PERMISSION"), Some("allow"));
+        new.close();
+        let options = AcpOptions::default();
+        let (app, _events) = AcpClient::spawn_with_options(spawn(), options).unwrap();
+        let report = home.report();
+        assert_eq!(report.var("OPENCODE_PERMISSION"), Some("allow"));
+        assert_eq!(report.args[1..], ["--acp-peer", "normal"]);
+        result(app.initialize("test", "1", deadline()).unwrap());
+        app.close();
+    }
+}

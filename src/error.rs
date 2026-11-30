@@ -38,6 +38,11 @@ pub enum Error {
     /// A launcher was not found on the child's PATH.
     #[error("{0}")]
     NotFound(String),
+    /// A launch with a [`FinalEnv`](crate::final_env::FinalEnv) can't use a variable name.
+    /// Nothing was started.
+    #[cfg(feature = "agent")]
+    #[error(transparent)]
+    EnvName(#[from] crate::final_env::EnvNameError),
     /// The operation does not exist on this platform or for this kind of session.
     #[error("unsupported: {0}")]
     Unsupported(String),
