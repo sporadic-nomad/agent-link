@@ -273,14 +273,18 @@ pub(crate) fn check_chosen(text: &str, home: Option<&Path>) -> Result<String, Fo
 
 /// Replaces a `~` at the start, alone or before a separator. Then `~name` isn't absolute,
 /// so it's refused later.
-fn expand(text: &str, home: &Path) -> Result<String, FolderProblem> {
+pub(crate) fn expand(text: &str, home: &Path) -> Result<String, FolderProblem> {
     let rest = text.strip_prefix('~');
     let Some(rest) = rest.filter(|rest| rest.is_empty() || rest.starts_with(is_separator)) else {
         return Ok(text.to_owned());
     };
-    // With a separator at the start, `join` would replace the home folder.
-    let path = home.join(rest.trim_start_matches(is_separator));
-    let text = path.into_os_string().into_string();
+    // With a separator at the start, `join` would replace the home folder. On Windows, so
+    // would a drive.
+    let rest = Path::new(rest.trim_start_matches(is_separator));
+    if let Some(Component::Prefix(_)) = rest.components().next() {
+        return Err(FolderProblem::NotAbsolute);
+    }
+    let text = home.join(rest).into_os_string().into_string();
     text.map_err(|_| FolderProblem::HomeUnknown)
 }
 
@@ -290,17 +294,46 @@ fn without_end(path: &Path) -> PathBuf {
     path.components().collect()
 }
 
+/// Whether a folder is really the same as another one. **Anything can change after a save,
+/// such as a link or the main account's default folder**, so this only covers now.
+pub(crate) fn is_shared<'a>(folder: &Path, others: impl IntoIterator<Item = &'a Path>) -> bool {
+    let folder = real_path(folder);
+    others.into_iter().any(|other| real_path(other) == folder)
+}
+
+/// How many broken links one path can lead through. Some systems allow 40 of any kind.
+const MAX_LINKS: usize = 40;
+
 /// Where a path really leads, to compare two of them. If some of it doesn't exist or can't
 /// be read, the rest is added as it is. **So another instance's broken folder never stops a
-/// change.** If the disk ignores case, what exists gets its real case, which has only been
-/// tested on macOS. What doesn't exist keeps the case that was written.
+/// change.** A broken link is still followed, because its folder could come back, such as
+/// when a disk is mounted.
+///
+/// If the disk ignores case, what exists gets its real case, which has only been tested on
+/// macOS. What doesn't exist keeps the case that was written.
 pub(crate) fn real_path(path: &Path) -> PathBuf {
-    // Not recursive, because a long path could overflow the stack.
-    let mut existing = path.ancestors().filter_map(|existing| {
-        let real = existing.canonicalize().ok()?;
-        Some(real.join(path.strip_prefix(existing).ok()?))
-    });
-    existing.next().unwrap_or_else(|| path.to_owned())
+    let mut path = path.to_owned();
+    for _ in 0..MAX_LINKS {
+        // Not recursive, because a long path could overflow the stack.
+        let mut existing = path.ancestors().filter_map(|existing| {
+            let real = existing.canonicalize().ok()?;
+            Some((real, path.strip_prefix(existing).ok()?))
+        });
+        let Some((real, rest)) = existing.next() else {
+            return path;
+        };
+        let mut missing = rest.components();
+        let Some(first) = missing.next() else {
+            return real;
+        };
+        match real.join(first).read_link() {
+            // If the link is absolute, `join` uses only the link.
+            Ok(target) => path = real.join(target).join(missing.as_path()),
+            Err(_) => return real.join(rest),
+        }
+    }
+    // Probably a loop.
+    path
 }
 
 /// Creates a new account's folder, and the accounts folder if it's missing. Only this user

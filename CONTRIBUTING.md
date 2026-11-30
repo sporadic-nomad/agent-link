@@ -25,7 +25,8 @@ cargo test --locked -p agent-link-supervisor --all-features -- --test-threads=1
 cargo test --locked -p agent-link-daemon --all-features -- --test-threads=1
 ```
 
-The config tests start no processes. The supervisor and daemon tests use isolated stores
+The config tests start no processes, except that on Unix, one test runs itself again with
+another umask. The supervisor and daemon tests use isolated stores
 and offline native stand-ins, including process crashes
 and launcher exit. They do not establish power-loss durability or vendor compatibility.
 

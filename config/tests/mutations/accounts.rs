@@ -312,12 +312,6 @@ fn mode(path: impl AsRef<Path>) -> u32 {
     path.as_ref().symlink_metadata().unwrap().mode() & 0o7777
 }
 
-#[cfg(unix)]
-fn set_mode(path: impl AsRef<Path>, mode: u32) {
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
-}
-
 #[test]
 fn a_new_account_is_on_unassigned_and_has_its_own_private_folder() {
     let mut engine = Engine::without_accounts();
@@ -351,7 +345,7 @@ fn a_new_account_is_on_unassigned_and_has_its_own_private_folder() {
                 .instance_for(&role(role_id), engine.store.host());
             assert_ne!(uses, Some(&created), "{role_id}");
         }
-        assert_eq!(outcome.kept_folder, None);
+        assert!(outcome.kept_folders.is_empty());
 
         assert!(Path::new(&folder).symlink_metadata().unwrap().is_dir());
         assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 0);
@@ -656,7 +650,7 @@ fn removing_an_account_keeps_its_folder_and_says_where_it_is() {
     std::fs::write(Path::new(&folder).join("login"), "saved").unwrap();
     let before = tree(&engine.folder);
     let outcome = engine.change(json!({ "type": "remove_instance", "instance_id": ACCOUNT }));
-    assert_eq!(outcome.kept_folder.as_deref(), Some(folder.as_str()));
+    assert_eq!(outcome.kept_folders, [folder.as_str()]);
     assert!(!outcome.settings.instances.contains_key(&id(ACCOUNT)));
     assert!(engine.instance(ACCOUNT).is_null());
     assert_eq!(tree(&engine.folder), before);
@@ -666,4 +660,47 @@ fn removing_an_account_keeps_its_folder_and_says_where_it_is() {
         !shown.contains(&folder) && !shown.contains("login"),
         "{shown}"
     );
+}
+
+#[test]
+fn removing_an_account_also_reports_its_own_folder_if_it_has_moved() {
+    let remove = json!({ "type": "remove_instance", "instance_id": ACCOUNT });
+    let choose = |folder: &str| {
+        json!({
+            "type": "set_instance_config_dir", "instance_id": ACCOUNT, "value": folder,
+        })
+    };
+    // Its first login is still in its own folder.
+    let engine = Engine::new();
+    let own = engine.account_folder(ACCOUNT);
+    let work = engine.path("work");
+    std::fs::create_dir(&work).unwrap();
+    engine.change(choose(&work));
+    let before = tree(&engine.folder);
+    let outcome = engine.change(remove.clone());
+    assert_eq!(outcome.kept_folders, [work.as_str(), own.as_str()]);
+    assert_eq!(tree(&engine.folder), before);
+    let shown = format!("{outcome:?}");
+    assert!(!shown.contains(&work) && !shown.contains(&own), "{shown}");
+
+    // There's nothing to report if it's gone.
+    let engine = Engine::new();
+    let work = engine.path("work");
+    std::fs::create_dir(&work).unwrap();
+    engine.change(choose(&work));
+    std::fs::remove_dir(engine.account_folder(ACCOUNT)).unwrap();
+    let outcome = engine.change(remove.clone());
+    assert_eq!(outcome.kept_folders, [work]);
+
+    // The same folder is reported once, however it was written.
+    let engine = Engine::new();
+    let own = format!("{}/", engine.account_folder(ACCOUNT));
+    engine.change(choose(&own));
+    assert_eq!(engine.change(remove.clone()).kept_folders, [own]);
+
+    // The folder it used is reported even if it's missing.
+    let engine = Engine::new();
+    let own = engine.account_folder(ACCOUNT);
+    std::fs::remove_dir(&own).unwrap();
+    assert_eq!(engine.change(remove).kept_folders, [own]);
 }

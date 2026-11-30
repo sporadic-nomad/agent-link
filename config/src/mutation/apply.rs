@@ -34,7 +34,7 @@ pub(super) struct Change<'a> {
     pub settings: AgentSettings,
     /// A new account, whose folder doesn't exist yet.
     pub created_instance: Option<InstanceId>,
-    pub kept_folder: Option<String>,
+    pub kept_folders: Vec<String>,
 }
 
 /// The folder that the app creates for an account, which is also what a reset restores.
@@ -282,7 +282,13 @@ impl<'a> Change<'a> {
         // the document isn't valid if one of them uses a missing instance.
         self.settings.roles.retain(|_, used| used != id);
         let removed = self.settings.instances.remove(id);
-        self.kept_folder = removed.and_then(|instance| instance.config_dir);
+        let used = removed.and_then(|instance| instance.config_dir);
+        // If it was moved, its own folder can still have an earlier login.
+        let own = own_folder(self.host, id);
+        let own_path = Path::new(&own);
+        let is_used = accounts::is_shared(own_path, used.as_deref().map(Path::new));
+        let moved = !is_used && own_path.symlink_metadata().is_ok();
+        self.kept_folders = used.into_iter().chain(moved.then_some(own)).collect();
         Ok(())
     }
 
@@ -291,8 +297,13 @@ impl<'a> Change<'a> {
         if id.as_str() != driver.id {
             return Err(whole(id, ChangeProblem::ExtraAccount));
         }
+        let moves = instance.config_dir.is_some();
         *instance = AgentInstanceConfig::new(&driver.id);
-        self.check_not_shared(id)
+        // Otherwise, its folder stays the same, even if another instance now uses it too.
+        if moves {
+            self.check_not_shared(id)?;
+        }
+        Ok(())
     }
 
     // Config folders
@@ -323,18 +334,18 @@ impl<'a> Change<'a> {
     fn check_not_shared(&self, id: &InstanceId) -> Result {
         let instances = &self.settings.instances;
         let defaults = &self.context.default_config_dirs;
-        let real_folder = |instance: &AgentInstanceConfig| {
+        let folder = |instance: &'_ AgentInstanceConfig| {
             let chosen = instance.config_dir.as_deref().map(Path::new);
             let default = || defaults.get(&instance.driver_id).map(|path| path.as_path());
-            chosen.or_else(default).map(accounts::real_path)
+            chosen.or_else(default).map(Path::to_owned)
         };
         let driver = &instances[id].driver_id;
         let others = instances
             .iter()
             .filter(|(other, instance)| *other != id && instance.driver_id == *driver);
-        let folder = real_folder(&instances[id]);
-        let mut others = others.map(|(_, instance)| real_folder(instance));
-        if folder.is_some() && others.any(|other| other == folder) {
+        let others: Vec<_> = others.filter_map(|(_, other)| folder(other)).collect();
+        let others = others.iter().map(|other| other.as_path());
+        if folder(&instances[id]).is_some_and(|folder| accounts::is_shared(&folder, others)) {
             return Err(rejected(id, "config_dir", FolderProblem::Shared));
         }
         Ok(())

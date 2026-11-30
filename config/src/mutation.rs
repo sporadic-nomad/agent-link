@@ -298,9 +298,16 @@ impl MutationContext {
         let home = home.filter(|home| home.is_absolute() && home.to_str().is_some());
         let folders = drivers.default_config_dirs().filter_map(|(driver, usual)| {
             let inherited = env(driver.config_dir_env.as_deref()?);
-            let folder = match inherited.filter(|folder| !folder.is_empty()) {
-                Some(inherited) => PathBuf::from(inherited),
-                None => home.as_ref()?.join(usual?),
+            let inherited = inherited.filter(|folder| !folder.is_empty());
+            let folder = match (&inherited, &home) {
+                // Not every agent expands `~`, but Pi does. For the others, this only
+                // refuses a folder that the main account doesn't use.
+                (Some(inherited), Some(home)) => match inherited.to_str() {
+                    Some(text) => accounts::expand(text, home).ok()?.into(),
+                    None => PathBuf::from(inherited),
+                },
+                (Some(inherited), None) => PathBuf::from(inherited),
+                (None, home) => home.as_ref()?.join(usual?),
             };
             // A relative one depends on the launch's working folder.
             folder.is_absolute().then(|| (driver.id.clone(), folder))
@@ -347,7 +354,7 @@ impl fmt::Debug for MutationContext {
     }
 }
 
-/// A saved change. `Debug` hides the kept folder's path.
+/// A saved change. `Debug` hides the kept folders' paths.
 #[derive(Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct MutationOutcome {
@@ -358,9 +365,9 @@ pub struct MutationOutcome {
     pub settings: AgentSettings,
     /// The new account.
     pub created_instance: Option<InstanceId>,
-    /// The removed account's folder, which still has its login. **Show it to the user, but
-    /// never log it.**
-    pub kept_folder: Option<String>,
+    /// A removed account's folders, which can still have its logins. **Show them to the
+    /// user, but never log them.** The first is the one it used.
+    pub kept_folders: Vec<String>,
 }
 
 impl fmt::Debug for MutationOutcome {
@@ -547,13 +554,13 @@ impl SettingsStore {
             account_ids: self.account_ids,
             settings: before.clone(),
             created_instance: None,
-            kept_folder: None,
+            kept_folders: Vec::new(),
         };
         change.apply(request.mutation)?;
         let Change {
             settings,
             created_instance,
-            kept_folder,
+            kept_folders,
             ..
         } = change;
         let json = self.json_to_save(&settings, &added)?;
@@ -572,7 +579,7 @@ impl SettingsStore {
                 revision,
                 settings: newer.unwrap_or(settings),
                 created_instance,
-                kept_folder,
+                kept_folders,
             }),
             Saved::No(error) => {
                 if let Some(folder) = &new_folder {

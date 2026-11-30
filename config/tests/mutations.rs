@@ -148,6 +148,12 @@ fn tree(folder: &Path) -> BTreeMap<PathBuf, String> {
     found
 }
 
+#[cfg(unix)]
+fn set_mode(path: impl AsRef<Path>, mode: u32) {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+}
+
 /// One engine, with its own home and accounts folders.
 struct Engine {
     /// Removed at the end.
@@ -171,6 +177,9 @@ impl Engine {
         let engine = Self::without_accounts();
         let folder = engine.account_folder(ACCOUNT);
         std::fs::create_dir_all(&folder).unwrap();
+        // Whatever the umask is, so that new accounts can be created here.
+        #[cfg(unix)]
+        set_mode(engine.path("accounts"), 0o700);
         engine.edit(|saved| {
             saved["instances"][ACCOUNT] = new_instance("robot");
             saved["instances"][ACCOUNT]["config_dir"] = json!(folder);
@@ -255,9 +264,13 @@ impl Engine {
         saved["instances"][id].take()
     }
 
-    /// A path in this engine's folder, as text.
+    /// A path in this engine's folder, as text. It's joined one part at a time, so that it
+    /// has the system's own separators.
     fn path(&self, name: &str) -> String {
-        self.folder.join(name).to_str().unwrap().to_owned()
+        let path = name
+            .split('/')
+            .fold(self.folder.clone(), |path, part| path.join(part));
+        path.to_str().unwrap().to_owned()
     }
 
     fn account_folder(&self, account: &str) -> String {
@@ -696,7 +709,7 @@ fn a_change_is_saved_once_as_the_next_revision() {
     let before = engine.row().1;
     let outcome = engine.change(rename("robot", "New name"));
     assert_eq!(outcome.created_instance, None);
-    assert_eq!(outcome.kept_folder, None);
+    assert!(outcome.kept_folders.is_empty());
     let mut expected = before;
     expected["instances"]["robot"]["display_name"] = json!("New name");
     assert_eq!(engine.row().1, expected);

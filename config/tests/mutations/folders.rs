@@ -68,8 +68,9 @@ fn only_the_folder_itself_cannot_be_a_link() {
     let engine = Engine::new();
     engine.make("real/inside");
     std::os::unix::fs::symlink(engine.path("real"), engine.path("link")).unwrap();
-    for text in ["link", "link/", "link//", "link/.", "link/./"] {
-        engine.assert_no_folder("robot", &engine.path(text), Link);
+    for end in ["", "/", "//", "/.", "/./"] {
+        let text = format!("{}{end}", engine.path("link"));
+        engine.assert_no_folder("robot", &text, Link);
     }
     let through_link = engine.path("link/inside");
     engine.assert_folder("robot", through_link.clone(), through_link);
@@ -86,7 +87,11 @@ fn a_leading_tilde_is_expanded_once() {
     let engine = Engine::new();
     engine.make("home/work");
     engine.make("home/~/~");
-    let home = |rest: &str| engine.path(&format!("home/{rest}"));
+    // Only the part before the rest can have the system's own separator.
+    let home = |rest: &str| {
+        let path = engine.folder.join("home").join(rest);
+        path.to_str().unwrap().to_owned()
+    };
     engine.assert_folder("robot", "~/work", home("work"));
     engine.assert_folder("robot", "~/work/", home("work/"));
     engine.assert_folder("robot", "~/~", home("~"));
@@ -97,10 +102,14 @@ fn a_leading_tilde_is_expanded_once() {
         engine.assert_no_folder("robot", text, NotAbsolute);
     }
     engine.assert_no_folder("robot", "~/missing", Missing);
-    // A second separator must not make the rest an absolute path.
+    // A second separator or a drive must not make the rest an absolute path.
     let work = engine.make("work");
-    let error = engine.refuse(set_folder("robot", format!("~/{work}")));
-    assert_eq!(error, rejected("robot", "config_dir", Missing));
+    let problem = if cfg!(windows) { NotAbsolute } else { Missing };
+    engine.assert_no_folder("robot", &format!("~/{work}"), problem);
+    if cfg!(windows) {
+        engine.assert_no_folder("robot", "~/C:work", NotAbsolute);
+        engine.assert_no_folder("robot", r"~\C:\", NotAbsolute);
+    }
 }
 
 #[test]
@@ -114,8 +123,12 @@ fn unsuitable_folders_are_refused() {
     for text in ["work/..", "work/../work", "work/../../x"] {
         engine.assert_no_folder("robot", &engine.path(text), NotAbsolute);
     }
-    for text in ["missing", "missing/inside", "file/inside", "work "] {
+    for text in ["missing", "missing/inside", "file/inside"] {
         engine.assert_no_folder("robot", &engine.path(text), Missing);
+    }
+    // Windows ignores a space at the end.
+    if cfg!(unix) {
+        engine.assert_no_folder("robot", &engine.path("work "), Missing);
     }
     engine.assert_no_folder("robot", &engine.path("file"), NotFolder);
     let error = engine.refuse(set_folder("robot", format!("{}\0", engine.path("work"))));
@@ -450,8 +463,6 @@ fn a_very_long_saved_path_never_stops_a_change() {
 #[cfg(unix)]
 #[test]
 fn a_folder_that_cannot_be_read_is_refused_but_stops_nothing_else() {
-    use std::os::unix::fs::PermissionsExt;
-
     let engine = Engine::new();
     let inside = engine.make("closed/inside");
     let other = "robot_1111111111111111";
@@ -459,20 +470,135 @@ fn a_folder_that_cannot_be_read_is_refused_but_stops_nothing_else() {
         saved["instances"][other] = new_instance("robot");
         saved["instances"][other]["config_dir"] = json!(inside);
     });
-    let set_mode = |mode| {
-        let mode = std::fs::Permissions::from_mode(mode);
-        std::fs::set_permissions(engine.path("closed"), mode).unwrap();
-    };
-    set_mode(0o000);
+    set_mode(engine.path("closed"), 0o000);
     // `refuse` can't list this folder.
     let refused = engine.try_change(set_folder("robot", inside.as_str()));
     let work = std::fs::create_dir(engine.path("work"));
     let changed = engine.try_change(set_folder("robot", engine.path("work")));
-    set_mode(0o700);
+    set_mode(engine.path("closed"), 0o700);
 
     let error = refused.unwrap_err();
     assert_private(&error);
     assert_eq!(error, rejected("robot", "config_dir", Unavailable));
     work.unwrap();
     changed.unwrap();
+}
+
+#[test]
+fn a_reset_ignores_a_shared_folder_that_it_does_not_change() {
+    // After an earlier save, the app was started with the main account in this folder.
+    let mut engine = Engine::new();
+    let drivers = engine.store.host().drivers().clone();
+    let account = OsString::from(engine.account_folder(ACCOUNT));
+    let home = Some(engine.folder.join("home"));
+    let env = |name: &str| (name == "ROBOT_HOME").then(|| account.clone());
+    engine.context = MutationContext::new(&drivers, home, env);
+    engine.change(json!({
+        "type": "set_instance_program", "instance_id": "robot", "value": "broken",
+    }));
+    engine.change(reset("robot"));
+    assert_eq!(engine.instance("robot"), new_instance("robot"));
+
+    // A reset that would move it there is still refused.
+    let work = engine.make("work");
+    engine.assert_folder("robot", work.clone(), work);
+    let error = engine.refuse(reset("robot"));
+    assert_eq!(error, rejected("robot", "config_dir", Shared));
+}
+
+#[test]
+fn the_apps_own_variable_counts_even_if_the_home_folder_is_unknown() {
+    let mut engine = Engine::new();
+    let work = engine.make("work");
+    engine.assert_folder("robot", work.clone(), work);
+    let drivers = engine.store.host().drivers().clone();
+    let account = OsString::from(engine.account_folder(ACCOUNT));
+    let env = |name: &str| (name == "ROBOT_HOME").then(|| account.clone());
+    engine.context = MutationContext::new(&drivers, None, env);
+    let shared = rejected("robot", "config_dir", Shared);
+    assert_eq!(engine.refuse(reset_folder("robot")), shared);
+    assert_eq!(engine.refuse(reset("robot")), shared);
+}
+
+#[test]
+fn a_tilde_in_the_apps_own_variable_means_the_home_folder() {
+    for (value, is_home) in [("~/moved", true), ("~//moved", true), ("~moved", false)] {
+        let mut engine = Engine::new();
+        let drivers = engine.store.host().drivers().clone();
+        let moved = engine.make("home/moved");
+        let home = Some(engine.folder.join("home"));
+        let env = |name: &str| (name == "ROBOT_HOME").then(|| value.into());
+        engine.context = MutationContext::new(&drivers, home, env);
+        if is_home {
+            engine.assert_no_folder(ACCOUNT, &moved, Shared);
+        } else {
+            // This is relative, so it isn't known.
+            engine.assert_folder(ACCOUNT, moved.clone(), moved);
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_broken_link_counts_as_the_folder_that_it_would_lead_to() {
+    use std::os::unix::fs::symlink;
+
+    type Make = fn(&Engine);
+    let cases: [(&str, Make); 5] = [
+        ("absolute", |engine| {
+            symlink(engine.path("disk/robot"), engine.path("home/.robot")).unwrap();
+        }),
+        ("relative", |engine| {
+            symlink("../disk/robot", engine.path("home/.robot")).unwrap();
+        }),
+        ("two links", |engine| {
+            symlink(engine.path("second"), engine.path("home/.robot")).unwrap();
+            symlink("disk/robot", engine.path("second")).unwrap();
+        }),
+        ("ten links", |engine| {
+            symlink(engine.path("link 1"), engine.path("home/.robot")).unwrap();
+            for n in 1..9 {
+                let next = engine.path(&format!("link {}", n + 1));
+                symlink(next, engine.path(&format!("link {n}"))).unwrap();
+            }
+            symlink(engine.path("disk/robot"), engine.path("link 9")).unwrap();
+        }),
+        ("a link earlier in the path", |engine| {
+            symlink(engine.path("second/robot"), engine.path("home/.robot")).unwrap();
+            symlink("disk", engine.path("second")).unwrap();
+        }),
+    ];
+    for (what, make) in cases {
+        let engine = Engine::new();
+        let on_disk = engine.make("disk/robot");
+        make(&engine);
+        let work = engine.make("work");
+        engine.assert_folder("robot", work.clone(), work);
+        engine.assert_folder(ACCOUNT, on_disk.clone(), on_disk);
+        // Until it's mounted again.
+        std::fs::rename(engine.path("disk"), engine.path("unmounted")).unwrap();
+        let shared = rejected("robot", "config_dir", Shared);
+        assert_eq!(engine.refuse(reset_folder("robot")), shared, "{what}");
+        assert_eq!(engine.refuse(reset("robot")), shared, "{what}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn links_in_a_loop_never_stop_a_change() {
+    let engine = Engine::new();
+    let (first, second) = (engine.path("home/.robot"), engine.path("second"));
+    std::os::unix::fs::symlink(&second, &first).unwrap();
+    std::os::unix::fs::symlink(&first, &second).unwrap();
+    // With a time limit, so that a loop can't make this test hang.
+    let (done, finished) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let work = engine.make("work");
+        engine.assert_folder("robot", work.clone(), work);
+        engine.change(reset("robot"));
+        drop(engine);
+        done.send(()).unwrap();
+    });
+    let result = finished.recv_timeout(Duration::from_secs(30));
+    result.expect("the changes must succeed in time");
 }
