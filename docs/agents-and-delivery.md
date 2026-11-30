@@ -204,13 +204,13 @@ With steering on:
   exits,** because nothing else shows that it's gone. If neither is recognised, the agent
   never becomes ready. Right after readiness, only the screen is checked, as for other dialogs.
 - Once a dialog is over, its old output doesn't count as a new dialog or hide a newer one,
-  even if both are in the same output. If a complete newer dialog of another kind is found
-  only in the raw output while this one is still on the screen, it's answered once this one
+  even if both are in the same output. A newer dialog of another kind can start to arrive
+  while this one is still on the screen, even in several parts. It's answered once this one
   is gone. Two cases that rely only on raw output aren't covered:
-  - **A newer dialog can be missed.** While this one is on the screen, each check clears
-    the raw output unless it holds a complete newer dialog. If a check finds only part of
-    one, that part is lost. If the rest can't be read without it, and the screen never
-    shows the dialog, it isn't answered. The agent can then become ready with it open.
+  - **A newer dialog can be missed** if this one is drawn again after the newer one's first
+    part, or if that part no longer fits in `startup_buffer_chars`. If the screen never
+    shows the newer dialog either, it isn't answered, and the agent can become ready with
+    it open.
   - **An older dialog of another kind can look newer, and get a key once this one is
     gone.** The gate can't tell their order if this one can be read only on the screen, and
     the older one's output is read after the last check that didn't show this one on the

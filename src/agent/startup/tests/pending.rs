@@ -542,22 +542,98 @@ fn a_different_prompt_restarts_the_key_limits() {
     }
 }
 
+/// Nothing is cleared while the prompt is on the screen, because the start of a newer one
+/// may have arrived. Its own matches still don't count once it's gone.
 #[test]
-fn a_check_that_still_shows_the_prompt_clears_its_output() {
+fn a_check_that_still_shows_the_prompt_keeps_the_output() {
     let profile = Leaving::trust();
     let mut s = Session::new(&profile);
     s.draw(50, "banner", LOADING);
     assert_eq!(s.gate.output.text(), "banner");
-    for at in [100, 5_000, 60_000] {
-        s.draw(at, ON_YES, ON_YES);
-        assert_eq!(s.gate.output.text(), "", "at {at}");
-        s.draw(at + 100, "part of a redraw", ON_YES);
-        assert_eq!(s.gate.output.text(), "", "at {at}");
+    // What the screen showed before the prompt is older, so only that is dropped.
+    s.draw(100, ON_YES, ON_YES);
+    let mut kept = ON_YES.to_owned();
+    assert_eq!(s.gate.output.text(), kept);
+    for at in [200, 5_000, 60_000] {
+        s.draw(at, ON_NO, ON_NO);
+        s.draw(at + 100, "part of a redraw", ON_NO);
+        kept += &format!("{ON_NO}part of a redraw");
+        assert_eq!(s.gate.output.text(), kept, "at {at}");
     }
-    // What arrives as it leaves the screen is kept.
     s.draw(61_000, "new output", LOADING);
     s.draw(61_100, ", and more", LOADING);
-    assert_eq!(s.gate.output.text(), "new output, and more");
+    assert_eq!(s.gate.output.text(), kept + "new output, and more");
+    assert_eq!(s.gate.state(), AgentState::Starting);
+    s.check_ready_at_new_limit(61_000, "only old matches");
+}
+
+/// The warning starts to arrive while the trust prompt is still pending, over several
+/// checks, and never reaches the screen itself. These are Claude's own markers, because
+/// its parser needs both the header and "Yes, I accept".
+#[test]
+fn a_warning_that_starts_while_trust_is_pending_is_accepted() {
+    let copy = crate::agent::profiles::ClaudeProfile::new()
+        .leaving_trust_to_user()
+        .unwrap();
+    let trust = "Quick safety check\n ❯ No, exit\n   Yes, I trust this folder";
+    let warning = "WARNING: Claude Code running in Bypass Permissions mode\n \
+                   ❯ No, exit\n   Yes, I accept";
+    let bytes = warning.as_bytes();
+    let left = 60_000;
+    for found in [Found::Screen, Found::Both] {
+        for cut in 2..=bytes.len() {
+            // The rest arrives as the trust prompt leaves the screen, or just after.
+            for rest_at in [left, left + 10] {
+                let case = format!("{found:?}, cut at {cut}, the rest at {rest_at}");
+                let mut s = Session::new(copy.as_ref());
+                s.show(100, found, trust);
+                s.draw_bytes(30_000, &bytes[..cut / 2], trust);
+                s.draw_bytes(40_000, &bytes[cut / 2..cut], trust);
+                s.wait_until(left - 1);
+                assert_eq!(s.gate.state(), AgentState::TrustPrompt, "{case}");
+                assert_eq!(s.keys, [], "{case}");
+                if rest_at > left {
+                    s.draw(left, "", LOADING);
+                }
+                s.draw_bytes(rest_at, &bytes[cut..], LOADING);
+                s.wait_until(rest_at + SETTLE);
+                let keys: Vec<_> = s.keys.iter().map(|(_, kind, key)| (*kind, *key)).collect();
+                assert_eq!(
+                    keys,
+                    [(DialogKind::BypassWarning, TrustKey::Down)],
+                    "{case}"
+                );
+                assert!(s.keys[0].0 >= left + SETTLE, "{case}: {:?}", s.keys);
+                s.check_never_ready(&case);
+            }
+        }
+    }
+
+    // The same when the trust prompt was found only in the raw output. Only the last part
+    // completes the warning, and each check keeps what came before it. The first part can
+    // come in the same chunk as the trust prompt, or in the next one.
+    for same_chunk in [false, true] {
+        for cut in 1..bytes.len() - 1 {
+            let case = format!("raw only, same chunk: {same_chunk}, cut at {cut}");
+            let last = (cut + bytes.len()) / 2;
+            let mut s = Session::new(copy.as_ref());
+            if same_chunk {
+                s.draw_bytes(100, &[trust.as_bytes(), &bytes[..cut]].concat(), LOADING);
+            } else {
+                s.show(100, Found::Raw, trust);
+                s.draw_bytes(30_000, &bytes[..cut], LOADING);
+            }
+            s.draw_bytes(40_000, &bytes[cut..last], LOADING);
+            s.wait_until(left - 1);
+            assert_eq!(s.gate.state(), AgentState::TrustPrompt, "{case}");
+            assert_eq!(s.keys, [], "{case}");
+            s.draw_bytes(left, &bytes[last..], LOADING);
+            s.wait_until(left + SETTLE);
+            let down = (left + SETTLE, DialogKind::BypassWarning, TrustKey::Down);
+            assert_eq!(s.keys, [down], "{case}");
+            s.check_never_ready(&case);
+        }
+    }
 }
 
 /// Old matches, in the chunk that clears the prompt and repeated in every check after it.
@@ -775,13 +851,24 @@ fn output_is_collected_within_its_limit_while_a_prompt_is_pending() {
         startup_buffer_chars: 200,
         ..Timing::default()
     };
-    let mut s = Session::with(&profile, timing, true);
+    let mut s = Session::with(&profile, timing.clone(), true);
     s.show(100, Found::Raw, ON_YES);
     s.draw(60_000, &"é".repeat(5_000), LOADING);
     assert_eq!(s.gate.output.text().chars().count(), 200);
     s.draw(60_100, BYPASS, LOADING);
     assert_eq!(s.gate.output.text().chars().count(), 200);
     s.check_warning_accepted(60_100, Found::Raw, "small buffer");
+
+    // The same while the prompt is on the screen.
+    let mut s = Session::with(&profile, timing, true);
+    s.show(100, Found::Both, ON_YES);
+    for at in [30_000, 60_000] {
+        s.draw(at, &"é".repeat(5_000), ON_YES);
+        assert_eq!(s.gate.output.text().chars().count(), 200, "at {at}");
+    }
+    s.draw(60_100, BYPASS, LOADING);
+    assert_eq!(s.gate.output.text().chars().count(), 200);
+    s.check_warning_accepted(60_100, Found::Raw, "small buffer, on the screen");
 }
 
 /// The restart keeps what has already arrived: half of a character, and half of a prompt.
@@ -831,6 +918,14 @@ fn a_prompt_first_seen_after_the_limit_restarts_it_too() {
         assert!(s.gate.output.text().starts_with("trust dialog"));
         s.check_warning_accepted(30_000, Found::Raw, "late prompt");
     }
+
+    // Output from before that gap is older, even if no check followed it.
+    let mut s = Session::with(&profile, timing, true);
+    s.read(LIMIT - 1, UPDATE.as_bytes());
+    s.draw(20_000, "", ON_YES);
+    s.draw(30_000, CLEAR, LOADING);
+    s.wait_until(30_000 + SETTLE);
+    assert_eq!(s.keys, []);
 }
 
 #[test]

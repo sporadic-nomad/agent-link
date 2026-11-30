@@ -22,9 +22,9 @@
 //!
 //! With steering on, the profile can leave a kind of dialog to the user
 //! (`leaves_dialog_to_user`). It never gets a key, and it's **pending** until it ends:
-//! - Found on the screen: until it leaves the screen. Each check that still shows it clears
-//!   its raw output, so that it can't be found there afterwards. A newer dialog stays if
-//!   it's complete, but part of one is lost.
+//! - Found on the screen: until it leaves the screen. Its raw output is kept, because it may
+//!   already hold the start of a newer dialog. Only what the screen showed before this one
+//!   is dropped.
 //! - Found only in the raw output: until the composer or another dialog appears, or the
 //!   agent exits. Nothing else can show that it's gone.
 //!
@@ -480,7 +480,7 @@ impl StartupGate {
             self.end_pending(now);
         }
         if left {
-            self.keep_pending(kind, on_screen, profile, now);
+            self.keep_pending(kind, on_screen, now);
         }
         self.approve(dialog, left, source, now);
     }
@@ -500,15 +500,10 @@ impl StartupGate {
         })
     }
 
-    /// The dialog left to the user is there at this check. On the screen, this clears its
-    /// raw output, unless that holds a newer dialog, which is found once this one is gone.
-    fn keep_pending(
-        &mut self,
-        kind: DialogKind,
-        on_screen: bool,
-        profile: &dyn AgentProfile,
-        now: Instant,
-    ) {
+    /// The dialog left to the user is there at this check. Its raw output is kept: a newer
+    /// dialog may be arriving in several chunks, and is found once this one is gone.
+    /// [`end_pending`](Self::end_pending) then marks this one's matches as old.
+    fn keep_pending(&mut self, kind: DialogKind, on_screen: bool, now: Instant) {
         let first = self.pending.is_none();
         let first_on_screen = !self.pending.is_some_and(|pending| pending.on_screen);
         if first && !self.window_open(now) {
@@ -517,18 +512,9 @@ impl StartupGate {
             self.output.clear();
         }
         self.pending = Some(Pending { kind, on_screen });
-        if !on_screen {
-            return;
-        }
-        if first_on_screen {
+        if on_screen && first_on_screen {
             // What the last check's screen already showed is older than this dialog.
             self.output.drop_before(self.checked.end());
-        }
-        let newer = self
-            .dialog_in_output(profile)
-            .is_some_and(|(dialog, _)| dialog.kind != kind);
-        if !newer {
-            self.output.clear();
         }
     }
 
