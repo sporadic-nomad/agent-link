@@ -263,10 +263,14 @@ pub(crate) fn check_chosen(text: &str, home: Option<&Path>) -> Result<String, Fo
     let real = path
         .canonicalize()
         .map_err(|_| FolderProblem::Unavailable)?;
-    if real.parent().is_none() {
+    // Agents only use what's inside. On macOS, `/.nofollow` isn't the root, but
+    // `/.nofollow/` is, so this needs the separator at the end.
+    let inside = real.join("");
+    let root = real.ancestors().last();
+    if root.is_some_and(|root| is_same(&inside, root)) {
         return Err(FolderProblem::Root);
     }
-    if real == real_path(home) {
+    if is_same(&real, &real_path(home)) {
         return Err(FolderProblem::Home);
     }
     Ok(text)
@@ -299,16 +303,44 @@ fn without_end(path: &Path) -> PathBuf {
 /// such as a link or the main account's default folder**, so this only covers now.
 pub(crate) fn is_shared<'a>(folder: &Path, others: impl IntoIterator<Item = &'a Path>) -> bool {
     let folder = real_path(folder);
-    others.into_iter().any(|other| real_path(other) == folder)
+    let mut others = others.into_iter().map(real_path);
+    others.any(|other| is_same(&folder, &other))
+}
+
+/// Whether two results of [`real_path`] lead to the same place, even if it's missing.
+/// **Never compare only their text, because a folder can have more than one real path.**
+/// Examples are a bind mount on Linux, and `/System/Volumes/Data/Users` and `/Users` on
+/// macOS. So on Unix, this also compares the folders themselves. Other platforms compare
+/// only the text.
+fn is_same(one: &Path, other: &Path) -> bool {
+    #[cfg(unix)]
+    let is_same_place = place(one).is_some_and(|it| place(other) == Some(it));
+    #[cfg(not(unix))]
+    let is_same_place = false;
+    one == other || is_same_place
+}
+
+/// The device and inode of the nearest part that exists, and the rest of the path. This
+/// doesn't use `canonicalize`, which fails for some paths that work, such as ones in
+/// `/.vol` on macOS.
+#[cfg(unix)]
+fn place(path: &Path) -> Option<(u64, u64, &Path)> {
+    use std::os::unix::fs::MetadataExt;
+
+    path.ancestors().find_map(|existing| {
+        let about = existing.metadata().ok()?;
+        let rest = path.strip_prefix(existing).ok()?;
+        Some((about.dev(), about.ino(), rest))
+    })
 }
 
 /// How many broken links one path can lead through. Some systems allow 40 of any kind.
 const MAX_LINKS: usize = 40;
 
-/// Where a path really leads, to compare two of them. If some of it doesn't exist or can't
-/// be read, the rest is added as it is. **So another instance's broken folder never stops a
-/// change.** A broken link is still followed, because its folder could come back, such as
-/// when a disk is mounted.
+/// Where a path really leads, to compare two of them with [`is_same`]. If some of it
+/// doesn't exist or can't be read, the rest is added as it is. **So another instance's
+/// broken folder never stops a change.** A broken link is still followed, because its
+/// folder could come back, such as when a disk is mounted.
 ///
 /// If the disk ignores case, what exists gets its real case, which has only been tested on
 /// macOS. What doesn't exist keeps the case that was written.
@@ -450,6 +482,52 @@ fn check_path(path: &Path, user: u32) -> Result<(), FolderProblem> {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+
+    /// On Linux, only root can give a folder a second real path, with a bind mount. So this
+    /// uses a file with two names, which have the same device and inode too. On macOS,
+    /// `tests/mutations/folders.rs` uses real folders.
+    #[test]
+    fn paths_with_the_same_device_and_inode_lead_to_the_same_place() {
+        let is_shared = |one: &Path, other: &Path| {
+            let is_shared = is_shared(one, [other]);
+            assert_eq!(super::is_shared(other, [one]), is_shared);
+            is_shared
+        };
+        let folder = tempfile::tempdir().unwrap();
+        let [one, same, other] = ["one", "same", "other"].map(|name| folder.path().join(name));
+        fs::write(&one, "").unwrap();
+        fs::hard_link(&one, &same).unwrap();
+        fs::write(&other, "").unwrap();
+        assert!(is_shared(&one, &same));
+        assert!(!is_shared(&one, &other));
+
+        // If the end of a path is missing, that part must be the same too.
+        assert!(is_shared(&one.join("a/b"), &same.join("a/b")));
+        assert!(!is_shared(&one.join("a/b"), &other.join("a/b")));
+        for rest in ["a", "b", "a/c", "c/b", "a/b/c"] {
+            let path = same.join(rest);
+            assert!(!is_shared(&one.join("a/b"), &path), "{rest}");
+        }
+        assert!(!is_shared(&one.join("a/b"), &same));
+
+        // Every other folder is compared, wherever the same one is in the list.
+        assert!(super::is_shared(&one, [&*other, &*same]));
+        assert!(super::is_shared(&one, [&*same, &*other]));
+
+        // A broken link is followed on either side.
+        let link = folder.path().join("link");
+        std::os::unix::fs::symlink(same.join("a"), &link).unwrap();
+        assert!(is_shared(&one.join("a"), &link));
+        assert!(!is_shared(&other.join("a"), &link));
+
+        // Each pair has the same inode, but on different devices.
+        for (one, other) in [
+            ("/proc", "/sys"),
+            ("/System/Volumes/Preboot", "/System/Volumes/VM"),
+        ] {
+            assert!(!is_shared(Path::new(one), Path::new(other)), "{one}");
+        }
+    }
 
     /// The tests in `tests/mutations/accounts.rs` cover permissions and links. They can't
     /// create anything that another user owns, so this one checks as another user.

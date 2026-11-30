@@ -45,6 +45,25 @@ impl Engine {
     }
 }
 
+/// Where other real paths to the same folders start on a Mac. They aren't links, so
+/// `canonicalize` doesn't remove them. Only newer releases have `/.nofollow`.
+#[cfg(target_os = "macos")]
+fn other_starts() -> impl Iterator<Item = &'static str> {
+    let no_follow = Some("/.nofollow").filter(|start| Path::new(start).exists());
+    ["/System/Volumes/Data"].into_iter().chain(no_follow)
+}
+
+/// Another real path to a folder, from one of those.
+#[cfg(target_os = "macos")]
+fn other_path(start: &str, folder: &str) -> String {
+    let real = Path::new(folder).canonicalize().unwrap();
+    let other = format!("{start}{}", real.to_str().unwrap());
+    let also_real = Path::new(&other).canonicalize().unwrap();
+    assert_eq!(also_real, Path::new(&other));
+    assert_ne!(also_real, real);
+    other
+}
+
 /// Whether a path in another case is the same file here, as it usually is on macOS.
 fn ignores_case(engine: &Engine) -> bool {
     Path::new(&engine.path("HOME")).exists()
@@ -176,6 +195,27 @@ fn a_filesystem_root_is_refused() {
         engine.assert_no_folder("robot", text, Root);
     }
     engine.assert_no_folder("robot", "/..", NotAbsolute);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn another_real_path_to_the_root_or_home_folder_is_refused() {
+    let engine = Engine::new();
+    for start in other_starts() {
+        let home = other_path(start, &engine.path("home"));
+        for text in [home.clone(), format!("{home}/")] {
+            engine.assert_no_folder("robot", &text, Home);
+            engine.assert_no_folder(ACCOUNT, &text, Home);
+        }
+        // Other folders can still be chosen like this, and the text stays the same.
+        let work = other_path(start, &engine.make("home/work"));
+        engine.assert_folder("robot", work.clone(), work);
+    }
+    if Path::new("/.nofollow").exists() {
+        for text in ["/.nofollow", "/.nofollow/"] {
+            engine.assert_no_folder("robot", text, Root);
+        }
+    }
 }
 
 #[cfg(unix)]
@@ -321,6 +361,73 @@ fn a_missing_folder_is_found_through_a_link_above_it() {
     std::fs::remove_dir(default).unwrap();
     let error = engine.refuse(reset_folder("robot"));
     assert_eq!(error, rejected("robot", "config_dir", Shared));
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn two_instances_never_share_a_folder_through_different_real_paths() {
+    for start in other_starts() {
+        let engine = Engine::new();
+        let account = other_path(start, &engine.account_folder(ACCOUNT));
+        for text in [account.clone(), format!("{account}/")] {
+            engine.assert_no_folder("robot", &text, Shared);
+        }
+        let default = other_path(start, &engine.make("home/.robot"));
+        engine.assert_no_folder(ACCOUNT, &default, Shared);
+        // It doesn't matter which one was saved.
+        let work = engine.make("work");
+        let other_work = other_path(start, &work);
+        engine.assert_folder("robot", other_work.clone(), other_work);
+        engine.assert_no_folder(ACCOUNT, &work, Shared);
+
+        // Missing folders are still compared, but only the same one counts.
+        engine.assert_folder(ACCOUNT, default.clone(), default);
+        std::fs::remove_dir(engine.path("home/.robot")).unwrap();
+        let shared = rejected("robot", "config_dir", Shared);
+        assert_eq!(engine.refuse(reset_folder("robot")), shared, "{start}");
+        assert_eq!(engine.refuse(reset("robot")), shared, "{start}");
+        let beside = other_path(start, &engine.make("home/.robot2"));
+        engine.assert_folder(ACCOUNT, beside.clone(), beside);
+        std::fs::remove_dir(engine.path("home/.robot2")).unwrap();
+        engine.change(reset("robot"));
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn an_accounts_own_folder_is_kept_once_even_with_another_real_path() {
+    for start in other_starts() {
+        let engine = Engine::new();
+        let own = other_path(start, &engine.account_folder(ACCOUNT));
+        engine.assert_folder(ACCOUNT, own.clone(), own.clone());
+        let outcome = engine.change(json!({
+            "type": "remove_instance", "instance_id": ACCOUNT,
+        }));
+        assert_eq!(outcome.kept_folders, [own]);
+    }
+}
+
+/// This path has the folder's device and inode numbers instead of its name.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_default_folder_without_a_real_path_is_still_compared() {
+    use std::os::unix::fs::MetadataExt;
+
+    let mut engine = Engine::new();
+    let account = engine.account_folder(ACCOUNT);
+    let about = Path::new(&account).metadata().unwrap();
+    let numbers = format!("/.vol/{}/{}", about.dev(), about.ino());
+    assert!(Path::new(&numbers).is_dir());
+    assert!(Path::new(&numbers).canonicalize().is_err());
+
+    let work = engine.make("work");
+    engine.assert_folder("robot", work.clone(), work);
+    let drivers = engine.store.host().drivers().clone();
+    let home = Some(engine.folder.join("home"));
+    let env = |name: &str| (name == "ROBOT_HOME").then(|| numbers.clone().into());
+    engine.context = MutationContext::new(&drivers, home, env);
+    let shared = rejected("robot", "config_dir", Shared);
+    assert_eq!(engine.refuse(reset("robot")), shared);
 }
 
 #[cfg(unix)]
