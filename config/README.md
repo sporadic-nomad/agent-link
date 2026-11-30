@@ -27,8 +27,10 @@ assert_eq!(claude.fields[0].key, "auto_compact_window");
 ```
 
 To add an agent, implement `agent_link::agent::AgentProfile` for it. Then register a
-`Driver` with any `FieldDescriptor`s it needs. Errors never repeat the host's labels,
-paths, values or invalid IDs, and `Debug` output hides saved values.
+`Driver` with any `FieldDescriptor`s it needs. This crate's errors never repeat the host's
+labels, paths, values or invalid IDs, and `Debug` output hides saved values. **Serde's
+errors can repeat values, even secrets.** If you read any of these types yourself, never
+log or return its errors.
 
 The crate needs Rust 1.85 and uses only `agent-link`'s `agent` feature. **It can't be
 published until an `agent-link` release has the APIs it uses**, so use a path or Git

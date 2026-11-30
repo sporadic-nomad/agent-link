@@ -1,11 +1,15 @@
 //! What the saved document looks like, and how it's loaded, created, locked and upgraded.
-//! `document/rules.rs` has the rules for its contents.
+//! `document/rules.rs` has the rules for its contents, and `document/driver_rules.rs` has
+//! the ones that loads never use.
 
 mod common;
 
+#[path = "document/driver_rules.rs"]
+mod driver_rules;
 #[path = "document/rules.rs"]
 mod rules;
 
+use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Barrier};
 
@@ -80,7 +84,19 @@ fn store_with(repository: &Arc<MemoryRepository>, extra: &[&str]) -> SettingsSto
 /// The revision and settings, which must not be locked.
 fn ready(store: &SettingsStore) -> (u64, AgentSettings) {
     match store.load().unwrap() {
-        LoadedSettings::Ready { revision, settings } => (revision, settings),
+        LoadedSettings::Ready {
+            revision, settings, ..
+        } => (revision, settings),
+        LoadedSettings::Locked(locked) => panic!("{locked:?}"),
+    }
+}
+
+/// The settings, and the instances that the load added.
+fn ready_with_added(store: &SettingsStore) -> (AgentSettings, BTreeSet<InstanceId>) {
+    match store.load().unwrap() {
+        LoadedSettings::Ready {
+            settings, added, ..
+        } => (settings, added),
         LoadedSettings::Locked(locked) => panic!("{locked:?}"),
     }
 }
@@ -419,8 +435,8 @@ fn a_newly_registered_driver_gets_its_instance_and_nothing_else_changes() {
     assert_eq!(repository.writes(), []);
 }
 
-#[test]
-fn a_newly_registered_driver_never_locks_settings_that_are_full() {
+/// A document with 100 instances, most of them extra accounts for Pi.
+fn document_with_100_instances() -> Value {
     let mut document = new_document(BUILTINS);
     for n in 0..MAX_INSTANCES - BUILTINS.len() {
         let account = format!("pi_{n:016x}");
@@ -428,6 +444,12 @@ fn a_newly_registered_driver_never_locks_settings_that_are_full() {
         instance["config_dir"] = json!(folder(&account));
         document["instances"][&account] = instance;
     }
+    document
+}
+
+#[test]
+fn a_newly_registered_driver_never_locks_settings_that_are_full() {
+    let document = document_with_100_instances();
     let repository = MemoryRepository::with_row(4, document.to_string());
     let (_, settings) = ready(&store(&repository));
     assert_eq!(settings.instances.len(), MAX_INSTANCES);
@@ -439,6 +461,86 @@ fn a_newly_registered_driver_never_locks_settings_that_are_full() {
     assert_eq!(error.problem, SettingsProblem::TooMany);
     settings.instances.remove(&id("pi_0000000000000000"));
     assert_eq!(settings.check(&known), Ok(()));
+}
+
+#[test]
+fn new_drivers_never_stop_other_changes_from_being_saved() {
+    let document = document_with_100_instances();
+    let repository = MemoryRepository::with_row(4, document.to_string());
+    let store = store_with(&repository, &["new1", "new2"]);
+    let (mut settings, added) = ready_with_added(&store);
+    assert_eq!(settings.instances.len(), MAX_INSTANCES + 2);
+    assert_eq!(added, BTreeSet::from([id("new1"), id("new2")]));
+    let save = |settings: &AgentSettings| {
+        let json = store.json_to_save(settings, &added);
+        json.map(|json| parse(&json)).map_err(|error| error.problem)
+    };
+
+    // Only the saved instances are in the text, and the next load adds the others again.
+    let codex = settings.instances.get_mut(&id("codex")).unwrap();
+    codex.display_name = Some("Renamed".into());
+    let mut expected = document.clone();
+    expected["instances"]["codex"]["display_name"] = json!("Renamed");
+    assert_eq!(save(&settings), Ok(expected.clone()));
+    repository.put(5, expected.to_string());
+    assert_eq!(ready_with_added(&store), (settings.clone(), added.clone()));
+    let account = "pi_0000000000000000";
+    let removed = settings.instances.remove(&id(account)).unwrap();
+    expected["instances"]
+        .as_object_mut()
+        .unwrap()
+        .remove(account);
+    assert_eq!(save(&settings), Ok(expected.clone()));
+
+    // A changed one needs a place of its own.
+    let new1 = settings.instances.get_mut(&id("new1")).unwrap();
+    new1.enabled = false;
+    expected["instances"]["new1"] = new_instance("new1");
+    expected["instances"]["new1"]["enabled"] = json!(false);
+    assert_eq!(save(&settings), Ok(expected));
+    settings.instances.insert(id(account), removed);
+    assert_eq!(save(&settings), Err(SettingsProblem::TooMany));
+}
+
+#[test]
+fn a_new_drivers_instance_is_saved_once_a_role_uses_it() {
+    let repository = MemoryRepository::with_row(4, new_document(BUILTINS).to_string());
+    let mut drivers = drivers(&["other"]);
+    let robot = TestProfile::full("robot").driver();
+    drivers.register(robot).unwrap();
+    let store = SettingsStore::new(host(drivers), repository);
+    let (mut settings, added) = ready_with_added(&store);
+    assert_eq!(added, BTreeSet::from([id("other"), id("robot")]));
+    let save = |settings: &AgentSettings, added: &BTreeSet<InstanceId>| {
+        parse(&store.json_to_save(settings, added).unwrap())
+    };
+    assert_eq!(save(&settings, &added), new_document(BUILTINS));
+    settings.roles.insert(role("writer"), id("robot"));
+    let mut expected = new_document(BUILTINS.into_iter().chain(["robot"]));
+    expected["roles"]["writer"] = json!("robot");
+    assert_eq!(save(&settings, &added), expected);
+    // Instances that were already saved are never left out.
+    let all = BUILTINS.into_iter().chain(["robot", "other"]);
+    let mut expected = new_document(all);
+    expected["roles"]["writer"] = json!("robot");
+    assert_eq!(save(&settings, &BTreeSet::new()), expected);
+}
+
+#[test]
+fn only_a_checked_current_document_gives_text_to_save() {
+    let repository = MemoryRepository::empty();
+    let store = upgrading(&repository, &STEPS);
+    let (mut settings, added) = ready_with_added(&store);
+    assert_eq!(added, BTreeSet::new());
+    let saved = repository.row().unwrap().1;
+    assert_eq!(store.json_to_save(&settings, &added), Ok(saved));
+    settings.schema_version = SCHEMA_VERSION;
+    let error = store.json_to_save(&settings, &added).unwrap_err();
+    assert_eq!(error.problem, SettingsProblem::SchemaVersion);
+    settings.schema_version = 3;
+    settings.roles.insert(role("writer"), id("missing"));
+    let error = store.json_to_save(&settings, &added).unwrap_err();
+    assert_eq!(error.problem, SettingsProblem::NoInstance);
 }
 
 // Locked settings
@@ -831,6 +933,29 @@ fn a_row_that_always_changes_is_an_error_after_a_few_saves() {
     }
 }
 
+#[test]
+fn hosts_can_read_only_the_revision_and_build_commits() {
+    // By default, this reads the whole row. A host can do better.
+    let row = Some(StoredSettings {
+        revision: 6,
+        json: "not even JSON".into(),
+    });
+    for (row, expected) in [(None, None), (row, Some(6))] {
+        let writes = AtomicUsize::new(0);
+        assert_eq!(Busy { row, writes }.revision(), Ok(expected));
+    }
+    let repository = MemoryRepository::with_row(6, "old");
+    let error = RepositoryError::Unreadable;
+    repository.next_load(Some(error));
+    assert_eq!(repository.revision(), Err(error));
+
+    let commit = SettingsCommit::new(6, "new");
+    assert_eq!((commit.expected_revision, commit.json), (6, "new"));
+    assert_eq!(repository.commit(commit), Ok(CommitOutcome::Saved));
+    assert_eq!(repository.row(), Some((7, "new".into())));
+    assert_eq!(repository.commit(commit), Ok(CommitOutcome::Conflict));
+}
+
 // Upgrades. There are none yet, so these tests add their own. Version 2 calls `enabled`
 // `on`, and version 3 calls it `enabled` again, so each step only works in its own place.
 
@@ -1084,6 +1209,17 @@ fn debug_output_and_errors_never_show_values() {
         shown.contains("NAME") && !shown.contains("private"),
         "{shown}"
     );
+    // Nothing has checked these yet, so a value may be in the wrong place.
+    for name in ["KEY=private", "private key", "private\n", "private\u{e9}"] {
+        let shown = format!("{:?}", NamedValue::new(name, value.clone()));
+        assert!(!shown.contains("private"), "{shown}");
+        let shown = format!("{:?}", AgentInstanceConfig::new(name));
+        assert!(!shown.contains("private"), "{shown}");
+    }
+    let shown = format!("{:?}", AgentInstanceConfig::new("Private"));
+    assert!(!shown.contains("Private"), "{shown}");
+    let shown = format!("{:?}", NamedValue::new("X-Api_Key2", value));
+    assert!(shown.contains("X-Api_Key2"), "{shown}");
     let shown = shown_servers(&text);
     assert!(shown.contains("Stdio") && shown.contains("Http"), "{shown}");
     assert!(!shown.contains("private"), "{shown}");

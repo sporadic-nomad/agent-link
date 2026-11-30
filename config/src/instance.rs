@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::driver::{DriverDescriptor, DriverRegistry};
-use crate::id::{McpServerId, SecretId};
+use crate::id::{McpServerId, SecretId, is_id};
 
 /// A driver's built-in instance or an extra account, with the operator's choices.
 ///
@@ -82,15 +82,22 @@ impl AgentInstanceConfig {
 impl fmt::Debug for AgentInstanceConfig {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("AgentInstanceConfig")
-            .field("driver_id", &self.driver_id)
+            .field("driver_id", &shown(&self.driver_id, is_id(&self.driver_id)))
             .field("enabled", &self.enabled)
             .field("inherit_credentials", &self.inherit_credentials)
             .finish_non_exhaustive()
     }
 }
 
-/// A variable or header. `Debug` shows its name, but not its value.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+/// What `Debug` shows for a name that may not have been checked yet. Someone could have put
+/// a value there, such as by pasting `NAME=value`.
+fn shown(text: &str, is_valid: bool) -> &str {
+    if is_valid { text } else { "(not valid)" }
+}
+
+/// A variable or header. `Debug` hides its value. It shows its name only if that has just
+/// ASCII letters, digits, `_` and `-`.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct NamedValue {
     /// Its name.
@@ -106,6 +113,17 @@ impl NamedValue {
             name: name.into(),
             value,
         }
+    }
+}
+
+impl fmt::Debug for NamedValue {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut name = self.name.bytes();
+        let is_valid = name.all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'));
+        f.debug_struct("NamedValue")
+            .field("name", &shown(&self.name, is_valid))
+            .field("value", &self.value)
+            .finish()
     }
 }
 

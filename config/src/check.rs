@@ -2,8 +2,12 @@
 //! release never refuses what it saved, if its drivers are the same.
 //!
 //! **Every rule here can lock saved settings.** Each one needs only the document and the
-//! registered drivers, and never files, secrets or the app's environment. If a rule gets
-//! stricter, add an upgrade step.
+//! registered drivers, and never files, secrets or the app's environment. Rules that depend
+//! on lists that can grow are in `driver_check.rs`.
+//!
+//! **Any change to a rule here, stricter or looser, needs a new schema version**, with an
+//! upgrade step that can do nothing. After a looser rule without one, older releases would
+//! lock valid settings as if they were damaged, instead of saying that they're newer.
 
 use std::collections::BTreeSet;
 use std::fmt;
@@ -22,6 +26,10 @@ pub const MAX_DOCUMENT_BYTES: usize = 1024 * 1024;
 
 /// The most bytes in one piece of text. Any other value is measured as JSON without spaces.
 pub const MAX_VALUE_BYTES: usize = 32 * 1024;
+
+/// The most lists and objects that can be inside each other in one value. Documents that
+/// are nested too deeply can't be read, so this leaves room for the rest of the document.
+pub const MAX_VALUE_DEPTH: usize = 100;
 
 /// The most instances in a document, including built-in ones.
 pub const MAX_INSTANCES: usize = 100;
@@ -87,6 +95,9 @@ pub enum SettingsProblem {
     /// The document or a value is over its size limit.
     #[error("it's too large")]
     TooLarge,
+    /// A value has too many lists or objects inside each other.
+    #[error("it's nested too deeply")]
+    TooDeep,
     /// There are too many instances, MCP servers or variables.
     #[error("there are too many")]
     TooMany,
@@ -130,6 +141,9 @@ pub enum SettingsProblem {
     /// The app sets this variable itself.
     #[error("the app manages one of the variables")]
     ManagedVariable,
+    /// A config folder was chosen, but the agent has no way to use it.
+    #[error("this agent's config folder can't be chosen")]
+    NoConfigDir,
     /// A variable or header isn't text or a secret.
     #[error("a value must be text")]
     NotText,
@@ -169,9 +183,11 @@ type InField<T = ()> = Result<T, (&'static str, Problem)>;
 /// Checks the whole document and returns the text to save. **Nothing else may create it.**
 ///
 /// Not every registered driver needs an instance here, because a load adds missing ones
-/// after this check.
+/// after this check. The text leaves out the instances in `left_out`, which must be
+/// unchanged ones that the load added, and that no saved role uses.
 pub(crate) fn to_json(
     settings: &AgentSettings,
+    left_out: &BTreeSet<&InstanceId>,
     schema_version: u32,
     drivers: &DriverRegistry,
 ) -> Result<String, InvalidSettings> {
@@ -179,7 +195,8 @@ pub(crate) fn to_json(
     if settings.schema_version != schema_version {
         return invalid(SettingsPlace::Document, Problem::SchemaVersion);
     }
-    if settings.instances.len() > MAX_INSTANCES || settings.mcp_servers.len() > MAX_MCP_SERVERS {
+    let instances = settings.instances.len().saturating_sub(left_out.len());
+    if instances > MAX_INSTANCES || settings.mcp_servers.len() > MAX_MCP_SERVERS {
         return invalid(SettingsPlace::Document, Problem::TooMany);
     }
     for (role, instance) in &settings.roles {
@@ -208,7 +225,16 @@ pub(crate) fn to_json(
             return invalid(SettingsPlace::McpServer { id, field }, problem);
         }
     }
-    let json = serde_json::to_string(settings).expect("every key is text");
+    // Only now is it safe to copy the settings. Before the checks, a value that's nested
+    // too deeply could overflow the stack.
+    let json = if left_out.is_empty() {
+        serde_json::to_string(settings)
+    } else {
+        let mut saved = settings.clone();
+        saved.instances.retain(|id, _| !left_out.contains(id));
+        serde_json::to_string(&saved)
+    };
+    let json = json.expect("every key is text");
     if json.len() > MAX_DOCUMENT_BYTES {
         return invalid(SettingsPlace::Document, Problem::TooLarge);
     }
@@ -384,17 +410,22 @@ fn check_custom_models(instance: &AgentInstanceConfig) -> Result {
     Ok(())
 }
 
-/// Checks variables. `managed` is one that the app sets. As in `agent-link`'s `EnvPolicy`,
-/// only Windows ignores case in their names.
+/// Two names are the same variable if they have the same key. As in `agent-link`'s
+/// `EnvPolicy`, only Windows ignores case.
+pub(crate) fn variable_key(name: &str) -> String {
+    if cfg!(windows) {
+        name.to_ascii_uppercase()
+    } else {
+        name.to_owned()
+    }
+}
+
+/// Checks variables. `managed` is one that the app sets.
 ///
-/// This doesn't use `check_name` from `agent-link`: its list can grow, and then a name that
-/// was saved earlier would lock settings.
+/// This doesn't use `check_name` from `agent-link` or the rules in `driver_check.rs`: their
+/// lists can grow, and then a name that was saved earlier would lock settings.
 fn check_environment(entries: &[NamedValue], managed: Option<&str>) -> Result {
-    let same_case = |name: &str| match cfg!(windows) {
-        true => name.to_ascii_uppercase(),
-        false => name.to_owned(),
-    };
-    let managed = managed.map(same_case);
+    let managed = managed.map(variable_key);
     let mut names = BTreeSet::new();
     for entry in entries {
         if !is_variable(&entry.name) {
@@ -402,7 +433,7 @@ fn check_environment(entries: &[NamedValue], managed: Option<&str>) -> Result {
         }
         check_value(&entry.name)?;
         check_text_value(&entry.value)?;
-        let name = same_case(&entry.name);
+        let name = variable_key(&entry.name);
         if managed.as_ref() == Some(&name) {
             return Err(Problem::ManagedVariable);
         }
@@ -448,24 +479,38 @@ fn check_field(key: &str, value: &StoredValue, field: Option<&FieldDescriptor>) 
     }
 }
 
-/// Checks NUL and the size limit in any JSON, including its keys.
+/// Checks NUL, nesting and the size limit in any JSON, including its keys. Nothing looks
+/// deeper than the nesting limit, so a deeper value can't overflow the stack.
 fn check_json(value: &Value) -> Result {
-    fn has_nul(value: &Value) -> bool {
+    /// `levels` is how many more lists and objects can be inside each other.
+    fn check_inside(value: &Value, levels: usize) -> Result {
+        let deeper = || levels.checked_sub(1).ok_or(Problem::TooDeep);
         match value {
-            Value::String(text) => text.contains('\0'),
-            Value::Array(items) => items.iter().any(has_nul),
-            Value::Object(map) => map
-                .iter()
-                .any(|(key, value)| key.contains('\0') || has_nul(value)),
-            Value::Null | Value::Bool(_) | Value::Number(_) => false,
+            Value::String(text) if text.contains('\0') => Err(Problem::Nul),
+            Value::Array(items) => {
+                let levels = deeper()?;
+                items.iter().try_for_each(|item| check_inside(item, levels))
+            }
+            Value::Object(map) => {
+                let levels = deeper()?;
+                map.iter().try_for_each(|(key, value)| {
+                    if key.contains('\0') {
+                        return Err(Problem::Nul);
+                    }
+                    check_inside(value, levels)
+                })
+            }
+            _ => Ok(()),
         }
     }
-    match value {
-        Value::String(text) => check_value(text),
-        _ if has_nul(value) => Err(Problem::Nul),
-        _ if value.to_string().len() > MAX_VALUE_BYTES => Err(Problem::TooLarge),
-        _ => Ok(()),
+    if let Value::String(text) = value {
+        return check_value(text);
     }
+    check_inside(value, MAX_VALUE_DEPTH)?;
+    if value.to_string().len() > MAX_VALUE_BYTES {
+        return Err(Problem::TooLarge);
+    }
+    Ok(())
 }
 
 /// Checks only this document's rules. `agent-link` has its own limits for MCP servers,

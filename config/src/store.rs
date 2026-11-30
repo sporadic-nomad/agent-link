@@ -10,6 +10,8 @@ use serde_json::{Map, Value};
 
 use crate::check::{self, InvalidSettings, MAX_DOCUMENT_BYTES};
 use crate::host::Host;
+use crate::id::InstanceId;
+use crate::instance::AgentInstanceConfig;
 use crate::repository::{
     CommitOutcome, RepositoryError, SettingsCommit, SettingsRepository, StoredSettings,
 };
@@ -49,10 +51,11 @@ pub enum LoadedSettings {
     Ready {
         /// The saved revision, which a change must be based on.
         revision: u64,
-        /// The settings. If a newly registered driver has no saved instance, it's added
-        /// here, and then saved with the next change. This can put the document over a
-        /// limit, so check it before saving.
+        /// The settings, including [`added`](Self::Ready::added). Those can put it over a
+        /// limit, so use [`SettingsStore::json_to_save`] to check and save a change.
         settings: AgentSettings,
+        /// Instances that aren't saved, because their drivers are newly registered.
+        added: BTreeSet<InstanceId>,
     },
     /// Settings that can't be used.
     Locked(LockedSettings),
@@ -185,6 +188,27 @@ impl SettingsStore {
         }
     }
 
+    /// Checks changed settings, and returns the text to save. **Never save any other
+    /// text.** This doesn't save it. `added` must be from the load that the change was
+    /// based on.
+    ///
+    /// The text leaves out each added instance that hasn't changed, unless a saved role
+    /// uses it, and the next load adds it again. So however many drivers are new, they can't
+    /// put other changes over a limit.
+    pub fn json_to_save(
+        &self,
+        settings: &AgentSettings,
+        added: &BTreeSet<InstanceId>,
+    ) -> Result<String, InvalidSettings> {
+        let used: BTreeSet<_> = settings.roles.values().collect();
+        let left_out = added.iter().filter(|id| {
+            let new = AgentInstanceConfig::new(id.as_str());
+            !used.contains(id) && settings.instances.get(id) == Some(&new)
+        });
+        let version = current_version(&self.upgrades);
+        check::to_json(settings, &left_out.collect(), version, self.host.drivers())
+    }
+
     /// Reads the row once, and saves nothing.
     fn read(&self) -> Result<Read, LoadError> {
         let drivers = self.host.drivers();
@@ -192,7 +216,8 @@ impl SettingsStore {
         let Some(row) = self.repository.load()? else {
             let mut settings = AgentSettings::new(drivers);
             settings.schema_version = version;
-            let json = check::to_json(&settings, version, drivers).map_err(LoadError::Defaults)?;
+            let json = check::to_json(&settings, &BTreeSet::new(), version, drivers)
+                .map_err(LoadError::Defaults)?;
             return Ok(Read::Save(Unsaved {
                 expected_revision: None,
                 settings,
@@ -214,8 +239,12 @@ impl SettingsStore {
     /// checks and any save. So the new instances can't put it over a limit and lock it, and
     /// engines with different drivers never compete.
     fn ready(&self, revision: u64, mut settings: AgentSettings) -> LoadedSettings {
-        settings.add_builtins(self.host.drivers());
-        LoadedSettings::Ready { revision, settings }
+        let added = settings.add_builtins(self.host.drivers());
+        LoadedSettings::Ready {
+            revision,
+            settings,
+            added,
+        }
     }
 
     /// Returns the current document, and the text to save if it had to be upgraded.
@@ -273,7 +302,8 @@ impl SettingsStore {
             return None;
         }
         let version = current_version(&self.upgrades);
-        let json = check::to_json(&settings, version, self.host.drivers()).ok()?;
+        let json =
+            check::to_json(&settings, &BTreeSet::new(), version, self.host.drivers()).ok()?;
         Some((settings, (found < version).then_some(json)))
     }
 }

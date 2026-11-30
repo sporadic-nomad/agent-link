@@ -18,8 +18,10 @@
 //!   [locked](LockedSettings) and never replaced.** Every load, upgrade and save follows the
 //!   same [rules](AgentSettings::check).
 //!
-//! Errors never repeat labels, paths, values or invalid IDs, and `Debug` output hides saved
-//! values.
+//! This crate's errors never repeat labels, paths, values or invalid IDs, and `Debug` output
+//! hides saved values. **Serde's errors can repeat values, even secrets** that are in the
+//! wrong place. If you read any of these types yourself, never log or return its errors. A
+//! load doesn't.
 //!
 //! ```
 //! use agent_link_config::{
@@ -61,6 +63,7 @@ struct Readme;
 
 mod check;
 mod driver;
+mod driver_check;
 mod field;
 mod host;
 mod id;
@@ -71,7 +74,7 @@ mod store;
 
 pub use check::{
     InvalidSettings, MAX_DOCUMENT_BYTES, MAX_ENVIRONMENT, MAX_INSTANCES, MAX_MCP_SERVERS,
-    MAX_VALUE_BYTES, SettingsPlace, SettingsProblem,
+    MAX_VALUE_BYTES, MAX_VALUE_DEPTH, SettingsPlace, SettingsProblem,
 };
 
 pub use driver::{

@@ -412,7 +412,7 @@ impl FieldDescriptor {
     }
 
     /// Every variable that belongs to this field.
-    fn env_names(&self) -> impl Iterator<Item = &str> {
+    pub(crate) fn env_names(&self) -> impl Iterator<Item = &str> {
         let target = match &self.target {
             FieldTarget::Environment { name } => Some(name),
             FieldTarget::Argument { .. } => None,

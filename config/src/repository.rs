@@ -12,6 +12,14 @@ pub trait SettingsRepository: Send + Sync {
     /// [`Unreadable`](RepositoryError::Unreadable).
     fn load(&self) -> Result<Option<StoredSettings>, RepositoryError>;
 
+    /// Reads only the revision, or `Ok(None)` if there's no row. Hosts often use this to
+    /// look for another engine's changes. **The default reads the whole row, so implement
+    /// this if the store can read only the revision.** It can then succeed even if the JSON
+    /// can't be read.
+    fn revision(&self) -> Result<Option<u64>, RepositoryError> {
+        Ok(self.load()?.map(|row| row.revision))
+    }
+
     /// Saves the first row, as revision 1. If there's already a row, even one that can't be
     /// read, this changes nothing and returns [`Conflict`](CommitOutcome::Conflict).
     fn initialize(&self, json: &str) -> Result<CommitOutcome, RepositoryError>;
@@ -49,6 +57,16 @@ pub struct SettingsCommit<'a> {
     pub json: &'a str,
 }
 
+impl<'a> SettingsCommit<'a> {
+    /// A commit of this document, based on this revision.
+    pub fn new(expected_revision: u64, json: &'a str) -> Self {
+        Self {
+            expected_revision,
+            json,
+        }
+    }
+}
+
 impl fmt::Debug for SettingsCommit<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("SettingsCommit")
@@ -65,8 +83,20 @@ pub enum CommitOutcome {
     Saved,
     /// Nothing changed, because the row isn't the expected one. Load it again.
     Conflict,
-    /// It may have been saved, or may still be. **Load the row to find out, and never send
-    /// the same save again.** An example is a lost connection during the commit.
+    /// It may have been saved, or may still be. An example is a lost connection during the
+    /// commit. **Never send the same save again.** Load the row, and compare its revision
+    /// with the one that the save expected. A first save counts as expecting 0, and no row
+    /// counts as 0 too.
+    ///
+    /// - **The same:** it's still unknown, because the save may still happen.
+    /// - **Exactly 1 more:** it was saved if the JSON is exactly the same. Otherwise,
+    ///   another save took its place, so it never will be.
+    /// - **Higher:** something that only this save could add, such as a new account's
+    ///   random ID, proves that it was saved. **If that's missing, it proves nothing,**
+    ///   because a later save may have removed it.
+    ///
+    /// Unless it's certain that nothing was saved, keep whatever the save needs, such as a
+    /// new account's folder.
     Unknown,
 }
 

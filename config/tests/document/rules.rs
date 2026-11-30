@@ -2,7 +2,8 @@
 
 use agent_link::agent::DirectLaunchBuilder;
 use agent_link_config::{
-    MAX_ENVIRONMENT, MAX_MCP_SERVERS, MAX_VALUE_BYTES, McpServerConfig, McpServerId, McpTransport,
+    MAX_ENVIRONMENT, MAX_MCP_SERVERS, MAX_VALUE_BYTES, MAX_VALUE_DEPTH, McpServerConfig,
+    McpServerId, McpTransport,
 };
 
 use super::*;
@@ -602,6 +603,48 @@ fn unknown_fields_can_hold_any_json_within_the_limit() {
     let longest_key = "k".repeat(64);
     let result = after_field("robot", &longest_key, StoredValue::plain("text"));
     assert_eq!(result, Ok(()));
+}
+
+/// JSON where `depth` lists or objects are inside each other.
+fn nested(depth: usize, wrap: fn(Value) -> Value) -> Value {
+    (0..depth).fold(json!(1), |inner, _| wrap(inner))
+}
+
+#[test]
+fn unknown_fields_can_be_100_levels_deep() {
+    assert_eq!(MAX_VALUE_DEPTH, 100);
+    let in_list: fn(Value) -> Value = |inner| json!([0, inner]);
+    let in_object: fn(Value) -> Value = |inner| json!({ "a": 0, "b": inner });
+    for wrap in [in_list, in_object] {
+        let result = |depth| {
+            let value = nested(depth, wrap);
+            after_field("codex", "any", StoredValue::Plain { value })
+        };
+        assert_eq!(result(MAX_VALUE_DEPTH), Ok(()));
+        let problem = SettingsProblem::TooDeep;
+        let expected = in_instance("codex", "driver_fields", problem);
+        assert_eq!(result(MAX_VALUE_DEPTH + 1), expected);
+    }
+}
+
+#[test]
+fn checking_a_value_that_is_much_too_deep_never_overflows_the_stack() {
+    let value = nested(100_000, |inner| Value::Array(vec![inner]));
+    let mut settings = AgentSettings::new(&drivers(&[]));
+    let codex = settings.instances.get_mut(&id("codex")).unwrap();
+    let value = StoredValue::Plain { value };
+    codex.driver_fields.insert("any".into(), value);
+    let problem = settings.check(&drivers(&[])).unwrap_err().problem;
+    // Here, an instance is also left out of the text.
+    let store = store_with(&MemoryRepository::empty(), &["newcomer"]);
+    let newcomer = AgentInstanceConfig::new("newcomer");
+    settings.instances.insert(id("newcomer"), newcomer);
+    let added = BTreeSet::from([id("newcomer")]);
+    let error = store.json_to_save(&settings, &added).unwrap_err();
+    // Dropping it would overflow the stack too, whatever this crate does.
+    std::mem::forget(settings);
+    assert_eq!(problem, SettingsProblem::TooDeep);
+    assert_eq!(error.problem, SettingsProblem::TooDeep);
 }
 
 // Counts and size

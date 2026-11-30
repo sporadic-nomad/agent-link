@@ -64,7 +64,7 @@ It refuses duplicate roles, blank labels, missing roles and instances, loops, de
 
 ### Saved Settings
 
-All settings are one JSON document (`AgentSettings`) in one row, next to its revision. **The host stores the row** by implementing `SettingsRepository`, and never reads the JSON. Each write is one transaction that checks the revision, so engines that share the row can't overwrite each other's changes. `SettingsStore::load` reads it. Repository calls can block.
+All settings are one JSON document (`AgentSettings`) in one row, next to its revision. **The host stores the row** by implementing `SettingsRepository`, and never reads the JSON. Each write is one transaction that checks the revision, so engines that share the row can't overwrite each other's changes. `SettingsStore::load` reads it. Repository calls can block. To look for another engine's changes, use `revision()`. By default, it reads the whole row, so implement it if the store can read only the revision.
 
 | The row | What a load does |
 | --- | --- |
@@ -76,8 +76,9 @@ All settings are one JSON document (`AgentSettings`) in one row, next to its rev
 
 - **If another engine saves first,** its row is read instead. After three conflicts in one load and one more read, it's `LoadError::Contended`.
 - **If nobody knows whether a save worked,** the row is read once more. The save is never sent again. If the row still needs it, the result is `LoadError::UnknownResult`. Return `CommitOutcome::Unknown` for this. A `RepositoryError` after a write means that nothing was saved.
+- **After any unknown save,** compare the row's revision with the one that the save expected. For a first save, that's 0, and no row counts as 0 too. The same revision proves nothing, because the save may still happen. If it's exactly 1 more, the save worked only if the JSON is exactly the same. If it's higher, something that only this save could add, such as a new account's random ID, proves that it worked. **If that's missing, it proves nothing.** Unless it's certain that nothing was saved, keep whatever the save needs, such as an account's folder.
 - **Nothing is lost.** Settings for unknown drivers and fields are kept, and `AgentInstanceConfig::driver` returns `None` for an unknown driver, so that instance is unavailable. A document is locked if saving it would change it, for example because a key is repeated or a field is missing or unknown. Only fields in `driver_fields` can be unknown. Numbers are kept as 64-bit integers or floats, so others are rounded.
-- **A newly registered driver** gets its built-in instance when the settings are loaded. It's saved with the next change, or never if nothing changes. If that puts the document over a limit, the settings still load, but a change can't be saved until the document fits again.
+- **A newly registered driver** gets its built-in instance when the settings are loaded, and `LoadedSettings::Ready` lists it in `added`. `SettingsStore::json_to_save` checks a change and returns the text to save. It leaves out each added instance until it changes or a saved role uses it. So new drivers can't put other changes over a limit, and a full document still loads. **Never save any other text.**
 - **Roles:** use `AgentSettings::instance_for`. It returns the assigned instance or the host's default. A role that follows another one uses its current instance. Saved roles that the host doesn't have are kept.
 - **Secrets:** a `StoredValue` is either a plain value or a `SecretRef`, so a secret entry has no place for its value. Each reference has the secret's ID and its store. Nothing reads or writes secrets yet.
 - **MCP servers** can be in the document, but nothing uses them yet. Only the document's own rules apply to them, not `agent-link`'s limits.
@@ -87,7 +88,7 @@ All settings are one JSON document (`AgentSettings`) in one row, next to its rev
 | What | Rule |
 | --- | --- |
 | Document | Up to 1 MiB of JSON, 100 instances and 64 MCP servers |
-| Any text | Up to 32 KiB, without NUL. In a driver's field, other JSON is measured without spaces. Only variable and header values, arguments for MCP servers, and text in unknown fields can be blank |
+| Any text | Up to 32 KiB, without NUL. In a driver's field, other JSON is measured without spaces, and can have up to 100 lists or objects inside each other. Only variable and header values, arguments for MCP servers, and text in unknown fields can be blank |
 | IDs | Roles, instances, MCP servers, secrets and field keys match `^[a-z][a-z0-9_-]{0,63}$`. Driver IDs can have up to 47 characters |
 | Instance | Its ID is its driver's, or an extra account's: its driver's ID, `_` and 16 lowercase hex digits. An account can't have a registered driver's ID |
 | Program | One executable name without spaces, or an absolute path. Spaces in a path are part of it, because launches never split it |
@@ -99,10 +100,16 @@ All settings are one JSON document (`AgentSettings`) in one row, next to its rev
 | Roles | The instance must be in the document, and a known driver must run app sessions. This includes roles that the host doesn't have |
 | MCP | Variables follow the rules above, without a limit for each server. Header names and values are one line. An instance can only turn off a server that exists |
 
-**These rules also lock saved settings.** Any change to the saved format, or a stricter rule, needs a new schema version and an upgrade step. That includes a driver's own rules, such as the range of a number, its config folder variable, or no longer running app sessions. Two kinds of check never lock settings:
+**These rules also lock saved settings.** Any change to the saved format or to one of these rules, **stricter or looser**, needs a new schema version and an upgrade step, which can do nothing. After a looser rule without one, an older release would lock valid settings as if they were damaged. Drivers' own rules count too, such as the range of a number, the config folder variable, or whether they run app sessions. **A host can't add its own upgrade steps,** so it can't safely change these rules for its own drivers.
 
-- **Names that shells can't keep** (`final_env::check_name`) are for changes only, because that list can grow.
-- **Conflicts with a driver's arguments and other variables** (`check_user_args`, `check_user_env`, and a field's target or reserved variables) are for launches.
+Some checks depend on lists that can grow, so they never lock settings:
+
+| Check | What it refuses | When to use it |
+| --- | --- | --- |
+| `final_env::check_name` | Names that shells can't keep | When a variable is added or changed. Launches with a `FinalEnv` check it too |
+| `AgentInstanceConfig::check_variable` | Variables that `check_user_env` refuses, the config folder variable, ones that a driver's field sets or reserves, and, for extra accounts, ones that can move their login | When a variable is added or changed, and for every variable before a launch |
+| `AgentInstanceConfig::check_config_dir` | A chosen config folder that the driver can't use, such as Antigravity's. The agent would use its main folder instead | When the folder changes, and before each launch |
+| `check_user_args` | Arguments that conflict with ones that the app manages | Before each launch |
 
 Test command:
 ```sh
