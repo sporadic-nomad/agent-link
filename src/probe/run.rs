@@ -316,7 +316,7 @@ impl Probe {
         if let Some(cwd) = &self.cwd {
             command.current_dir(cwd);
         }
-        let captured = capture_target(command, self.options.timeout);
+        let captured = capture_target(command, self.options.timeout, STREAM_LIMIT);
         self.record(observation, &launch.shown(args), captured)
     }
 
@@ -350,16 +350,8 @@ impl Probe {
         crate::resolve::find_bin_in(&dirs, &[bin])
     }
 
-    /// The host's policy, plus the variables that turn off `profile`'s updates. One that the
-    /// policy already sets or removes doesn't change.
     fn profile_env(&self, profile: &dyn AgentProfile) -> EnvPolicy {
-        let mut env = self.env.clone();
-        for (name, value) in profile.no_update_env() {
-            if !env.sets(OsStr::new(name)) {
-                env.set(name, value);
-            }
-        }
-        env
+        with_no_update_env(&self.env, profile)
     }
 
     fn command(&self, env: &EnvPolicy, program: impl AsRef<OsStr>) -> Command {
@@ -500,15 +492,31 @@ impl TargetLaunch<'_> {
     }
 }
 
+/// The host's policy, plus the variables that turn off `profile`'s updates. One that the
+/// policy already sets or removes doesn't change. Model lookups use it too.
+pub(super) fn with_no_update_env(env: &EnvPolicy, profile: &dyn AgentProfile) -> EnvPolicy {
+    let mut env = env.clone();
+    for (name, value) in profile.no_update_env() {
+        if !env.sets(OsStr::new(name)) {
+            env.set(name, value);
+        }
+    }
+    env
+}
+
 /// Like the program lookup, this doesn't wait for a process that a startup file or the CLI
 /// left running. Otherwise, a program that the lookup found could never be checked. The
-/// capture says if it stopped reading early, and [`Output::new`] then drops a last line
-/// that has no ending. Windows has only [`capture`].
-fn capture_target(command: Command, timeout: Duration) -> io::Result<Option<Captured>> {
+/// capture says if it stopped reading early. [`Output::new`] then drops a last line that
+/// has no ending, and a model lookup refuses one. Windows has only [`capture`].
+pub(super) fn capture_target(
+    command: Command,
+    timeout: Duration,
+    limit: usize,
+) -> io::Result<Option<Captured>> {
     #[cfg(unix)]
-    return crate::proc::capture::capture_until_exit(command, timeout, STREAM_LIMIT);
+    return crate::proc::capture::capture_until_exit(command, timeout, limit);
     #[cfg(not(unix))]
-    capture(command, timeout, STREAM_LIMIT)
+    capture(command, timeout, limit)
 }
 
 /// Adds a login check's answer to `report`, and drops its output. `version` is a target's

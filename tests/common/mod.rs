@@ -13,6 +13,8 @@ pub mod delivery;
 pub mod fake;
 pub mod fixtures;
 pub mod logger;
+#[cfg(all(unix, feature = "probe-models", feature = "test-support"))]
+pub mod models;
 #[cfg(all(unix, feature = "agent", feature = "test-support"))]
 pub mod startup;
 

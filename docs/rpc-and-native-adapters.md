@@ -205,6 +205,7 @@ Enable `codex` (implies `rpc`, adds `serde_json`). Manages **one root thread per
 2. `app.initialize(name, version, deadline)` -> `RequestTicket` (automatically queues `initialized` notification on success).
 3. `app.thread_start(params, deadline)` or `app.thread_resume(thread_id, params, deadline)`.
    - `thread_resume` requires turn history: omit `excludeTurns` or set it to `false` (passing `true` or non-boolean fails with `InvalidInput`).
+   - `app.model_list(cursor, page_size, deadline)` asks for one page of models. It needs `initialize` but no thread, and never delays or changes a thread or turn. Each page's known fields are checked before it's returned, and an invalid page stops the connection with `Failure::Protocol`. Pass each `nextCursor` back exactly as it is, and stop if one repeats: this doesn't follow pages or limit them. [`probe_models`](permissions-and-probes.md#looking-up-models-probe_models) does both.
 4. `app.turn_start(text, deadline)`, `app.turn_steer(expected_turn_id, text, deadline)`, `app.turn_interrupt(expected_turn_id, deadline)`.
 5. Poll `events.recv_until(deadline)` for `CodexEvent { generation, seq, portable, native, approval }`.
 6. Check `app.snapshot()` (`initialized`, `server`, `thread_id`, `thread`, `active_turn`, `last_turn`, `last_usage`, `failure`) and `app.failure()`.
@@ -357,7 +358,7 @@ The native adapters have pinned synthetic protocol and offline pipe coverage. Th
 
 | Adapter | Pinned evidence | Scope |
 | --- | --- | --- |
-| Codex | [Provenance](../tests/fixtures/codex-app-server/provenance.json) and [v2 projections](../tests/fixtures/codex-app-server/v2.json), revision `b1573f102413e96a6481087922bf425231222dee` | Authored protocol projections and fake-peer lifecycle tests; no complete upstream schema or live-turn claim. |
+| Codex | [Provenance](../tests/fixtures/codex-app-server/provenance.json) and [v2 projections](../tests/fixtures/codex-app-server/v2.json), revision `b1573f102413e96a6481087922bf425231222dee` | Authored protocol projections and fake-peer lifecycle tests; no complete upstream schema or live-turn claim. `model/list` uses the [made-up 0.172.0 sample](../tests/fixtures/model-lookup/README.md) instead, whose format comes from a live lookup. |
 | ACP | [Stable-v1 projections](../tests/fixtures/acp/stable-v1.json), schema crate 1.17.0 and Rust SDK 5.2.0 | Supported methods, routing, modes and config options, permissions, and failure paths against an offline peer. |
 | Claude | [Fixture provenance](../tests/fixtures/claude-stream-json/README.md), Python SDK 0.2.182 / bundled CLI pin 2.1.325 | Synthetic control envelopes and persistent fake-peer sessions; pre-input resume identity ordering remains unverified against a live CLI. |
 

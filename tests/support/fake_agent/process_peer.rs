@@ -4,12 +4,19 @@ use std::ffi::OsStr;
 use std::io::{BufRead, Write};
 use std::path::Path;
 
-/// In a working folder with a `process-report` folder, writes `env` and `args` there. If it
-/// has a folder named after the first argument, they go there instead, so that one test can
-/// tell several runs apart. Each entry ends with NUL. `ids` comes last: the process, group
-/// and session IDs (0 on Windows).
+/// Names the report folder, for a process whose working folder has to be empty.
+const REPORT: &str = "AGENT_LINK_TEST_REPORT";
+
+/// In a working folder with a `process-report` folder, or with [`REPORT`] set, writes `env`,
+/// `args` and `cwd` there. If it has a folder named after the first argument, they go there
+/// instead, so that one test can tell several runs apart. Each entry ends with NUL. `cwd`
+/// has the working folder, its permissions (0 on Windows) and the names in it. `ids` comes
+/// last: the process, group and session IDs (0 on Windows).
 pub(super) fn report() {
-    let mut dir = Path::new("process-report").to_path_buf();
+    let mut dir = match std::env::var_os(REPORT) {
+        Some(dir) => dir.into(),
+        None => Path::new("process-report").to_path_buf(),
+    };
     if !dir.is_dir() {
         return;
     }
@@ -26,8 +33,16 @@ pub(super) fn report() {
     for arg in std::env::args_os() {
         push(&mut args, &arg, b"\0");
     }
+    let cwd = std::env::current_dir().unwrap();
+    let mut folder = Vec::new();
+    push(&mut folder, cwd.as_os_str(), b"\0");
+    push(&mut folder, OsStr::new(&permissions(&cwd)), b"\0");
+    for entry in std::fs::read_dir(&cwd).unwrap() {
+        push(&mut folder, &entry.unwrap().file_name(), b"\0");
+    }
     std::fs::write(dir.join("env"), env).unwrap();
     std::fs::write(dir.join("args"), args).unwrap();
+    std::fs::write(dir.join("cwd"), folder).unwrap();
     let part = dir.join("ids.part");
     let (group, session) = group_and_session();
     let ids = format!("{} {group} {session}", std::process::id());
@@ -38,6 +53,19 @@ pub(super) fn report() {
 fn push(out: &mut Vec<u8>, text: &OsStr, end: &[u8]) {
     out.extend_from_slice(text.as_encoded_bytes());
     out.extend_from_slice(end);
+}
+
+/// In octal.
+#[cfg(unix)]
+fn permissions(path: &Path) -> String {
+    use std::os::unix::fs::PermissionsExt;
+    let mode = std::fs::metadata(path).unwrap().permissions().mode();
+    format!("{:o}", mode & 0o7777)
+}
+
+#[cfg(not(unix))]
+fn permissions(_: &Path) -> String {
+    "0".into()
 }
 
 #[cfg(unix)]

@@ -622,16 +622,129 @@ organisation or any other login output:
   probe compares it, so **profile code never gets login output**. The output is dropped as
   soon as it has been read. If markers for two types match, the type is `Unknown`.
 
+### Looking Up Models (`probe_models`)
+
+Enable `probe-models` to ask one instance's agent which models it offers. **A lookup never
+sends a prompt, starts a conversation or signs in.** It's a separate feature, so that
+`probe` doesn't need the Claude and Codex adapters.
+
+```rust
+use agent_link::agent::ProfileRegistry;
+use agent_link::env::EnvPolicy;
+use agent_link::probe::{ModelProbeOptions, ProbeTarget, probe_models};
+use agent_link::program::{ProgramOptions, find_program};
+
+let profile = ProfileRegistry::builtin().get("codex").expect("a built-in profile");
+let env = EnvPolicy::default();
+// Use the same shell for both. Call this on a worker thread, never on a UI thread.
+let found = find_program(profile.launchers(), &env, &ProgramOptions::default());
+let target = ProbeTarget::new(found, env);
+match probe_models(&*profile, &target, &ModelProbeOptions::default()) {
+    Ok(list) => println!("{:?}: {}", list.source, list.models.len()),
+    Err(error) => println!("no list: {error}"),
+}
+```
+
+It takes the same [target](#checking-one-instance-probe_profile_detailed) as a status check.
+The profile's ID chooses the lookup:
+
+| Profile ID | What runs | What's read | `ModelInfo::id` | Also reported |
+| --- | --- | --- | --- | --- |
+| `claude` | A stream-json session with `--safe-mode` | The response to `initialize` | `value` | Label and efforts |
+| `codex` | `app-server`, with no thread | Every page of `model/list` | `model` | Label, efforts, default effort and default model |
+| `opencode` | `models --standalone` | stdout | `provider/model` | — |
+| `pi` | `--list-models --no-extensions` | stdout | `provider/model` | — |
+| `antigravity` | `models` | stdout | The first column | Label |
+| Any other, such as `cursor` | Nothing | Nothing | — | — |
+
+- **Source:** `ModelList::source` is `Cli` for a list from the agent, which always has at
+  least one model. It's `Fallback` for an agent with no lookup. That list is empty, even if
+  the program is missing: use the agent's default model, or let the operator enter one.
+- **Only what the agent reports:** nothing is guessed. `efforts` is `None` if the agent
+  doesn't say, and empty if it says that there are none. `is_default` can also be `false`
+  because the agent doesn't say. Models stay in the agent's order. If an ID is there more
+  than once, only the first is kept. `ModelChoice` accepts every ID and effort, but **that
+  doesn't mean that every kind of launch can apply them**: see
+  [RPC launches](rpc-and-native-adapters.md#choosing-the-program-model-and-extra-arguments).
+- **Program and environment:** the same rules as for a status check, including
+  `no_update_env` and the [final environment](#keeping-the-final-environment-final_env). A
+  lookup always uses the login shell on Unix, as RPC launches do, and never searches for the
+  program. Claude and Codex use their own permission settings, because a lookup doesn't need
+  full access. **The live tests of these lookups used full access, so this hasn't been
+  tested live.**
+- **Folder:** each lookup runs in a new empty folder that only this user can open, and that
+  is removed at the end. This keeps it away from a project's hooks and MCP servers. A
+  startup file can still change to another folder.
+- **Isolation:** only [options shown to work](agent-launch-validation.md#model-lookup) are
+  used. `--safe-mode` turns off Claude's hooks and MCP servers, except hooks from an
+  administrator. `--no-extensions` turns off Pi's extensions, so **models that come only
+  from them can be missing**. `--standalone` keeps OpenCode from starting its shared
+  background service. **The CLIs can still run anything else that a user has set up, and
+  nothing shows that saved history is turned off.**
+- **Time:** there's one deadline for the whole lookup, 30 seconds by default, with up to a
+  few seconds more to clean up. The agent's process group is always killed at the end, or
+  its process tree on Windows. **A process that moved to another group or session isn't.**
+  Lookups that use a list command don't wait for a process that's left running, except on
+  Windows. If it was still passing on the output, whole rows can be missing, but none is
+  cut off.
+- **Limits:** stdout can be up to 1 MiB. For Claude and Codex, that covers everything they
+  print, not only one message or page. Nothing over the limit is parsed. Stderr is never
+  read for a list. There can be up to 1,000 different models, and up to 20 Codex pages. **An
+  agent that lists more, such as OpenCode with many providers, gives an error.**
+- **Errors:** if any part can't be read, the result is an error, and never an empty list or
+  the part before the problem. Unknown JSON fields are ignored, but a known field with the
+  wrong type isn't. Nor are names that a launch would refuse, or control characters.
+
+  | `ModelProbeError` | Meaning |
+  | --- | --- |
+  | `ProgramMissing` | The program lookup returned `NotFound` |
+  | `ProgramLookupFailed` | The program lookup failed in another way. Its error is in `ProbeTarget::program` |
+  | `InvalidEnvironment` | A variable name can't be used. Show this as a settings problem |
+  | `InvalidCommand` | The program's path can't be used |
+  | `FolderUnavailable` | The private folder couldn't be created |
+  | `StartFailed` | The process, or the login shell, couldn't start |
+  | `TimedOut` | It didn't finish before the deadline |
+  | `Failed` | The agent ended early, or a list command failed. With a login shell, this includes a program that can't start |
+  | `Refused` | Claude or Codex answered with an error |
+  | `NoModels` | The agent says that it has none. Pi prints this as text and still exits with 0 |
+  | `Unreadable` | The output doesn't fit the known format, or isn't UTF-8 |
+  | `OutputTooLarge`, `TooManyModels`, `TooManyPages` | A limit was reached |
+  | `RepeatedCursor` | Codex repeated a page cursor, so its pages would never end |
+  | `ProfilePanicked` | A profile method panicked |
+
+- **Startup files that print to stdout make the lookup fail** with `Unreadable`, because
+  their text can hold account details. The native adapters' sessions fail then too. **A line
+  that fits the list's format can still be read as a model.** For OpenCode, that's any
+  line with a `/` and no spaces, unless the `/` is first or last.
+- **Privacy:** only the fields of `ModelInfo` are kept. Errors, logs and `Debug` never
+  include any output. `Debug` hides the models and how many there are, because they can show
+  an account's plan and providers. `[probe-models]` log lines have the profile's ID, the
+  result and the time taken. Claude and Codex lookups also write the usual RPC messages.
+- **Evidence:** the formats come from live lookups on macOS, but
+  [every value in the samples is made up](../tests/fixtures/model-lookup/README.md). **This
+  code has only been tested with those samples and scripted agents, on macOS.** Nothing has
+  been run on Linux or Windows. Bash 3.2, Bash 5.3 and Zsh 5.9 were tested as login shells,
+  but not Fish, because it isn't installed there.
+
 ### Saving and Sending Results (`serde`)
 
-The optional `serde` feature adds `Serialize` and `Deserialize` to three types only. They're
-fixed values with no text from a CLI, so saving them can't keep account details:
+The optional `serde` feature adds `Serialize` and `Deserialize` to these types only. The
+first three are fixed values with no text from a CLI, so saving them can't keep account
+details. **Model lists hold names from the agent's list,** which can show an account's plan
+and providers, but nothing else from its output:
 
 | Type | Feature | Format |
 | --- | --- | --- |
 | `agent::SignInMethod` (also `probe::SignInMethod`) | `agent` | `"claude_ai"`, `"chatgpt"` or `"unknown"`. Any other text is read as `unknown`, so a type from a newer version doesn't cause an error |
 | `probe::RuntimeReadiness` | `probe` | `"available"`, `"missing"`, `"unsupported"`, `"untested"` or `"unknown"` |
 | `probe::ProbeResult` | `probe` | `{"installed": true, "signed_in": null}`, where `signed_in` can also be `true` or `false` |
+| `probe::ModelProbeError` | `probe-models` | Its name, such as `"timed_out"`. It never has any output |
+| `probe::ModelSource` | `probe-models` | `"cli"` or `"fallback"` |
+| `probe::ModelInfo` | `probe-models` | `{"id": "…", "label": null, "efforts": ["low"], "default_effort": null, "is_default": false}`. Only `id` is needed to read one |
+| `probe::ModelList` | `probe-models` | `{"source": "cli", "models": […]}` |
+
+**Reading a saved list doesn't check its names or limits again.** The launch still checks the
+model and effort that it's given. Except for `SignInMethod`, an unknown name is an error.
 
 **No other type gets it.** `Permissions`, `RpcLaunch`, `LaunchPlan` and `ProbeTarget` can
 hold secrets. `ProbeReport` has the version output, which can also include what startup

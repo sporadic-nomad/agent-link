@@ -34,6 +34,7 @@ Pick the smallest layer that fits how you talk to the agent:
 | Keep a launch's environment after shell startup files run | `final_env::FinalEnv`, `rpc::RpcSpawn` | `agent`, `rpc` | [The final environment](permissions-and-probes.md#keeping-the-final-environment-final_env) |
 | Check whether CLIs are installed & signed in | `probe::probe_agents`, `probe_agents_detailed` | `probe` | [Permissions & Probes](permissions-and-probes.md) |
 | Check one instance, and how its account is signed in | `probe::probe_profile_detailed` | `probe` | [Checking one instance](permissions-and-probes.md#checking-one-instance-probe_profile_detailed) |
+| Look up the models that an agent offers, without sending a prompt | `probe::probe_models` | `probe-models` | [Looking up models](permissions-and-probes.md#looking-up-models-probe_models) |
 | Raw JSON-lines over stdio | `rpc::RpcChild` | `rpc` | [RPC & Native Adapters](rpc-and-native-adapters.md#generic-json-lines-rpc-rpc) |
 | Bounded Codex app-server protocol | `codex::CodexAppServer` | `codex` | [RPC & Native Adapters](rpc-and-native-adapters.md#codex-app-server-codex) |
 | Bounded ACP stable-v1 protocol | `acp::AcpClient` | `acp` | [RPC & Native Adapters](rpc-and-native-adapters.md#agent-client-protocol-acp) |
@@ -77,7 +78,8 @@ For development, use `{ path = "../agent-link" }` instead of the version.
 | `tools` | no | `agent` | `serde_json`, `tempfile`, `url` | Per-run CLI/MCP attachment facade |
 | `rpc` | no | `agent` | — | `RpcChild` JSON-lines stdio transport, tracked writes, strict UTF-8 |
 | `probe` | no | `agent` | — | CLI installation and three-way sign-in probes, and fixed sign-in types |
-| `serde` | no | — | `serde` | `Serialize` and `Deserialize` for [three check result types](permissions-and-probes.md#saving-and-sending-results-serde) |
+| `probe-models` | no | `probe`, `claude`, `codex` | `tempfile` | Model lookups that never send a prompt |
+| `serde` | no | — | `serde` | `Serialize` and `Deserialize` for [check and model lookup results](permissions-and-probes.md#saving-and-sending-results-serde) |
 | `codex` | no | `rpc` | `serde_json` | Bounded Codex `app-server` v2 adapter |
 | `acp` | no | `rpc` | `serde_json` | Bounded ACP stable-v1 adapter |
 | `claude` | no | `rpc` | `serde_json` | Bounded persistent Claude `stream-json` adapter |
@@ -106,7 +108,7 @@ These contracts guide host integration:
 1. [Getting Started](getting-started.md) — installation, quickstart recipes for PTY shells, interactive agents, and stdio RPC.
 2. [PTY & Screen](pty-and-screen.md) — `Terminal`, `SpawnSpec`, `ScreenConfig`, `Vt100Model`, `EnvPolicy`, `TerminalIdentity`, foreground detection, and process helpers.
 3. [Agents & Delivery](agents-and-delivery.md) — `AgentTerminal`, built-in profiles, startup dialogs, `SendOptions`, `Ticket`, `Revalidate`, `Timing`, and custom `AgentProfile`s.
-4. [Permissions & Probes](permissions-and-probes.md) — `Permissions`, `TrustPolicy`, `AgentProfile::compatibility()`, `program::find_program`, `final_env::FinalEnv`, `probe_agents_detailed`, `probe_profile_detailed`, the `serde` feature, and diagnostic tracing.
+4. [Permissions & Probes](permissions-and-probes.md) — `Permissions`, `TrustPolicy`, `AgentProfile::compatibility()`, `program::find_program`, `final_env::FinalEnv`, `probe_agents_detailed`, `probe_profile_detailed`, `probe_models`, the `serde` feature, and diagnostic tracing.
 5. [RPC & Native Adapters](rpc-and-native-adapters.md) — `RpcChild`, `portable::EventV1`, `CodexAppServer`, `AcpClient`, `ClaudeSession`, and `approvals::Executor`.
 6. [Async & Presentation](async-and-presentation.md) — `tokio` adapters, `attach_recovery`, `observers::ObserverHub`, and `transcript::Projector`.
 7. [Workspace Crates](workspace-crates.md) — `agent-link-supervisor`, `agent-link-daemon`, and `agent-link-http`.

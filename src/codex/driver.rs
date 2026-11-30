@@ -423,6 +423,9 @@ fn apply_result(
             state.snapshot.initialized = true;
             state.snapshot.server = Some(Arc::new(result.clone()));
         }
+        Action::ModelList => {
+            ModelPage::read(result).ok_or(Failure::Protocol)?;
+        }
         Action::ThreadStart | Action::ThreadResume(_) => {
             let thread = result.get("thread").ok_or(Failure::Protocol)?;
             let id = required(thread, "id")?;

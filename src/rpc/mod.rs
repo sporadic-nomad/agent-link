@@ -312,6 +312,8 @@ pub struct RpcSpawn {
     pub spec: RpcSpawnSpec,
     /// Applied after everything else that sets the environment. `None` changes nothing.
     pub final_env: Option<FinalEnv>,
+    /// The most that stdout can print altogether. Only model lookups limit it.
+    max_stdout_bytes: usize,
 }
 
 impl RpcSpawn {
@@ -319,6 +321,15 @@ impl RpcSpawn {
     #[must_use]
     pub fn with_final_env(mut self, final_env: FinalEnv) -> Self {
         self.final_env = Some(final_env);
+        self
+    }
+
+    /// Limits all of stdout together, as well as each frame. The frame that goes over the
+    /// limit ends the transport with [`RpcTransportError::LineTooLong`] and isn't delivered.
+    #[cfg(feature = "probe-models")]
+    #[must_use]
+    pub(crate) fn with_max_stdout_bytes(mut self, bytes: usize) -> Self {
+        self.max_stdout_bytes = bytes;
         self
     }
 
@@ -339,6 +350,7 @@ impl From<RpcSpawnSpec> for RpcSpawn {
         Self {
             spec,
             final_env: None,
+            max_stdout_bytes: usize::MAX,
         }
     }
 }
@@ -506,7 +518,11 @@ impl RpcChild {
     }
 
     fn start(spawn: RpcSpawn) -> Result<(RpcChild, Receiver<RpcEvent>)> {
-        let RpcSpawn { spec, final_env } = spawn;
+        let RpcSpawn {
+            spec,
+            final_env,
+            max_stdout_bytes,
+        } = spawn;
         let mut planned = command::plan_with(&spec, final_env.as_ref())?;
         let launcher = spec.launch.launcher.as_str();
         // Minted before the child exists; a failed spawn skips an id.
@@ -548,11 +564,20 @@ impl RpcChild {
         let (stdin, stdout, stderr) = guard.state().take_stdio(launcher)?;
         let writer_tx = Input::new(spec.limits);
         let (publisher, events) = Publisher::new(spec.limits.event_capacity, writer_tx.clone());
-        let threads = start_threads(id, &tag, &publisher, (stdin, stdout, stderr), &spec)
-            .inspect_err(|_| {
-                // A failed spawn is a teardown: no `Exit` for the child the guard kills.
-                publisher.close();
-            })?;
+        let config = pump::Config {
+            id,
+            tag: tag.clone(),
+            publisher: Arc::clone(&publisher),
+            trace: spec.trace,
+            trace_stderr: spec.trace || spec.trace_stderr,
+            limits: spec.limits,
+            max_stdout_bytes,
+            stdout_utf8: spec.stdout_utf8,
+        };
+        let threads = start_threads(config, (stdin, stdout, stderr)).inspect_err(|_| {
+            // A failed spawn is a teardown: no `Exit` for the child the guard kills.
+            publisher.close();
+        })?;
         let child = guard.disarm();
         Ok((
             RpcChild {
@@ -708,24 +733,12 @@ impl std::fmt::Debug for RpcChild {
 
 /// The initial stderr, reader and writer threads. Deadline tracking starts on demand.
 fn start_threads(
-    id: SessionId,
-    tag: &str,
-    publisher: &Arc<Publisher>,
+    config: pump::Config,
     (stdin, stdout, stderr): (ChildStdin, ChildStdout, ChildStderr),
-    spec: &RpcSpawnSpec,
 ) -> Result<Vec<JoinHandle<()>>> {
     let ring = StderrRing::default();
     // Dropped by the stderr thread at its EOF: the tail is then complete for the `Exit`.
     let (stderr_done_tx, stderr_done_rx) = bounded::<()>(0);
-    let config = pump::Config {
-        id,
-        tag: tag.into(),
-        publisher: Arc::clone(publisher),
-        trace: spec.trace,
-        trace_stderr: spec.trace || spec.trace_stderr,
-        limits: spec.limits,
-        stdout_utf8: spec.stdout_utf8,
-    };
     let stderr = pump::spawn_stderr(config.clone(), stderr, ring.clone(), stderr_done_tx)?;
     let reader = pump::spawn_reader(config.clone(), stdout, ring, stderr_done_rx)?;
     let writer = pump::spawn_writer(config, stdin)?;

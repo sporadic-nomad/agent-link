@@ -23,7 +23,8 @@
 //! This pilot manages one root thread per connection. Other threads' notifications
 //! (including subagents) share the bounded event stream without changing the root
 //! snapshot. Their approval requests receive -32601 without a host approval token.
-//! Initialize, then start or resume the root. Busy starts are refused; steering and
+//! Initialize, then start or resume the root. [`CodexAppServer::model_list`] needs no
+//! thread. Busy starts are refused; steering and
 //! interruption require the observed nonempty turn ID. Resume never falls back to
 //! creating a new conversation. Command and file approvals use [`Approval`];
 //! unsupported reverse methods receive -32601.
@@ -51,14 +52,25 @@ pub const COMPATIBILITY_EVIDENCE: &[crate::agent::compatibility::Evidence] = &[
         platform: None,
         source: "tests/fixtures/codex-app-server/v2.json",
     },
+    crate::agent::compatibility::Evidence {
+        operation: "app-server v2 model/list pages",
+        kind: crate::agent::compatibility::EvidenceKind::SyntheticFixture,
+        cli_version: None,
+        platform: None,
+        source: "tests/fixtures/model-lookup/codex-0.172.0.json",
+    },
 ];
 
 mod driver;
+mod models;
 mod projection;
 #[cfg(test)]
 mod tests;
 mod types;
 
+pub(crate) use models::ModelPage;
+#[cfg(feature = "probe-models")]
+pub(crate) use models::optional;
 pub use types::*;
 
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -76,6 +88,7 @@ use crate::{Error, SessionId};
 #[derive(Clone)]
 enum Action {
     Initialize,
+    ModelList,
     ThreadStart,
     ThreadResume(String),
     TurnStart,
@@ -350,6 +363,35 @@ impl CodexAppServer {
         )
     }
 
+    /// Asks for one page of the models that Codex offers, without a thread. It needs
+    /// initialization, and works before, during and after a thread or turn. It never
+    /// delays or changes either.
+    ///
+    /// `cursor` is the last page's `nextCursor`, or `None` for the first page. **Use it
+    /// exactly as it is, and stop if one repeats.** This doesn't follow pages or limit how
+    /// many there are. `page_size` can't be 0, and Codex may return a different number.
+    ///
+    /// The result is the whole native page: a list in `data`, and a `nextCursor` unless
+    /// it's the last page. Its known fields are checked first, and unknown ones are kept. A
+    /// page that doesn't fit is never returned. As with any other invalid result, the
+    /// connection ends with [`Failure::Protocol`].
+    pub fn model_list(
+        &self,
+        cursor: Option<&str>,
+        page_size: u32,
+        deadline: Instant,
+    ) -> Result<RequestTicket, CodexError> {
+        cursor.map_or(Ok(()), |cursor| self.check_text(cursor))?;
+        if page_size == 0 {
+            return Err(invalid_params());
+        }
+        self.request(
+            Action::ModelList,
+            json!({"cursor": cursor, "limit": page_size}),
+            deadline,
+        )
+    }
+
     fn check_text(&self, text: &str) -> Result<(), CodexError> {
         if text.is_empty() || text.len() > self.shared.limits.max_frame_bytes {
             return Err(invalid_params());
@@ -386,6 +428,7 @@ impl CodexAppServer {
                 "initialize"
             }
             _ if !state.snapshot.initialized => return Err(CodexError::InvalidState),
+            Action::ModelList => "model/list",
             Action::ThreadStart | Action::ThreadResume(_) => {
                 if state.snapshot.thread_id.is_some() || state.thread_pending {
                     return Err(CodexError::InvalidState);

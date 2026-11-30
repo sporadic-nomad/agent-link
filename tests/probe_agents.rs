@@ -2,10 +2,14 @@
 //! CLIs by absolute path (an rc file cannot put a real CLI in front of them), the answers and
 //! the exact `[probe-agents]` log lines, a timeout; on Windows `.cmd` shims resolved on the
 //! policy's `PATH`. Stubs live in temp dirs; no real CLI is run. `target` tests
-//! `probe_profile_detailed`, and `serialised` tests the `serde` feature.
+//! `probe_profile_detailed`, `models` tests what model lookups start, and `serialised` tests
+//! the `serde` feature.
 #![cfg(feature = "probe")]
 
 mod common;
+#[cfg(all(unix, feature = "probe-models", feature = "test-support"))]
+#[path = "probe_agents/models.rs"]
+mod models;
 #[cfg(feature = "serde")]
 #[path = "probe_agents/serialised.rs"]
 mod serialised;

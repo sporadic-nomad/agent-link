@@ -1,5 +1,8 @@
 //! Offline native protocol conformance through real owned subprocess pipes.
 mod common;
+#[cfg(all(unix, feature = "probe-models"))]
+#[path = "codex_adapter/models.rs"]
+mod models;
 use agent_link::agent::RpcLaunch;
 use agent_link::codex::*;
 use agent_link::portable::{EventKind, Provider, TextPhase, TextUpdate};

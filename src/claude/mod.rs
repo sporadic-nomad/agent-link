@@ -10,6 +10,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::io::Write;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
@@ -21,7 +22,8 @@ use crate::agent::{AgentProfile, RpcLaunch, RpcLaunchOptions};
 use crate::portable::{CompletionStatus, EventContext, EventKind, EventV1, Provider};
 use crate::protocol::{Completion, Queue, lock};
 use crate::rpc::{
-    RpcChild, RpcEvent, RpcSpawn, RpcUtf8Mode, RpcWriteOutcome, RpcWriteReceipt, RpcWriteStatus,
+    RpcChild, RpcEvent, RpcSpawn, RpcTransportError, RpcUtf8Mode, RpcWriteOutcome, RpcWriteReceipt,
+    RpcWriteStatus,
 };
 use crate::{Error, SessionId};
 
@@ -275,6 +277,9 @@ struct Permission {
 #[derive(Default)]
 struct State {
     snapshot: Snapshot,
+    // `Failure::Transport` can't say why. Read by model lookups only.
+    #[cfg_attr(not(feature = "probe-models"), allow(dead_code))]
+    transport_error: Option<RpcTransportError>,
     next: u64,
     initializing: bool,
     draining: bool,
@@ -289,6 +294,9 @@ struct Shared {
     native_events: NativeEvents,
     state: Mutex<State>,
     events: Arc<Queue<Event>>,
+    // Set once the child has been torn down. Read by model lookups only.
+    #[cfg_attr(not(feature = "probe-models"), allow(dead_code))]
+    dispatcher_finished: AtomicBool,
 }
 impl Shared {
     fn stop(&self, failure: Failure) {
@@ -534,6 +542,7 @@ impl ClaudeSession {
             native_events: options.native_events,
             state: Mutex::new(State::default()),
             events: Queue::new(limits.events, limits.event_bytes),
+            dispatcher_finished: AtomicBool::new(false),
         });
         let worker = Arc::clone(&shared);
         std::thread::Builder::new()
@@ -558,6 +567,17 @@ impl ClaudeSession {
     /// Sticky terminal reason independent of event queue capacity.
     pub fn failure(&self) -> Option<Failure> {
         self.snapshot().failure
+    }
+    /// Whether the dispatcher has torn down its child after the session ended. It's bounded
+    /// as in [`RpcChild`].
+    #[cfg(feature = "probe-models")]
+    pub(crate) fn has_finished(&self) -> bool {
+        self.shared.dispatcher_finished.load(Ordering::Acquire)
+    }
+    /// Why the transport failed, if it did.
+    #[cfg(feature = "probe-models")]
+    pub(crate) fn transport_error(&self) -> Option<RpcTransportError> {
+        lock(&self.shared.state).transport_error.clone()
     }
     /// Initialize the pinned minimal control subset (no hooks or SDK MCP bridge).
     /// External MCP servers may be registered through launch configuration, including
@@ -720,10 +740,11 @@ fn prune(state: &mut State) {
 }
 
 fn run(shared: Arc<Shared>, child: RpcChild, incoming: crossbeam_channel::Receiver<RpcEvent>) {
-    run_loop(shared, incoming, |line, deadline| {
+    run_loop(Arc::clone(&shared), incoming, |line, deadline| {
         child.send_line_tracked(line, deadline)
     });
     drop(child);
+    shared.dispatcher_finished.store(true, Ordering::Release);
 }
 fn run_loop(
     shared: Arc<Shared>,
@@ -870,7 +891,10 @@ fn run_loop(
                 lock(&shared.state).draining = true;
             }
             Ok(RpcEvent::Exit { .. }) => shared.stop(Failure::Eof),
-            Ok(RpcEvent::Error { .. }) => shared.stop(Failure::Transport),
+            Ok(RpcEvent::Error { error, .. }) => {
+                lock(&shared.state).transport_error = Some(error);
+                shared.stop(Failure::Transport);
+            }
             Err(crossbeam_channel::RecvTimeoutError::Disconnected) => shared.stop(Failure::Eof),
             Err(crossbeam_channel::RecvTimeoutError::Timeout) => {}
         }

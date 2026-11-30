@@ -234,7 +234,7 @@ impl Home {
 
     /// [`report`](Self::report) from a folder of its own.
     pub fn report_in(&self, dir: &Path) -> Report {
-        let [env, args, ids] = ["env", "args", "ids"].map(|name| dir.join(name));
+        let [env, args, cwd, ids] = ["env", "args", "cwd", "ids"].map(|name| dir.join(name));
         wait_for(&ids);
         let read = |path: &Path| std::fs::read(path).expect("read report");
         let entries = |bytes: Vec<u8>| -> Vec<Vec<u8>> {
@@ -252,8 +252,14 @@ impl Home {
         let text = String::from_utf8(read(&ids)).unwrap();
         let mut numbers = text.split(' ').map(|id| id.parse().expect("an ID"));
         let mut next = || numbers.next().expect("three IDs");
+        let mut folder = entries(read(&cwd))
+            .into_iter()
+            .map(|entry| String::from_utf8(entry).unwrap());
         let report = Report {
             vars,
+            cwd: folder.next().expect("a folder").into(),
+            cwd_permissions: folder.next().expect("its permissions"),
+            cwd_entries: folder.collect(),
             args: entries(read(&args))
                 .into_iter()
                 .map(|arg| String::from_utf8(arg).unwrap())
@@ -262,7 +268,7 @@ impl Home {
             group: next(),
             session: next(),
         };
-        for path in [ids, env, args] {
+        for path in [ids, env, args, cwd] {
             std::fs::remove_file(path).unwrap();
         }
         report
@@ -275,6 +281,12 @@ pub struct Report {
     pub vars: BTreeMap<String, Vec<u8>>,
     /// Includes the program.
     pub args: Vec<String>,
+    /// The working folder, with symlinks resolved.
+    pub cwd: PathBuf,
+    /// In octal.
+    pub cwd_permissions: String,
+    /// The names in the working folder when the agent started.
+    pub cwd_entries: Vec<String>,
     pub pid: u32,
     pub group: u32,
     pub session: u32,

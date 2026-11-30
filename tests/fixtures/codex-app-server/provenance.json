@@ -5,5 +5,10 @@
   "kind": "synthetic",
   "fixture": "v2.json",
   "scope": "initialize, root thread/turn lifecycle, event projection and command/file approvals",
-  "limits": "Manually authored projections, not full schemas or a live CLI capture. No version allowlist."
+  "limits": "Manually authored projections, not full schemas or a live CLI capture. No version allowlist.",
+  "related": {
+    "fixture": "../model-lookup/codex-0.172.0.json",
+    "scope": "model/list pages",
+    "limits": "Every value is made up. Only the format comes from a live lookup: see ../model-lookup/README.md."
+  }
 }

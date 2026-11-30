@@ -120,12 +120,24 @@ cargo test --locked --all-features --test tool_attachments -- --test-threads=1
 ```
 
 Run the affected adapter tests when modifying MCP admission. CI's Rust 1.85 checks
-include `--no-default-features` with `--features tools` and with `--features serde`, workspace minimal/all-feature libraries,
+include `--no-default-features` with `--features tools`, with `--features serde` and with
+`--features probe-models`, workspace minimal/all-feature libraries,
 and the daemon's all-feature targets. Temporary configuration is not live compatibility
 evidence; see [application tools](docs/application-tools.md).
 
-The gate checks `serde` alone, with `agent` and with `probe`. Only check results with no
-text from a CLI can have it. `tests/probe_agents/serialised.rs` fails to compile if one of
+The gate checks `probe-models` alone and with `serde`. It adds both adapters and `tempfile`,
+which must stay its own dependency: the dev-dependency would hide a missing one in tests.
+**Its samples must stay made up. Never save a real model list, or any part of one.** Its
+tests never run a real agent CLI:
+
+```sh
+cargo test --locked --all-features --lib probe::models -- --test-threads=1
+cargo test --locked --all-features --test codex_adapter --test claude_adapter models:: -- --test-threads=1
+cargo test --locked --all-features --test probe_agents models:: -- --test-threads=1
+```
+
+The gate checks `serde` alone, with `agent`, with `probe` and with `probe-models`. Only fixed
+check results and model lookup results can have it. Model lists keep only checked names. `tests/probe_agents/serialised.rs` fails to compile if one of
 the listed types that can hold secrets or output gets it. Run its tests with:
 
 ```sh

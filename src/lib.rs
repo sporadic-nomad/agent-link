@@ -223,6 +223,7 @@ extern crate self as agent_link;
 //   rpc/pump.rs              stderr / reader / writer threads, event publisher
 //   rpc/stderr_ring.rs       bounded stderr tail
 //   codex/         [codex]   bounded owned-stdio app-server pilot, native state and approvals
+//   codex/models.rs          reads one `model/list` page, for the adapter and model lookups
 //   portable.rs    [codex]   versioned host event projections, origin and usage types
 //   protocol/      [codex]   shared completion, pending-admission and event-queue primitives
 //   probe/mod.rs   [probe]   ProbeResult, probe_agents, probe_profile_detailed
@@ -231,6 +232,8 @@ extern crate self as agent_link;
 //   probe/run.rs             version/login runners, probe env, logging
 //   probe/login.rs           classify_login (three-way verdict)
 //   probe/sign_in.rs         matches SignInMarker: the fixed sign-in type
+//   probe/models.rs          [probe-models] probe_models, ModelList, ModelProbeError
+//   probe/models/parse.rs    reads Claude's answer and the list commands' output
 //   async_api.rs   [tokio]   EventStream, Terminal::events_stream, Ticket::outcome,
 //                            AgentTerminal::send_async, kill_async
 

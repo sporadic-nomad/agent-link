@@ -43,6 +43,7 @@ sandbox. Configure `Permissions::AgentDefault` to use the CLI's policy, or
 | `program` (`find_program`) | `agent` | Finds an agent's program and the final `PATH` for its process, using the same login shell as an RPC launch on Unix. Launches and checks use the result only if the host passes it on. [Guide](docs/permissions-and-probes.md#finding-a-program-program). |
 | `final_env` (`FinalEnv`) | `agent` | Sets an RPC launch's final environment after Unix startup files run, including the `PATH` from `find_program`, so they can't change it. Other platforms set the same values directly. Optional: pass it with `rpc::RpcSpawn`. [Guide](docs/permissions-and-probes.md#keeping-the-final-environment-final_env). |
 | `probe` (`probe_agents`, `probe_agents_detailed`, `probe_profile_detailed`) | `probe` | Installed and three-way sign-in checks; detailed reports retain bounded version output, launcher identity, outcomes, a fixed sign-in type and context caveats. `probe_profile_detailed` checks one instance, with a `find_program` result and its final environment. [Guide](docs/permissions-and-probes.md#cli-installation--sign-in-probes-probe-feature). |
+| `probe` (`probe_models`) | `probe-models` | Asks one instance's agent which models it offers, without sending a prompt. Uses the same program and final environment as `probe_profile_detailed`, in a private empty folder. Agents without a lookup return a marked, empty fallback. [Guide](docs/permissions-and-probes.md#looking-up-models-probe_models). |
 | `portable` (`EventV1`) | `codex`, `acp`, `claude`, or `transcript` | Versioned provider/session/turn/item observations (`portable::EventV1`); retains native method and origin without inferring missing fields. |
 | `approvals` (`Executor`) | `approvals` | Opt-in bounded native callback executor; explicit delegation and provider-specific token decisions. [Guide](docs/rpc-and-native-adapters.md#native-approval-callbacks-approvals). |
 | `transcript` (`Projector`) | `transcript` | Bounded presentation projection with native/raw provenance and explicit gaps; never delivery or completion authority. [Guide](docs/async-and-presentation.md#transcript-projection-transcript-feature). |
@@ -522,7 +523,8 @@ fails to spawn. If the host working directory cannot be read, detailed readiness
 `Untested` with `WorkingDirectoryUnavailable`; the legacy `installed: false` is
 inconclusive. `probe_profile_detailed` checks one instance instead: it uses the program
 from `find_program`, and startup files can't change the environment that the host sets or
-removes. A successful version probe does not certify a native protocol or a future CLI release. See
+removes. With `probe-models`, `probe_models` asks that instance's agent for its models,
+without sending a prompt. A successful version probe does not certify a native protocol or a future CLI release. See
 [compatibility and probe diagnostics](docs/permissions-and-probes.md#profile-compatibility-metadata-compatibility).
 
 ## Platforms

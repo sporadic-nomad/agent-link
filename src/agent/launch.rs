@@ -372,10 +372,7 @@ impl ModelChoice {
 
     /// The rules for every launch, typed into a shell or not.
     fn validate_ids(&self) -> Result<()> {
-        let invalid = |id: &String| {
-            id.trim().is_empty() || id.starts_with('-') || id.chars().any(char::is_control)
-        };
-        if self.ids().any(invalid) {
+        if !self.ids().all(|id| is_model_name(id)) {
             return Err(Error::InvalidInput(
                 "model and effort identifiers must be nonblank, and cannot start with '-' or \
                  contain a control character"
@@ -384,6 +381,11 @@ impl ModelChoice {
         }
         Ok(())
     }
+}
+
+/// Whether a launch accepts this as a model or effort. Model lookups never list any others.
+pub(crate) fn is_model_name(name: &str) -> bool {
+    !name.trim().is_empty() && !name.starts_with('-') && !name.chars().any(char::is_control)
 }
 
 /// Checks that RPC and direct launches share, before the profile builds anything.

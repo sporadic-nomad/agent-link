@@ -150,8 +150,34 @@ format. Versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   [Types and rules](docs/permissions-and-probes.md#sign-in-types-signinmethod)
 - `ProbeOptions::version_only` runs only `--version`, for an account that mustn't be used.
   The default is `false`.
+- The new optional `probe-models` feature adds `probe::probe_models`, which asks one
+  instance's agent which models it offers. **It never sends a prompt, starts a conversation
+  or signs in.** It's separate, so `probe` gains no dependencies. It adds `probe`, `claude`,
+  `codex` and `tempfile`.
+  - It takes a `ProbeTarget`, and uses the same program and final environment as
+    `probe_profile_detailed`. Each lookup has one deadline (30 seconds by default), a
+    private empty folder, and only isolation options that a live test has shown to work. It
+    always closes the agent's process group, but not a process that left it.
+  - Claude answers `initialize`, Codex lists its models in pages without a thread, and
+    OpenCode, Pi and Antigravity have list commands. Cursor and other profiles start
+    nothing, and return an empty list marked `ModelSource::Fallback`.
+  - `ModelList` has each model's ID, and its label, efforts and defaults if the agent
+    reports them. Repeated IDs are removed. Any output that can't be read, or that goes over
+    a limit, is a `ModelProbeError`, and never an empty list. So is Pi's message that there
+    are no models. Stdout is limited to 1 MiB, and lists to 1,000 models and 20 Codex pages.
+  - **If a startup file prints to stdout, the lookup fails.** A line that fits OpenCode's or
+    Antigravity's format can still be read as a model.
+  - Errors, logs and `Debug` never include output, and `Debug` hides models too.
+  - It has only been tested with made-up samples and scripted agents, on macOS.
+  [How it works, errors and limits](docs/permissions-and-probes.md#looking-up-models-probe_models)
+- `CodexAppServer::model_list` asks for one page of models. It needs initialization but no
+  thread, and never blocks a turn. Each page is checked before it's returned, and an invalid
+  one ends the connection with `Failure::Protocol`.
+  [Codex methods](docs/rpc-and-native-adapters.md#lifecycle--methods-codexappserver)
 - The new optional `serde` feature adds `Serialize` and `Deserialize` to `SignInMethod`,
-  `ProbeResult` and `RuntimeReadiness` only. These are fixed values with no text from a CLI.
+  `ProbeResult` and `RuntimeReadiness`, which are fixed values with no text from a CLI. With
+  `probe-models`, it also covers `ModelList`, `ModelInfo`, `ModelSource` and
+  `ModelProbeError`. Lists keep only names from the agent's list. No other type has it.
   [Formats, and why no other type has it](docs/permissions-and-probes.md#saving-and-sending-results-serde)
 - `AcpClient` can now change a session's model, effort and mode, if the agent offers them.
   `session_set_config_option` and `session_set_mode` send ACP's stable

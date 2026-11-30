@@ -1,5 +1,8 @@
 //! Offline pinned synthetic protocol tests through the shared Rust fake-agent.
 mod common;
+#[cfg(all(unix, feature = "probe-models"))]
+#[path = "claude_adapter/models.rs"]
+mod models;
 use agent_link::Error;
 use agent_link::agent::{ModelChoice, Permissions, RpcLaunch, RpcLaunchOptions};
 use agent_link::claude::*;

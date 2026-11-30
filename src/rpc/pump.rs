@@ -118,6 +118,8 @@ pub(super) struct Config {
     pub(super) trace: bool,
     pub(super) trace_stderr: bool,
     pub(super) limits: RpcLimits,
+    /// For all of stdout together.
+    pub(super) max_stdout_bytes: usize,
     pub(super) stdout_utf8: RpcUtf8Mode,
 }
 
@@ -203,12 +205,15 @@ pub(super) fn spawn_reader(
             let mut reader = BufReader::new(stdout);
             let mut buf = Vec::new();
             let mut seq = 0u64;
+            let mut left = cfg.max_stdout_bytes;
             while !cfg.publisher.stopped() {
-                match read_frame(&mut reader, &mut buf, cfg.limits.max_stdout_line_bytes) {
+                // A frame that doesn't fit in what's left is refused like any other.
+                let limit = cfg.limits.max_stdout_line_bytes.min(left);
+                match read_frame(&mut reader, &mut buf, limit) {
                     Ok(0) => break,
-                    Ok(_) => {}
+                    Ok(size) => left -= size,
                     Err(err) => {
-                        cfg.read_failed(RpcStream::Stdout, cfg.limits.max_stdout_line_bytes, err);
+                        cfg.read_failed(RpcStream::Stdout, limit, err);
                         return;
                     }
                 }
@@ -364,6 +369,7 @@ mod tests {
             trace: false,
             trace_stderr: false,
             limits: RpcLimits::default(),
+            max_stdout_bytes: usize::MAX,
             stdout_utf8: RpcUtf8Mode::Strict,
         };
         run_writer(cfg.clone(), Broken);
@@ -443,6 +449,7 @@ mod tests {
             trace: false,
             trace_stderr: false,
             limits: RpcLimits::default(),
+            max_stdout_bytes: usize::MAX,
             stdout_utf8: RpcUtf8Mode::Strict,
         };
         let (done_tx, done) = bounded(1);
@@ -514,6 +521,7 @@ mod tests {
             trace: false,
             trace_stderr: false,
             limits: RpcLimits::default(),
+            max_stdout_bytes: usize::MAX,
             stdout_utf8: RpcUtf8Mode::Strict,
         };
         let (started_tx, started) = bounded(1);
@@ -615,6 +623,7 @@ mod tests {
                     trace: false,
                     trace_stderr: false,
                     limits: RpcLimits::default(),
+                    max_stdout_bytes: usize::MAX,
                     stdout_utf8: RpcUtf8Mode::Strict,
                 },
                 FailWriter {
@@ -684,6 +693,7 @@ mod tests {
             trace: false,
             trace_stderr: false,
             limits: RpcLimits::default(),
+            max_stdout_bytes: usize::MAX,
             stdout_utf8: RpcUtf8Mode::Strict,
         };
         let bytes = Arc::new(Mutex::new(Vec::new()));

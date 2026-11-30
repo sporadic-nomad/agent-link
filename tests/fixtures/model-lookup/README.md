@@ -61,6 +61,21 @@ A value made up for these samples says nothing about these:
 - Whether OpenCode's list can have a header. The checks don't expect one.
 - Whether lists can contain escape codes. The checks refuse them.
 
+## Pi's message when there are no models
+
+The samples don't include this, because the live lookups found models. Pi 1.7.0's own source
+(`formatNoModelsAvailableMessage`) prints `No models available.` and sign-in help to stdout,
+and then exits with 0. No live test has shown it. Its source also pads each cell with
+JavaScript's `padEnd`, which counts UTF-16 units. The unit tests have made-up versions of
+both.
+
+## What uses the samples
+
+- `src/probe/models/tests.rs` and `src/codex/model_list_tests.rs` read them, and broken
+  versions of them.
+- The fake agent answers with them in `tests/claude_adapter/models.rs`,
+  `tests/codex_adapter/models.rs` and `tests/probe_agents/models.rs`.
+
 ## Checks
 
 A live lookup test only checks whether the whole output fits its format, then prints

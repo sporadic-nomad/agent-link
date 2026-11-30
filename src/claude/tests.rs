@@ -10,6 +10,7 @@ fn shared(limits: Limits, resume: Option<&str>) -> Arc<Shared> {
         native_events: NativeEvents::Retain,
         state: Mutex::new(State::default()),
         events: Queue::new(limits.events, limits.event_bytes),
+        dispatcher_finished: AtomicBool::new(false),
     })
 }
 #[test]

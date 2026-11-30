@@ -16,6 +16,9 @@
 //!
 //! **Sign-in types**: reports can have a fixed [`SignInMethod`]. No login output is kept.
 //!
+//! **Models**: with the `probe-models` feature, `probe_models` asks a target's agent which
+//! models it offers, without sending a prompt. It has its own docs, limits and errors.
+//!
 //! **Context**: the entire [`EnvPolicy`] is applied, including configured values and
 //! `inherit: false`. Unix defaults to the interactive login shell; its startup files
 //! may override environment, cwd or launcher resolution. [`probe_agents_detailed`]
@@ -51,6 +54,8 @@
 //! ```
 
 mod login;
+#[cfg(feature = "probe-models")]
+mod models;
 mod report;
 mod run;
 mod sign_in;
@@ -63,6 +68,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 pub use login::classify_login;
+#[cfg(feature = "probe-models")]
+pub use models::{
+    ModelInfo, ModelList, ModelProbeError, ModelProbeOptions, ModelSource, probe_models,
+};
 pub use report::*;
 pub use target::ProbeTarget;
 

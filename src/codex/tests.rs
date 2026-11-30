@@ -5,6 +5,8 @@ use std::time::Duration;
 
 #[path = "evidence_tests.rs"]
 mod evidence;
+#[path = "model_list_tests.rs"]
+mod model_list;
 
 fn deadline() -> Instant {
     Instant::now() + Duration::from_secs(10)
