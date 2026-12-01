@@ -56,7 +56,7 @@ fn role(id: &str) -> RoleId {
     RoleId::new(id).unwrap()
 }
 
-fn host(drivers: DriverRegistry) -> Host {
+pub fn host(drivers: DriverRegistry) -> Host {
     let secrets = SecretBackendConfig::OsKeychain {
         service: "example-app".into(),
     };
@@ -139,6 +139,17 @@ pub fn robot_host() -> Host {
         )
         .with_field(FieldDescriptor::switch("fast", "Fast", argument("--fast")));
     drivers.register(robot).unwrap();
+    host(drivers)
+}
+
+/// Also has `split`, whose terminal refuses a model that its app session accepts.
+pub fn split_host() -> Host {
+    let mut drivers = DriverRegistry::builtin_on(PLATFORM);
+    let split = TestProfile {
+        terminal_refused_model: Some("app-only"),
+        ..TestProfile::full("split")
+    };
+    drivers.register(split.driver()).unwrap();
     host(drivers)
 }
 

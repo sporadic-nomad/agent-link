@@ -3,7 +3,7 @@
 
 use std::collections::BTreeSet;
 use std::convert::Infallible;
-use std::sync::{Arc, mpsc};
+use std::sync::{Arc, Mutex, OnceLock, Weak, mpsc};
 use std::time::{Duration, Instant};
 
 use super::common::repository::MemoryRepository;
@@ -142,17 +142,18 @@ fn a_read_waits_until_the_earlier_snapshot_has_its_version() {
 
 // Reading from the coordinator
 
-/// Answers at once, with one model.
+/// Answers at once, with the same models. Only the program `other` has another version.
 struct Runner;
 
 impl CheckRunner for Runner {
     fn status(
         &self,
-        _: &ResolvedLaunch,
+        launch: &ResolvedLaunch,
         _: bool,
         _: &dyn Fn() -> bool,
     ) -> Result<CheckEvidence, CheckFailure> {
-        Ok(evidence("2.0.0"))
+        let is_other = launch.launchers() == ["other"];
+        Ok(evidence(if is_other { "9.0.0" } else { "2.0.0" }))
     }
 
     fn models(
@@ -176,16 +177,26 @@ struct Live {
 
 impl Live {
     fn new() -> Self {
-        let host = robot_host();
+        Self::with(robot_host(), "robot", Arc::new(Runner), |_| {})
+    }
+
+    /// Only this instance is on.
+    fn with(
+        host: Host,
+        enabled: &str,
+        runner: Arc<dyn CheckRunner>,
+        edit: impl FnOnce(&mut AgentInstanceConfig),
+    ) -> Self {
         let mut settings = AgentSettings::new(host.drivers());
         for (name, instance) in &mut settings.instances {
-            instance.enabled = name.as_str() == "robot";
+            instance.enabled = name.as_str() == enabled;
         }
+        edit(settings.instances.get_mut(&id(enabled)).unwrap());
         let text = serde_json::to_string(&settings).unwrap();
         let repository = MemoryRepository::with_row(1, text);
         let store = SettingsStore::new(host.clone(), repository.clone());
         let coordinator =
-            StatusCoordinator::with_runner(store, Arc::new(Runner), Instant::now, |_| {}).unwrap();
+            StatusCoordinator::with_runner(store, runner, Instant::now, |_| {}).unwrap();
         Self {
             repository,
             coordinator,
@@ -235,9 +246,13 @@ fn a_snapshot_uses_only_current_checks_and_starts_none() {
     assert_eq!(settings_of(changed.clone()).revision, 2);
     let robot = row(changed, "robot");
     assert_eq!(robot.program.as_deref(), Some("other"));
-    assert!(robot.state == InstanceState::Checking || robot.state == InstanceState::Ready);
+    // The new check can already have finished, but it's never the old program's result.
+    let expected = (robot.state == InstanceState::Ready).then_some("9.0.0");
+    assert_eq!(robot.cli_version.as_deref(), expected);
     live.coordinator.wait_idle(WAIT).unwrap();
-    assert_eq!(row(live.snapshot(), "robot").state, InstanceState::Ready);
+    let robot = row(live.snapshot(), "robot");
+    assert_eq!(robot.state, InstanceState::Ready);
+    assert_eq!(robot.cli_version.as_deref(), Some("9.0.0"));
 }
 
 /// An appearance-only save keeps the finished check.
@@ -288,4 +303,153 @@ fn locked_and_unreadable_settings_give_no_settings() {
         live.coordinator.observe().unwrap_err(),
         ObserveError::Stopped
     );
+}
+
+/// A save during the read must wait, or its checks could be shown with the old settings.
+#[test]
+fn a_save_cannot_come_between_the_settings_and_their_checks() {
+    let mut live = Live::new();
+    live.coordinator.refresh(&id("robot")).unwrap();
+    live.coordinator.wait_idle(WAIT).unwrap();
+    let (has_read, was_read) = mpsc::channel();
+    let (release, released) = mpsc::channel::<()>();
+    live.repository.after_load(move || {
+        has_read.send(()).unwrap();
+        let _ = released.recv_timeout(WAIT);
+    });
+    let robot = live.settings.instances.get_mut(&id("robot")).unwrap();
+    robot.program = Some("other".into());
+    let live = &live;
+    std::thread::scope(|scope| {
+        let observed = scope.spawn(|| live.coordinator.observe().unwrap());
+        was_read.recv_timeout(WAIT).unwrap();
+        live.save(2);
+        let (synced, has_synced) = mpsc::channel();
+        scope.spawn(move || synced.send(live.coordinator.settings_changed()).unwrap());
+        let early = has_synced.recv_timeout(Duration::from_millis(100));
+        release.send(()).unwrap();
+        assert!(early.is_err(), "the save was used during the read");
+        assert_eq!(has_synced.recv_timeout(WAIT).unwrap(), Ok(()));
+
+        let observed = observed.join().unwrap();
+        let LoadedSettings::Ready { revision, .. } = &observed.loaded else {
+            panic!("expected settings");
+        };
+        assert_eq!(*revision, 1);
+        let status = observed.instances[&id("robot")].status.as_ref().unwrap();
+        let found = status.result.as_ref().unwrap();
+        assert_eq!(found.cli_version.as_deref(), Some("2.0.0"));
+    });
+}
+
+/// Reusing a saved result doesn't change it, but a snapshot may already have shown that
+/// the lookup was queued.
+#[test]
+fn a_reused_model_result_ends_the_lookup_that_was_shown() {
+    let host = robot_host();
+    let mut settings = AgentSettings::new(host.drivers());
+    for (name, instance) in &mut settings.instances {
+        instance.enabled = name.as_str() == "robot";
+    }
+    let text = serde_json::to_string(&settings).unwrap();
+    let store = SettingsStore::new(host.clone(), MemoryRepository::with_row(1, text));
+    let clock = Arc::new(Mutex::new(Instant::now()));
+    let (send, notices) = mpsc::channel();
+    let target = Arc::new(OnceLock::<Weak<StatusCoordinator>>::new());
+    let publisher = SnapshotPublisher::new().unwrap();
+    let (now, callback_target) = (clock.clone(), target.clone());
+    let coordinator = StatusCoordinator::with_runner(
+        store,
+        Arc::new(Runner),
+        move || *now.lock().unwrap(),
+        // Hosts can publish in the callback.
+        move |change| {
+            let coordinator = callback_target.get().and_then(Weak::upgrade);
+            if let Some(coordinator) = coordinator {
+                let snapshot = publisher.publish(&host, || coordinator.observe());
+                let checking = settings_of(snapshot.unwrap()).checking;
+                let _ = send.send((change, checking));
+            }
+        },
+    );
+    let coordinator = Arc::new(coordinator.unwrap());
+    target.set(Arc::downgrade(&coordinator)).unwrap();
+    let next = || notices.recv_timeout(WAIT).unwrap();
+    let robot = id("robot");
+
+    coordinator.before_launch(&robot).unwrap();
+    assert_eq!(next(), (CheckChange::Status(robot.clone()), true));
+    assert_eq!(next(), (CheckChange::Models(robot.clone()), false));
+    coordinator.wait_idle(WAIT).unwrap();
+    *clock.lock().unwrap() += Duration::from_secs(31);
+    coordinator.before_launch(&robot).unwrap();
+    assert_eq!(next(), (CheckChange::Status(robot.clone()), true));
+    assert_eq!(next(), (CheckChange::Models(robot), false));
+    coordinator.wait_idle(WAIT).unwrap();
+    assert!(notices.try_recv().is_err());
+}
+
+/// Nothing announces that reads work again, so a failed read must not hide a list that
+/// this engine already used.
+#[test]
+fn a_failed_cache_read_keeps_the_last_current_list() {
+    let live = Live::new();
+    live.coordinator.refresh(&id("robot")).unwrap();
+    live.coordinator.wait_idle(WAIT).unwrap();
+    let before = live.snapshot();
+    live.repository.fail_next_cache_read();
+    assert_eq!(live.snapshot(), before);
+    assert_eq!(live.snapshot(), before);
+}
+
+/// A status check whose folder failed, and whose display hook panics.
+struct PanickingHook;
+
+impl CheckRunner for PanickingHook {
+    fn status(
+        &self,
+        _: &ResolvedLaunch,
+        _: bool,
+        _: &dyn Fn() -> bool,
+    ) -> Result<CheckEvidence, CheckFailure> {
+        Err(CheckFailure::MissingFolder)
+    }
+
+    fn folder_problem(&self, _: &ResolvedLaunch) -> Option<FolderProblem> {
+        panic!("a test panic")
+    }
+
+    fn models(
+        &self,
+        _: &ResolvedLaunch,
+        _: &str,
+        _: Duration,
+        _: &dyn Fn() -> bool,
+    ) -> Result<ModelList, LookupFailure> {
+        panic!("a blocked instance has no lookup")
+    }
+}
+
+#[test]
+fn a_panic_while_finding_the_folders_problem_keeps_the_block() {
+    let live = Live::with(robot_host(), "robot", Arc::new(PanickingHook), |_| {});
+    let error = live.coordinator.before_launch(&id("robot")).unwrap_err();
+    assert_eq!(error, CheckFailure::MissingFolder);
+    let status = live.coordinator.status(&id("robot")).unwrap().unwrap();
+    assert_eq!(status.launch_block, Some(CheckFailure::MissingFolder));
+    assert_eq!(status.folder_problem, None);
+}
+
+/// Checks don't depend on which transport the saved settings work with.
+#[test]
+fn a_check_uses_an_available_transport_that_accepts_the_settings() {
+    let edit = |split: &mut AgentInstanceConfig| split.model = Some("app-only".into());
+    let live = Live::with(split_host(), "split", Arc::new(Runner), edit);
+    live.coordinator.before_launch(&id("split")).unwrap();
+    live.coordinator.wait_idle(WAIT).unwrap();
+    let split = row(live.snapshot(), "split");
+    assert_eq!(split.state, InstanceState::Warning);
+    assert_eq!(split.cli_version.as_deref(), Some("2.0.0"));
+    assert!(split.errors.is_empty());
+    assert_eq!(split.models.status, ModelsStatus::Listed);
 }

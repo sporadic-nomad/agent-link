@@ -358,8 +358,30 @@ fn an_account_decision_needs_a_finished_check() {
         untested,
         (InstanceState::Warning, AccountSnapshot::Untested {})
     );
-    let (_, failed) = decision(checked(Err(CheckFailure::Worker)));
-    assert_eq!(failed, AccountSnapshot::Unknown {});
+    // After a check without a version, even a failed one, nothing allows the account.
+    let mut no_version = evidence("");
+    no_version.program = ProgramState::LookupFailed;
+    for result in [
+        Ok(evidence("")),
+        Ok(no_version),
+        Err(CheckFailure::Worker),
+        Err(CheckFailure::Secret(SecretError::Missing)),
+    ] {
+        let (state, account) = decision(checked(result.clone()));
+        assert_eq!(state, InstanceState::Error, "{result:?}");
+        let account = serde_json::to_value(account).unwrap();
+        assert_eq!(account["reason"], "unreadable_version", "{result:?}");
+    }
+    // There's no version to read, and the row already says why.
+    let missing = found(ProgramState::Missing, None).map(|found| CheckEvidence {
+        cli_version: None,
+        ..found
+    });
+    let missing = blocked(missing, CheckFailure::MissingProgram, None);
+    assert_eq!(
+        decision(missing),
+        (InstanceState::Missing, AccountSnapshot::Unknown {})
+    );
     // Accounts don't inherit keys unless they're told to.
     let row = account_row(account(), ObservedInstance::default());
     assert!(!row.inherits_credentials);
@@ -367,13 +389,11 @@ fn an_account_decision_needs_a_finished_check() {
 
 #[test]
 fn new_accounts_use_only_the_default_programs_version() {
-    let support = |edit: fn(&mut AgentInstanceConfig), version: Option<&str>| {
+    let with_check = |edit: fn(&mut AgentInstanceConfig), check: ObservedInstance| {
         let host = robot_host();
         let mut settings = AgentSettings::new(host.drivers());
         edit(settings.instances.get_mut(&id("robot")).unwrap());
-        let mut found = evidence("");
-        found.cli_version = version.map(Into::into);
-        let observed = ready(settings).with_instance(id("robot"), checked(Ok(found)));
+        let observed = ready(settings).with_instance(id("robot"), check);
         let snapshot = settings_of(snapshot(&host, observed));
         let find = |name: &str| {
             let mut drivers = snapshot.drivers.iter();
@@ -383,13 +403,30 @@ fn new_accounts_use_only_the_default_programs_version() {
         assert_eq!(find("claude")["reason"], "no_evidence");
         find("robot")
     };
+    let support = |edit, version: Option<&str>| {
+        let mut found = evidence("");
+        found.cli_version = version.map(Into::into);
+        with_check(edit, checked(Ok(found)))
+    };
     let same = |_: &mut AgentInstanceConfig| {};
     assert_eq!(support(same, Some("2.0.0"))["status"], "tested");
     assert_eq!(support(same, Some("2.5.0"))["status"], "untested");
     assert_eq!(support(same, Some("1.9.0"))["reason"], "too_old");
     assert_eq!(support(same, Some("3.0.0"))["reason"], "known_problem");
-    // It's checked again when the account is created, so it can still be offered.
-    assert_eq!(support(same, None)["status"], "unknown");
+    // A finished check without a version doesn't allow new accounts.
+    assert_eq!(support(same, None)["reason"], "unreadable_version");
+    for program in [ProgramState::Missing, ProgramState::LookupFailed] {
+        let check = checked(Ok(CheckEvidence {
+            program,
+            ..Default::default()
+        }));
+        assert_eq!(with_check(same, check)["reason"], "unreadable_version");
+    }
+    // Without a check of the default program, it's checked when an account is created.
+    let unchecked = with_check(same, ObservedInstance::default());
+    assert_eq!(unchecked["status"], "unknown");
+    let failed = with_check(same, checked(Err(CheckFailure::Worker)));
+    assert_eq!(failed["status"], "unknown");
     let other_program = |it: &mut AgentInstanceConfig| it.program = Some("other".into());
     assert_eq!(support(other_program, Some("3.0.0"))["status"], "unknown");
     // A variable such as PATH could choose another program.
@@ -704,5 +741,154 @@ fn a_secret_in_another_store_names_that_store() {
     assert_eq!(
         serde_json::to_value(backend).unwrap(),
         json!({ "kind": "plaintext_file", "available": true })
+    );
+}
+
+/// Only this transport's preview fails, so the instance can still be used.
+#[test]
+fn a_failure_on_one_transport_is_a_warning() {
+    let host = split_host();
+    let mut settings = AgentSettings::new(host.drivers());
+    let split = settings.instances.get_mut(&id("split")).unwrap();
+    split.model = Some("app-only".into());
+    let observed = ready(settings).with_instance(id("split"), checked(Ok(evidence("2.0.0"))));
+    let row = row(snapshot(&host, observed), "split");
+    let is_ready = |kind| matches!(row.previews[&kind], PreviewSnapshot::Ready { .. });
+    assert!(is_ready(TransportKind::AppSession) && !is_ready(TransportKind::Terminal));
+    assert_eq!(row.state, InstanceState::Warning);
+}
+
+// Exact values, so the first generated files can't hide a wrong mapping.
+
+#[test]
+fn a_driver_has_exactly_its_registered_values() {
+    let host = robot_host();
+    let observed = ready(AgentSettings::new(host.drivers()));
+    let drivers = settings_of(snapshot(&host, observed)).drivers;
+    let robot = drivers.iter().find(|driver| driver.id == "robot").unwrap();
+    let both = json!(["app_session", "terminal"]);
+    let support =
+        json!({ "model": true, "efforts": ["brisk", "deep"], "extra_args": true, "mcp": false });
+    let environment = |name: &str| json!({ "type": "environment", "name": name });
+    let argument = |option: &str| json!({ "type": "argument", "option": option });
+    let field = |key: &str, label: &str, control: Value, target: Value| {
+        json!({
+            "key": key, "label": label, "description": null, "control": control,
+            "target": target, "default": null, "visible_when": null, "secret": false,
+            "routing": false, "reserved_env": [], "transports": both,
+        })
+    };
+    let note = field(
+        "note",
+        "Note",
+        json!({ "type": "text", "format": { "type": "any" }, "placeholder": null }),
+        environment("ROBOT_NOTE"),
+    );
+    let mut limit = field(
+        "limit",
+        "Limit",
+        json!({
+            "type": "text", "format": { "type": "integer", "min": 1, "max": 9 },
+            "placeholder": "e.g. 5",
+        }),
+        argument("--limit"),
+    );
+    limit["description"] = json!("From 1 to 9");
+    limit["reserved_env"] = json!(["ROBOT_LIMIT"]);
+    let password = json!({ "type": "password" });
+    let mut token = field("token", "Token", password, environment("ROBOT_TOKEN"));
+    token["secret"] = json!(true);
+    let mut region = field(
+        "region",
+        "Region",
+        json!({
+            "type": "select",
+            "options": [
+                { "value": "eu", "label": "Europe" },
+                { "value": "us", "label": "United States" },
+            ],
+        }),
+        argument("--region"),
+    );
+    region["default"] = json!("eu");
+    region["visible_when"] = json!({ "field": "fast", "values": [true] });
+    region["routing"] = json!(true);
+    let switch = json!({ "type": "switch" });
+    let mut fast = field("fast", "Fast", switch, argument("--fast"));
+    fast["default"] = json!(false);
+    assert_eq!(
+        serde_json::to_value(robot).unwrap(),
+        json!({
+            "id": "robot",
+            "display_name": "robot",
+            "homepage": null,
+            "launchers": ["robot"],
+            "config_dir_env": "ROBOT_HOME",
+            "transports": { "app_session": support, "terminal": support },
+            "sign_in": "none",
+            "new_accounts": { "status": "unknown" },
+            "untested": true,
+            "fields": [note, limit, token, region, fast],
+        })
+    );
+}
+
+#[test]
+fn an_mcp_server_has_exactly_its_saved_values() {
+    let host = builtin_host();
+    let mut settings = AgentSettings::new(host.drivers());
+    let values = || {
+        vec![
+            NamedValue::new("PLAIN", StoredValue::plain("eu")),
+            NamedValue::new("SECRET", secret("secret-id")),
+        ]
+    };
+    let mut add = |name: &str, enabled, transport| {
+        let display_name = format!("Server {name}");
+        let server = McpServerConfig {
+            display_name,
+            enabled,
+            transport,
+        };
+        let id = McpServerId::new(name).unwrap();
+        settings.mcp_servers.insert(id, server);
+    };
+    let stdio = McpTransport::Stdio {
+        executable: "/fixture/bin/files".into(),
+        args: vec!["--one".into(), "two".into()],
+        environment: values(),
+    };
+    add("files", true, stdio);
+    let http = McpTransport::Http {
+        url: "https://search.example/mcp".into(),
+        headers: values(),
+    };
+    add("search", false, http);
+    let shown = settings_of(snapshot(&host, ready(settings))).mcp_servers;
+    let values = json!([
+        { "name": "PLAIN", "value": { "kind": "plain", "value": "eu" } },
+        { "name": "SECRET", "value": { "kind": "secret", "has_value": true } },
+    ]);
+    assert_eq!(
+        serde_json::to_value(shown).unwrap(),
+        json!({
+            "available": false,
+            "servers": [
+                {
+                    "id": "files", "display_name": "Server files", "enabled": true,
+                    "transport": {
+                        "type": "stdio", "executable": "/fixture/bin/files",
+                        "args": ["--one", "two"], "environment": values,
+                    },
+                },
+                {
+                    "id": "search", "display_name": "Server search", "enabled": false,
+                    "transport": {
+                        "type": "http", "url": "https://search.example/mcp",
+                        "headers": values,
+                    },
+                },
+            ],
+        })
     );
 }

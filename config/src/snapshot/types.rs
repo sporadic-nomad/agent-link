@@ -358,7 +358,8 @@ pub struct VisibilitySnapshot {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "status", rename_all = "snake_case", deny_unknown_fields)]
 pub enum AccountSnapshot {
-    /// There's no current version to decide with. It's checked before anything needs it.
+    /// There's no finished check to decide with, or an existing account's program is
+    /// missing. The version is checked before anything needs it.
     Unknown {},
     /// This version was tested.
     Tested {},

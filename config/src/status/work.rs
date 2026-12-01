@@ -46,15 +46,16 @@ impl Shared {
             let loaded = self.load_under_gate()?;
             let is_ready = matches!(loaded, LoadedSettings::Ready { .. });
             let mut observed = ObservedSettings::new(loaded, self.store.worker.supported);
-            let state = self.state();
+            let mut state = self.state();
             state.live().map_err(|_| ObserveError::Stopped)?;
-            for (id, slot) in state.slots.iter().filter(|_| is_ready) {
+            for (id, slot) in state.slots.iter_mut().filter(|_| is_ready) {
+                slot.shown_lookup = slot.models.is_some();
                 let instance = ObservedInstance {
                     status: slot.status.clone(),
                     checking: slot.check.is_some(),
                     looking_up: slot.models.is_some(),
                     model_error: slot.model_error,
-                    models: None,
+                    models: slot.announced.clone(),
                 };
                 observed.instances.insert(id.clone(), instance);
             }
@@ -64,13 +65,18 @@ impl Shared {
         // status's fingerprint, so a newer row can't be paired with an older status.
         for (id, instance) in &mut observed.instances {
             let status = instance.status.as_ref();
-            if status.is_none_or(|status| status.model_fingerprint.is_none()) {
+            let Some(current) = status.and_then(|status| status.model_fingerprint.as_ref()) else {
                 continue;
-            }
+            };
             match self.store.repository.load_model_cache(id) {
                 Ok(row) => instance.models = row,
+                // Nothing announces that reads work again. So if this engine's last row
+                // still matches, use it, and don't show an error that could stay.
                 Err(_) => {
-                    instance.model_error.get_or_insert(CheckFailure::Cache);
+                    let last = instance.models.as_ref();
+                    if last.is_none_or(|row| row.fingerprint != *current) {
+                        instance.model_error.get_or_insert(CheckFailure::Cache);
+                    }
                 }
             }
         }
@@ -152,10 +158,12 @@ impl Shared {
                 drop(state);
                 let result = self.status_action(job, &settings, version);
                 let folder_problem = match &result {
-                    Err(CheckFailure::MissingFolder) => self
-                        .resolve(&job.id, &settings, None)
-                        .ok()
-                        .and_then(|launch| self.runner.folder_problem(&launch)),
+                    // This is only shown, so a panic here must not replace the block.
+                    Err(CheckFailure::MissingFolder) => catch_unwind(AssertUnwindSafe(|| {
+                        let launch = self.resolve(&job.id, &settings, None).ok()?;
+                        self.runner.folder_problem(&launch)
+                    }))
+                    .unwrap_or_default(),
                     _ => None,
                 };
                 let block = match &result {
@@ -189,26 +197,23 @@ impl Shared {
         let driver = instance
             .driver(self.store.host().drivers())
             .ok_or(CheckFailure::Unavailable)?;
-        let transport = if driver.transport(Transport::Terminal).is_some() {
-            Transport::Terminal
-        } else {
-            Transport::AppSession
+        let status = LaunchStatus {
+            cli_version: version,
+            ..Default::default()
         };
-        resolve(
-            self.store.host(),
-            settings,
-            LaunchTarget::Instance(id.clone()),
-            transport,
-            LaunchOverrides::default(),
-            &BTreeMap::from([(
-                id.clone(),
-                LaunchStatus {
-                    cli_version: version,
-                    ..Default::default()
-                },
-            )]),
-        )
-        .map_err(|_| CheckFailure::Settings)
+        let status = BTreeMap::from([(id.clone(), status)]);
+        // Checks aren't launches, so settings that only one transport accepts don't stop
+        // them. The order is fixed, because the choice is part of the model key.
+        [Transport::Terminal, Transport::AppSession]
+            .into_iter()
+            .filter(|transport| driver.transport(*transport).is_some())
+            .find_map(|transport| {
+                let target = LaunchTarget::Instance(id.clone());
+                let changes = LaunchOverrides::default();
+                let host = self.store.host();
+                resolve(host, settings, target, transport, changes, &status).ok()
+            })
+            .ok_or(CheckFailure::Settings)
     }
     fn status_action(
         &self,
@@ -494,7 +499,8 @@ impl Shared {
         if changed {
             slot.announced = Some(row.clone());
         }
-        announce || recovered || changed
+        let shown = std::mem::take(&mut slot.shown_lookup);
+        announce || recovered || changed || shown
     }
     fn cache_error(&self, job: &Job) {
         let announce = {

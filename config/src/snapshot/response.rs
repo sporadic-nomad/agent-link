@@ -51,8 +51,10 @@ impl fmt::Debug for MutationResponse {
 
 /// An error that a UI can act on. In JSON, the last two fields are there only if they have
 /// a value. **The message must never have a value, path, login output or command.**
+///
+/// A host's API can add its own fields, so this is the only response type that ignores
+/// unknown ones. They're lost if it's written again.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct AgentSettingsError {
     /// What kind of error it is.
     pub code: ErrorCode,

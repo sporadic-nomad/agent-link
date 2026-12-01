@@ -69,8 +69,9 @@ fn objects<'de, D: Deserializer<'de>, T: DeserializeOwned>(
 pub struct RefreshRequest {
     /// The instance to check. Without one, it's every enabled instance.
     pub instance_id: Option<InstanceId>,
-    /// Whether to look up models again too. It's `false` if it's missing or `null`.
-    #[serde(default, deserialize_with = "or_false")]
+    /// Whether to look up models again too. **It's `true` if it's missing or `null`**,
+    /// because a manual refresh always requests a new lookup.
+    #[serde(default = "yes", deserialize_with = "or_yes")]
     pub refresh_models: bool,
 }
 
@@ -82,8 +83,12 @@ impl RefreshRequest {
     }
 }
 
-fn or_false<'de, D: Deserializer<'de>>(deserializer: D) -> Result<bool, D::Error> {
-    Ok(Option::deserialize(deserializer)?.unwrap_or_default())
+fn yes() -> bool {
+    true
+}
+
+fn or_yes<'de, D: Deserializer<'de>>(deserializer: D) -> Result<bool, D::Error> {
+    Ok(Option::deserialize(deserializer)?.unwrap_or_else(yes))
 }
 
 /// One change to the settings. In JSON, `type` is its name in snake case. An optional

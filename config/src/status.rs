@@ -294,9 +294,11 @@ impl StatusCoordinator {
     }
     /// Read the settings and their current checks together, for
     /// [`SnapshotPublisher::publish`]. They always belong to the same revision. **This
-    /// requests no checks**, but if it finds another engine's change, affected checks can
-    /// start again, as after [`settings_changed`](Self::settings_changed). Repository calls
-    /// can block.
+    /// requests no checks, but it can restart some**, as
+    /// [`settings_changed`](Self::settings_changed) does. That's if another engine changed
+    /// the settings, or if this is the first successful read after they couldn't be read or
+    /// were locked. That last case can recheck every enabled instance, even at the same
+    /// revision. Repository calls can block.
     pub fn observe(&self) -> Result<ObservedSettings, ObserveError> {
         self.shared.observe()
     }

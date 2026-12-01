@@ -346,7 +346,9 @@
       },
       "sign_in": "none",
       "new_accounts": {
-        "status": "unknown"
+        "status": "blocked",
+        "reason": "unreadable_version",
+        "message": "the installed version can't be read"
       },
       "untested": true,
       "fields": [

@@ -266,9 +266,12 @@ fn mcp_values_have_one_exact_form_and_stay_private() {
 fn a_refresh_request_has_one_exact_form() {
     let read = |json| RefreshRequest::from_json(json);
     let empty = read(json!({})).unwrap();
-    assert_eq!((empty.instance_id, empty.refresh_models), (None, false));
+    // A manual refresh always requests a new lookup.
+    assert_eq!((empty.instance_id, empty.refresh_models), (None, true));
     let null = read(json!({ "instance_id": null, "refresh_models": null })).unwrap();
-    assert_eq!((null.instance_id, null.refresh_models), (None, false));
+    assert_eq!((null.instance_id, null.refresh_models), (None, true));
+    let chosen = read(json!({ "refresh_models": false })).unwrap();
+    assert!(!chosen.refresh_models);
     let full = read(json!({ "instance_id": "claude", "refresh_models": true })).unwrap();
     assert_eq!(full.instance_id.unwrap().as_str(), "claude");
     assert!(full.refresh_models);
@@ -321,6 +324,16 @@ fn kept_folders_are_only_returned_after_a_removal() {
     let removed: MutationResponse = serde_json::from_value(removed).unwrap();
     let shown = format!("{removed:?}");
     assert!(!shown.contains("/fixture"), "{shown}");
+}
+
+/// A host's own API can add fields to an error, such as an older `error` field.
+#[test]
+fn an_error_can_have_a_hosts_own_fields() {
+    let error = json!({ "error": "text", "code": "not_found", "message": "text" });
+    let error: AgentSettingsError = serde_json::from_value(error).unwrap();
+    assert_eq!(error, AgentSettingsError::new(ErrorCode::NotFound, "text"));
+    let shown = serde_json::to_value(&error).unwrap();
+    assert_eq!(shown, json!({ "code": "not_found", "message": "text" }));
 }
 
 #[test]

@@ -58,6 +58,8 @@ struct State {
     before_claim: Option<Hook>,
     reject_cache_writes: bool,
     before_cache_read: Option<Hook>,
+    fail_cache_read: bool,
+    after_load: Option<Hook>,
     before_cache_write: Option<Hook>,
     deferred: Option<DeferredWrite>,
     /// Every write tried, as the revision it expects (`None` for the first) and its JSON.
@@ -134,6 +136,14 @@ impl MemoryRepository {
     /// One-shot interleavings at the two shared model-cache boundaries.
     pub fn before_cache_read(&self, hook: impl FnOnce() + Send + 'static) {
         self.state().before_cache_read = Some(Box::new(hook));
+    }
+    /// Makes one more model cache read fail.
+    pub fn fail_next_cache_read(&self) {
+        self.state().fail_cache_read = true;
+    }
+    /// Runs after one more load has read the row, but before it returns it.
+    pub fn after_load(&self, hook: impl FnOnce() + Send + 'static) {
+        self.state().after_load = Some(Box::new(hook));
     }
     pub fn before_cache_write(&self, hook: impl FnOnce() + Send + 'static) {
         self.state().before_cache_write = Some(Box::new(hook));
@@ -266,11 +276,18 @@ impl SettingsRepository for MemoryRepository {
         if let Some(hook) = hook {
             hook();
         }
-        let mut state = self.state();
-        match state.load_errors.pop_front().flatten() {
-            Some(error) => Err(error),
-            None => Ok(state.row.clone()),
+        let (row, hook) = {
+            let mut state = self.state();
+            let row = match state.load_errors.pop_front().flatten() {
+                Some(error) => Err(error),
+                None => Ok(state.row.clone()),
+            };
+            (row, state.after_load.take())
+        };
+        if let Some(hook) = hook {
+            hook();
         }
+        row
     }
 
     fn initialize(&self, json: &str) -> Result<CommitOutcome, RepositoryError> {
@@ -290,7 +307,11 @@ impl SettingsRepository for MemoryRepository {
         if let Some(hook) = hook {
             hook();
         }
-        Ok(self.state().models.get(id).cloned())
+        let mut state = self.state();
+        if std::mem::take(&mut state.fail_cache_read) {
+            return Err(RepositoryError::Unavailable);
+        }
+        Ok(state.models.get(id).cloned())
     }
     fn save_model_cache(
         &self,

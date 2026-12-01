@@ -179,15 +179,18 @@ fn new_accounts(
     driver: &DriverDescriptor,
 ) -> AccountSnapshot {
     let mut instances = settings.instances.iter();
-    let version = instances
+    let found = instances
         .find(|(id, _)| id.as_str() == driver.id)
         .filter(|(_, it)| it.program.is_none() && it.environment.is_empty())
         .and_then(|(id, _)| checks.get(id)?.status.as_ref())
-        .and_then(|status| cli_version(status.result.as_ref().ok()?));
+        .and_then(|status| status.result.as_ref().ok());
+    let version = found.and_then(cli_version);
     match host.drivers().account_decision(&driver.id, version) {
-        // It's checked again before an account is created, so this isn't a reason to
-        // refuse yet.
-        AccountDecision::Blocked(AccountBlock::UnreadableVersion) => AccountSnapshot::Unknown {},
+        // That program hasn't been checked, so it's checked when an account is created.
+        // After a check without a version, even if it's missing, nothing allows one.
+        AccountDecision::Blocked(AccountBlock::UnreadableVersion) if found.is_none() => {
+            AccountSnapshot::Unknown {}
+        }
         decision => account_decision(decision),
     }
 }
@@ -415,9 +418,10 @@ impl Rows<'_> {
         }
         let decision = it.account_decision(id, self.host.drivers(), version);
         match decision.expect("it's an extra account") {
-            // Without a version check that worked, the version is only unknown.
+            // No check has finished, or there's no program, which the row already shows.
             AccountDecision::Blocked(AccountBlock::UnreadableVersion)
-                if found.is_none_or(|found| found.program != ProgramState::Available) =>
+                if status.is_none()
+                    || found.is_some_and(|found| found.program == ProgramState::Missing) =>
             {
                 AccountSnapshot::Unknown {}
             }

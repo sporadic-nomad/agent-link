@@ -25,6 +25,8 @@ pub struct TestProfile {
     pub overrides: RpcOverrides,
     /// Whether terminal launches can choose a model.
     pub terminal_model: bool,
+    /// A model that only terminal launches refuse.
+    pub terminal_refused_model: Option<&'static str>,
     /// Supply a distinct profile that leaves trust to the operator.
     pub leave_trust_copy: bool,
     /// Synthetic login-status command for tests that observe both subprocesses.
@@ -143,6 +145,9 @@ impl AgentProfile for TestProfile {
     fn model_args(&self, choice: &ModelChoice, _: &[String]) -> Result<Vec<String>> {
         if !self.terminal_model {
             return Err(Error::Unsupported("a terminal model".into()));
+        }
+        if self.terminal_refused_model == Some(choice.model.as_str()) {
+            return Err(Error::Unsupported("that model in terminals".into()));
         }
         self.check_choice(choice)?;
         Ok(vec!["--model".into(), choice.model.clone()])

@@ -4,7 +4,7 @@
 use std::any::type_name;
 use std::collections::{BTreeMap, BTreeSet};
 
-use super::examples::{Kind, examples};
+use super::examples::{Example, Kind, examples};
 use agent_link_config::*;
 
 /// Names each variant, without a wildcard.
@@ -356,12 +356,13 @@ impl Seen {
 #[test]
 fn every_variant_has_an_example() {
     let mut seen = Seen::default();
-    for (name, example) in examples() {
-        let text = std::fs::read_to_string(super::folder().join(&name)).unwrap();
+    // Not from the files, which an update may not have written yet. Another test compares
+    // them.
+    for (name, Example { kind, text }) in examples() {
         fn read<T: serde::de::DeserializeOwned>(text: &str) -> T {
             serde_json::from_str(text).unwrap()
         }
-        match example.kind {
+        match kind {
             Kind::Mutation(_) => {
                 let request = MutationRequest::from_json(read(&text)).unwrap();
                 let kind = mutation_kind(&request.mutation);

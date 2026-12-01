@@ -94,6 +94,9 @@ pub(super) struct Slot {
     // Keep an observed version authoritative until its owed lookup is settled.
     pub owed_readable_key: Option<String>,
     pub announced: Option<StoredModelCache>,
+    // Whether the last observation showed a lookup. If so, its end needs a notice even if
+    // nothing else changes.
+    pub shown_lookup: bool,
     pub announcing_status: Option<u64>,
     pub last_completed: Option<(u64, String)>,
     pub model_error: Option<CheckFailure>,
