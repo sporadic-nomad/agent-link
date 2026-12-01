@@ -271,24 +271,24 @@ fn named_values(values: &[NamedValue]) -> Vec<NamedValueSnapshot> {
     values.collect()
 }
 
-/// Only fields that the driver has, because nothing says whether another one is a secret.
+/// Fields with a value, and every secret one that the driver has. **A known secret's value
+/// is never shown**, even if it was saved as a plain one.
+///
+/// Nothing says whether a field that the driver doesn't have is a secret, so its plain
+/// value is shown. That's a deliberate exception, which doesn't cover previews, errors,
+/// `Debug` or logs.
 fn driver_fields(
     driver: Option<&DriverDescriptor>,
     instance: &AgentInstanceConfig,
 ) -> BTreeMap<String, ValueSnapshot> {
+    let saved = instance.driver_fields.iter();
+    let mut shown: BTreeMap<_, _> = saved.map(|(key, it)| (key.clone(), value(it))).collect();
     let fields = driver.into_iter().flat_map(|driver| &driver.fields);
-    fields
-        .filter_map(|field| {
-            let saved = instance.driver_fields.get(&field.key);
-            let shown = if field.secret {
-                let has_value = saved.is_some();
-                ValueSnapshot::Secret { has_value }
-            } else {
-                value(saved?)
-            };
-            Some((field.key.clone(), shown))
-        })
-        .collect()
+    for field in fields.filter(|field| field.secret) {
+        let has_value = instance.driver_fields.contains_key(&field.key);
+        shown.insert(field.key.clone(), ValueSnapshot::Secret { has_value });
+    }
+    shown
 }
 
 fn mcp_server((id, server): (&McpServerId, &McpServerConfig)) -> McpServerSnapshot {
@@ -349,7 +349,9 @@ impl Rows<'_> {
             Some(_) => self.errors(it, driver, status, is_account),
             None => Vec::new(),
         };
-        let models = models(it, observed);
+        let profile = drivers.profile(&it.driver_id);
+        let default = profile.and_then(|profile| profile.default_model_alias());
+        let models = models(it, observed, default);
         let previews = driver.map(|driver| self.previews(id, driver, version, &models));
         let previews = previews.unwrap_or_default();
         let mut row = InstanceSnapshot {
@@ -836,10 +838,13 @@ fn preview(preview: &LaunchPreview) -> PreviewSnapshot {
 
 // Models
 
-/// Claude's name for its own default, which repeats the app's `null` choice.
-const DEFAULT_ENTRY: &str = "default";
-
-fn models(it: &AgentInstanceConfig, observed: &ObservedInstance) -> ModelsSnapshot {
+/// `default` is the profile's name for its default model. It repeats the app's `null`
+/// choice, so it's left out, unless the instance uses it.
+fn models(
+    it: &AgentInstanceConfig,
+    observed: &ObservedInstance,
+    default: Option<&str>,
+) -> ModelsSnapshot {
     let status = observed.status.as_ref();
     let current = status.and_then(|status| status.model_fingerprint.as_ref());
     let row = observed.models.as_ref();
@@ -851,10 +856,10 @@ fn models(it: &AgentInstanceConfig, observed: &ObservedInstance) -> ModelsSnapsh
             (ModelsStatus::NotSupported, Vec::new(), None)
         }
         Some(Ok(list)) => {
-            let is_chosen = it.model.as_deref() == Some(DEFAULT_ENTRY);
+            let hidden = default.filter(|alias| it.model.as_deref() != Some(alias));
             let models = list.models.iter();
             let models = models
-                .filter(|model| is_chosen || model.id != DEFAULT_ENTRY)
+                .filter(|model| Some(model.id.as_str()) != hidden)
                 .map(|model| ModelSnapshot {
                     id: model.id.clone(),
                     label: model.label.clone(),

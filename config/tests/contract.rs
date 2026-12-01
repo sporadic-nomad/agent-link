@@ -262,6 +262,31 @@ fn mcp_values_have_one_exact_form_and_stay_private() {
     assert_eq!(request(list).unwrap_err(), MutationError::InvalidRequest);
 }
 
+/// The app creates each new server's ID, so an ID always means an existing server.
+#[test]
+fn only_an_existing_mcp_server_has_an_id_in_a_request() {
+    let read = |id: Option<Value>| {
+        let mut mutation = json!({
+            "type": "upsert_mcp_server", "display_name": "Files", "enabled": true,
+            "transport": { "type": "http", "url": "https://files.example", "headers": [] },
+        });
+        if let Some(id) = id {
+            mutation["server_id"] = id;
+        }
+        let request = json!({ "expected_revision": 1, "mutation": mutation });
+        match MutationRequest::from_json(request)?.mutation {
+            SettingsMutation::UpsertMcpServer { server_id, .. } => Ok(server_id),
+            _ => panic!("expected an MCP change"),
+        }
+    };
+    assert_eq!(read(None), Ok(None));
+    assert_eq!(read(Some(Value::Null)), Ok(None));
+    let files = McpServerId::new("files").unwrap();
+    assert_eq!(read(Some(json!("files"))), Ok(Some(files)));
+    let invalid = read(Some(json!("Not valid")));
+    assert_eq!(invalid, Err(MutationError::InvalidRequest));
+}
+
 #[test]
 fn a_refresh_request_has_one_exact_form() {
     let read = |json| RefreshRequest::from_json(json);
@@ -304,6 +329,10 @@ fn kept_folders_are_only_returned_after_a_removal() {
     assert_eq!(
         keys("responses/created.json"),
         ["snapshot", "created_instance_id"].into()
+    );
+    assert_eq!(
+        keys("responses/created_mcp_server.json"),
+        ["snapshot", "created_mcp_server_id"].into()
     );
     assert_eq!(
         keys("responses/removed.json"),
@@ -417,13 +446,16 @@ fn every_change_error_has_its_agreed_code() {
         assert_eq!((error.code, error.field.as_deref()), (expected, field));
         assert_eq!((error.message, error.current_revision), (shown, None));
     }
-    // The contract has no code for these. The UI can't treat them as a known rejection.
+    // These were definitely not saved.
     for error in [
-        MutationError::UnknownResult,
         MutationError::RandomUnavailable,
         MutationError::Repository(RepositoryError::Unavailable),
         MutationError::Load(LoadError::Contended),
+        MutationError::Load(LoadError::UnknownResult),
     ] {
-        assert!(code(error.clone()).is_none(), "{error}");
+        let expected = AgentSettingsError::new(Code::Internal, error.to_string());
+        assert_eq!(code(error), Some(expected));
     }
+    // Only an unknown result has no code, so a code always means that nothing was saved.
+    assert_eq!(code(MutationError::UnknownResult), None);
 }

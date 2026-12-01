@@ -265,14 +265,14 @@ fn a_disabled_instance_has_no_check_but_keeps_its_preview() {
     }
 }
 
+/// The host's operator sees these plain values, although nothing says which are secrets.
 #[test]
-fn an_unknown_driver_keeps_its_row_but_hides_its_fields() {
+fn an_unknown_driver_keeps_its_row_and_shows_its_plain_fields() {
     let host = builtin_host();
     let mut settings = AgentSettings::new(host.drivers());
     let mut gone = AgentInstanceConfig::new("retired");
-    // Nothing says which of these are secrets.
     gone.driver_fields = [
-        ("plain".into(), StoredValue::plain(PRIVATE)),
+        ("plain".into(), StoredValue::plain(json!({ "a": [1] }))),
         ("secret".into(), secret("retired-key")),
     ]
     .into();
@@ -281,27 +281,53 @@ fn an_unknown_driver_keeps_its_row_but_hides_its_fields() {
     gone.config_dir = Some("/fixture/retired".into());
     settings.instances.insert(id(extra), gone);
     let snapshot = snapshot(&host, ready(settings));
-    assert!(!serde_json::to_string(&snapshot).unwrap().contains(PRIVATE));
+    let text = serde_json::to_string(&snapshot).unwrap();
+    assert!(!text.contains("retired-key"), "{text}");
     for (name, is_account) in [("retired", false), (extra, true)] {
         let row = row(snapshot.clone(), name);
         assert_eq!(facts(&row), (InstanceState::Unavailable, None, None));
         assert_eq!(row.label, "retired");
-        assert!(row.driver_fields.is_empty() && row.previews.is_empty());
+        assert_eq!(
+            serde_json::to_value(&row.driver_fields).unwrap(),
+            json!({
+                "plain": { "kind": "plain", "value": { "a": [1] } },
+                "secret": { "kind": "secret", "has_value": true },
+            })
+        );
+        assert!(row.previews.is_empty());
         assert_eq!(row.account.is_some(), is_account);
     }
 }
 
-/// A field from a newer release could also be a secret.
+/// The plain value is only with the fields. A field that's known to be a secret is still
+/// hidden, even if it was saved as a plain value.
 #[test]
-fn an_unknown_field_of_a_known_driver_is_hidden() {
+fn an_unknown_field_of_a_known_driver_is_only_shown_with_the_fields() {
     let row = robot_row(
         |robot| {
-            robot.driver_fields = [("newer".into(), StoredValue::plain(PRIVATE))].into();
+            robot.driver_fields = [
+                ("newer".into(), StoredValue::plain("newer-value")),
+                ("newer_secret".into(), secret("newer-key")),
+                ("token".into(), StoredValue::plain(PRIVATE)),
+            ]
+            .into();
         },
-        ObservedInstance::default(),
+        checked(Err(CheckFailure::Settings)),
     );
-    let text = serde_json::to_string(&row).unwrap();
-    assert!(!text.contains(PRIVATE) && !text.contains("newer"), "{text}");
+    let mut json = json_of(&row);
+    assert_eq!(
+        json["driver_fields"],
+        json!({
+            "newer": { "kind": "plain", "value": "newer-value" },
+            "newer_secret": { "kind": "secret", "has_value": true },
+            "token": { "kind": "secret", "has_value": true },
+        })
+    );
+    json["driver_fields"] = Value::Null;
+    let text = format!("{json} {row:?} {:?}", row.driver_fields);
+    for hidden in ["newer-value", "newer-key", PRIVATE] {
+        assert!(!text.contains(hidden), "{text}");
+    }
 }
 
 #[test]
@@ -560,19 +586,31 @@ fn only_a_current_model_result_is_used() {
     assert_eq!(unchecked.status, ModelsStatus::Unknown);
 }
 
-/// Claude's `default` repeats the app's own default choice, unless it was chosen.
+/// An entry that the profile says means its default repeats the app's own default choice,
+/// unless it was chosen. Only Claude has one, and other agents' lists never change.
 #[test]
-fn the_default_entry_is_hidden_unless_it_was_chosen() {
-    let ids = |model: Option<&str>| -> Vec<String> {
+fn only_a_profiles_default_entry_is_hidden_unless_it_was_chosen() {
+    let ids_on = |host: Host, driver: &str, model: Option<&str>| -> Vec<String> {
+        let mut settings = AgentSettings::new(host.drivers());
+        settings.instances.get_mut(&id(driver)).unwrap().model = model.map(Into::into);
         let mut observed = checked(Ok(evidence("2.0.0")));
         observed.models = Some(models(Ok(listed())));
-        let edit = |robot: &mut AgentInstanceConfig| robot.model = model.map(Into::into);
-        let models = robot_row(edit, observed).models.models;
+        let observed = ready(settings).with_instance(id(driver), observed);
+        let models = row(snapshot(&host, observed), driver).models.models;
         models.into_iter().map(|model| model.id).collect()
     };
-    assert_eq!(ids(None), ["swift", "plain"]);
-    assert_eq!(ids(Some("swift")), ["swift", "plain"]);
-    assert_eq!(ids(Some("default")), ["default", "swift", "plain"]);
+    let ids = |driver: &str, model| ids_on(robot_host(), driver, model);
+    let all = ["default", "swift", "plain"];
+    assert_eq!(ids("claude", None), ["swift", "plain"]);
+    assert_eq!(ids("claude", Some("swift")), ["swift", "plain"]);
+    assert_eq!(ids("claude", Some("default")), all);
+    for driver in ["codex", "robot"] {
+        assert_eq!(ids(driver, None), all, "{driver}");
+        assert_eq!(ids(driver, Some("swift")), all, "{driver}");
+    }
+    // The name comes from the profile.
+    assert_eq!(ids_on(split_host(), "split", None), ["default", "swift"]);
+    assert_eq!(ids_on(split_host(), "split", Some("plain")), all);
 }
 
 #[test]
@@ -605,12 +643,13 @@ fn a_cache_failure_keeps_a_current_list() {
     let models = robot_row(|_| {}, observed).models;
     assert_eq!(models.status, ModelsStatus::Listed);
     assert_eq!(models.error.unwrap().code, ModelErrorCode::CacheUnavailable);
-    assert_eq!(models.models.len(), 2);
+    assert_eq!(models.models.len(), 3);
 }
 
 // Secrets and private text
 
-/// Every input that can hold private text has the marker in it.
+/// Every input that can hold private text has the marker in it, except for values that
+/// editors show, and plain values in fields that this version doesn't know.
 #[test]
 fn private_text_never_leaves() {
     let host = robot_host();
@@ -619,15 +658,13 @@ fn private_text_never_leaves() {
     robot.environment = vec![NamedValue::new("SECRET", secret(PRIVATE))];
     robot.driver_fields = [
         ("token".into(), StoredValue::plain(PRIVATE)),
-        ("newer".into(), StoredValue::plain(PRIVATE)),
+        ("newer".into(), secret(PRIVATE)),
     ]
     .into();
-    let pi = settings.instances.get_mut(&id("pi")).unwrap();
-    pi.driver_fields = [("unknown".into(), StoredValue::plain(json!([PRIVATE])))].into();
     let cursor = settings.instances.get_mut(&id("cursor")).unwrap();
     cursor.driver_fields = [("api_key".into(), secret(PRIVATE))].into();
     let mut gone = AgentInstanceConfig::new("retired");
-    gone.driver_fields = [("any".into(), StoredValue::plain(json!({ "a": PRIVATE })))].into();
+    gone.driver_fields = [("any".into(), secret(PRIVATE))].into();
     settings.instances.insert(id("retired"), gone);
     let private_secret = || NamedValue::new("KEY", secret(PRIVATE));
     for (name, transport) in [

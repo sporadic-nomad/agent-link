@@ -116,7 +116,9 @@ does not share the daemon mutation IPC. Supervisor builds require a C compiler f
   Serde ignores its unknown fields.
 - **A settings UI reads only the types in `config/src/snapshot/`.** Never put a saved type
   in a snapshot. Only `value` and `driver_fields` in `snapshot/build.rs` may turn a saved
-  value into one that's shown, and text from checks must be fixed. `config/tests/contract/`
+  value into one that's shown, and text from checks must be fixed. Plain values in fields
+  that the driver doesn't have are shown, which is the only exception to hiding secrets.
+  Never log a snapshot. `config/tests/contract/`
   matches every variant without a wildcard, and each one needs an example in
   `config/tests/fixtures/contract/`. Update those files only with `UPDATE_CONTRACT=1`,
   check the diff, and change every UI that uses them too. Expected values in the tests

@@ -46,6 +46,7 @@ fn a_three_method_host_profile_has_no_facts_and_accepts_every_input() {
     assert_eq!(host.sign_in_command(), None);
     assert!(host.separation_evidence().is_empty());
     assert!(host.efforts().is_empty());
+    assert_eq!(host.default_model_alias(), None);
     let args = ["--model", "x", "--dangerously-skip-permissions", "mcp"].map(String::from);
     host.check_user_args(&args).unwrap();
     for name in ["HOME", "CLAUDE_CONFIG_DIR", "OPENCODE_PERMISSION"] {
@@ -104,6 +105,16 @@ fn builtins_give_their_default_config_folder_only_if_it_is_known() {
         // Without the variable, there's no other folder to keep apart.
         assert!(folder.is_none() || p.config_dir_env().is_some(), "{id}");
     }
+}
+
+#[test]
+fn only_claude_lists_its_default_model_under_another_name() {
+    for id in ["claude", "codex", "opencode", "cursor", "pi", "antigravity"] {
+        let expected = (id == "claude").then_some("default");
+        assert_eq!(profile(id).default_model_alias(), expected, "{id}");
+    }
+    let copy = profile("claude").leaving_trust_to_user().unwrap();
+    assert_eq!(copy.default_model_alias(), Some("default"));
 }
 
 #[test]

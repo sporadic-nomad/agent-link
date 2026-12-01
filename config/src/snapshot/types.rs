@@ -434,8 +434,9 @@ pub struct InstanceSnapshot {
     pub inherits_credentials: bool,
     /// Its variables, in order. **Plain values are only for their editor.**
     pub environment: Vec<NamedValueSnapshot>,
-    /// The driver's fields that have a value, and every secret one. Ones that this version
-    /// doesn't know are left out, because they could be secrets.
+    /// The fields that have a value, and every secret one that the driver has. **Ones that
+    /// this version doesn't know are shown too, and a plain value there could be a
+    /// secret**, so never log them. They can't be edited.
     pub driver_fields: BTreeMap<String, ValueSnapshot>,
     /// The MCP servers that are off for it.
     pub disabled_mcp_servers: BTreeSet<McpServerId>,
@@ -706,8 +707,9 @@ pub struct ModelsSnapshot {
     pub status: ModelsStatus,
     /// Whether a lookup is queued or running.
     pub checking: bool,
-    /// The agent's models, in its order. The agent's own `default` entry is left out,
-    /// because it repeats `null`, unless the instance already uses it.
+    /// The agent's models, in its order. The entry that only means its default model
+    /// ([`default_model_alias`](agent_link::agent::AgentProfile::default_model_alias)) is
+    /// left out, because it repeats `null`, unless the instance already uses it.
     pub models: Vec<ModelSnapshot>,
     /// Why there's no list, or why a newer one couldn't be saved or read.
     pub error: Option<ModelErrorSnapshot>,

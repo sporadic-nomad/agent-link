@@ -40,7 +40,9 @@
 //!   lookup failures. [`reconcile`] identifies which settings changes affect launches.
 //! - [`SnapshotPublisher`] gives a settings UI everything it shows, as one versioned
 //!   [`AgentSettingsSnapshot`]. [`StatusCoordinator::observe`] reads its settings and checks
-//!   together. Snapshots never have a secret's value, and locked ones have no settings.
+//!   together. They never have the value of a known secret, and locked ones have no
+//!   settings. **A plain value in a field that this version doesn't know is shown, so
+//!   never log a snapshot.**
 //!   [`MutationResponse`] and [`AgentSettingsError`] are the other responses.
 //! - [`account_decision`] decides which CLI versions allow extra accounts. **Use it for
 //!   every later action too**, because a new version can have a known problem. It never

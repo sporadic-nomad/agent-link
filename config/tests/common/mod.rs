@@ -39,6 +39,8 @@ pub struct TestProfile {
     pub accepted_efforts: &'static [&'static str],
     /// The efforts that the profile lists.
     pub listed_efforts: &'static [&'static str],
+    /// The entry in its model list that means its default model.
+    pub default_model_alias: Option<&'static str>,
     /// What the profile records about its tests.
     pub compatibility: &'static [Evidence],
     pub config_dir: Option<&'static str>,
@@ -155,6 +157,10 @@ impl AgentProfile for TestProfile {
 
     fn efforts(&self) -> &'static [&'static str] {
         self.listed_efforts
+    }
+
+    fn default_model_alias(&self) -> Option<&'static str> {
+        self.default_model_alias
     }
 
     fn compatibility(&self) -> Compatibility {

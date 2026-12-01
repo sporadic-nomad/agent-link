@@ -237,12 +237,14 @@ pub enum SettingsMutation {
         /// The field's key.
         key: String,
     },
-    /// Adds an MCP server, or replaces all of it, so any entry that's left out is removed.
+    /// Adds an MCP server, or replaces all of one, so any entry that's left out is removed.
     /// **MCP changes aren't available yet**, so this and the next two always fail with
     /// [`McpUnavailable`](MutationError::McpUnavailable).
     UpsertMcpServer {
-        /// The server. If there isn't one with this ID, it's added.
-        server_id: McpServerId,
+        /// The server to replace, which must exist. Without one, a new server is added, and
+        /// the app creates its random ID. So a save can't replace another new server, or
+        /// bring back a removed one.
+        server_id: Option<McpServerId>,
         /// Its name.
         display_name: String,
         /// Whether any agent can use it.

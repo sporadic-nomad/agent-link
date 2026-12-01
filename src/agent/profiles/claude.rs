@@ -858,6 +858,11 @@ impl AgentProfile for ClaudeProfile {
         Some("CLAUDE_CONFIG_DIR")
     }
 
+    /// Claude Code's model list can have this entry, which points to its own default.
+    fn default_model_alias(&self) -> Option<&'static str> {
+        Some("default")
+    }
+
     fn default_config_dir(&self) -> Option<&'static str> {
         Some(DEFAULT_CONFIG_DIR)
     }

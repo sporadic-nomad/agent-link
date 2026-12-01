@@ -857,7 +857,12 @@
       "inherit_credentials": null,
       "inherits_credentials": true,
       "environment": [],
-      "driver_fields": {},
+      "driver_fields": {
+        "anything": {
+          "kind": "plain",
+          "value": "kept-value"
+        }
+      },
       "disabled_mcp_servers": [],
       "state": "unavailable",
       "checking": false,

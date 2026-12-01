@@ -3,7 +3,7 @@
   "mutation": {
     "display_name": "Files",
     "enabled": true,
-    "server_id": "files",
+    "server_id": null,
     "transport": {
       "headers": [
         {

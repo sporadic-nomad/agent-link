@@ -141,6 +141,7 @@ the other facts are empty.
 | `display_name()`, `homepage()` | The agent's name and home page |
 | `config_dir_env()` | The variable that moves its config folder |
 | `default_config_dir()` | The folder it uses without that variable, as a path in the home folder with `/` between its parts. `None` means that it isn't known |
+| `default_model_alias()` | The entry in its own model list that only means its default model, which is the same as choosing none. Only Claude has one, `default`. **This comes from another app's source. It hasn't been tested live, and the recorded lookup doesn't include it** |
 | `excluded_model_env(inherit_credentials, choice)` | Inherited model defaults to clear for this instance and explicit launch choice. Probes pass no choice. |
 | `managed_launch_env()` | Inherited variables that can override a session or terminal's managed access or launch options |
 | `api_key_env()` | Variables that hold a credential, or name a file that holds one |

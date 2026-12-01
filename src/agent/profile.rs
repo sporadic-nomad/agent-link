@@ -955,6 +955,13 @@ pub trait AgentProfile: Send + Sync {
         None
     }
 
+    /// The entry in the CLI's own model list that only means its default model, such as
+    /// `default`. Choosing no model means the same, so a host can leave this entry out.
+    /// Default: none.
+    fn default_model_alias(&self) -> Option<&'static str> {
+        None
+    }
+
     /// The config folder that the CLI uses if
     /// [`config_dir_env`](Self::config_dir_env) isn't set, as a path in the home folder.
     /// Its parts are separated by `/` on every platform, such as `.agent/config`. `None`

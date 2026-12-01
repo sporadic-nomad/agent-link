@@ -552,7 +552,7 @@ fn mcp_forms() -> Vec<(Value, &'static [&'static str])> {
                 "enabled": true,
                 "transport": { "type": "http", "url": "http://localhost", "headers": [] },
             }),
-            &[],
+            &["server_id"],
         ),
         (
             json!({ "type": "remove_mcp_server", "server_id": "files" }),

@@ -43,6 +43,7 @@ variants!(error_code: ErrorCode {
     ErrorCode::AgentUnavailable => "agent_unavailable",
     ErrorCode::RateLimited => "rate_limited",
     ErrorCode::SecretStoreUnavailable => "secret_store_unavailable",
+    ErrorCode::Internal => "internal",
 });
 
 variants!(mutation_kind: &SettingsMutation {

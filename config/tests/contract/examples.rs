@@ -142,11 +142,13 @@ pub fn robot_host() -> Host {
     host(drivers)
 }
 
-/// Also has `split`, whose terminal refuses a model that its app session accepts.
+/// Also has `split`, whose terminal refuses a model that its app session accepts. Its
+/// default model has its own name.
 pub fn split_host() -> Host {
     let mut drivers = DriverRegistry::builtin_on(PLATFORM);
     let split = TestProfile {
         terminal_refused_model: Some("app-only"),
+        default_model_alias: Some("plain"),
         ..TestProfile::full("split")
     };
     drivers.register(split.driver()).unwrap();
@@ -488,7 +490,7 @@ fn snapshots() -> Vec<(&'static str, AgentSettingsSnapshot)> {
                 |settings| {
                     let mut gone = AgentInstanceConfig::new("retired");
                     gone.driver_fields =
-                        [("anything".into(), StoredValue::plain("never-shown"))].into();
+                        [("anything".into(), StoredValue::plain("kept-value"))].into();
                     settings.instances.insert(id("retired"), gone);
                 },
                 vec![],
@@ -513,9 +515,9 @@ fn mutations() -> Vec<(&'static str, &'static str, Value)> {
             "new_name": null, "secret": secret, "value": value,
         })
     };
-    let server = |transport: Value| {
+    let server = |server_id: Value, transport: Value| {
         json!({
-            "type": "upsert_mcp_server", "server_id": "files", "display_name": "Files",
+            "type": "upsert_mcp_server", "server_id": server_id, "display_name": "Files",
             "enabled": true, "transport": transport,
         })
     };
@@ -615,24 +617,30 @@ fn mutations() -> Vec<(&'static str, &'static str, Value)> {
         (
             "upsert_mcp_server_stdio",
             "upsert_mcp_server",
-            server(json!({
-                "type": "stdio", "executable": "/fixture/bin/files", "args": ["--read-only"],
-                "environment": [{
-                    "name": "FILES_TOKEN", "previous_name": "OLD_TOKEN", "secret": true,
-                    "value": { "op": "keep" },
-                }],
-            })),
+            server(
+                json!("files"),
+                json!({
+                    "type": "stdio", "executable": "/fixture/bin/files", "args": ["--read-only"],
+                    "environment": [{
+                        "name": "FILES_TOKEN", "previous_name": "OLD_TOKEN", "secret": true,
+                        "value": { "op": "keep" },
+                    }],
+                }),
+            ),
         ),
         (
             "upsert_mcp_server_http",
             "upsert_mcp_server",
-            server(json!({
-                "type": "http", "url": "https://files.example/mcp",
-                "headers": [{
-                    "name": "X-Region", "previous_name": null, "secret": false,
-                    "value": { "op": "set", "value": "eu" },
-                }],
-            })),
+            server(
+                Value::Null,
+                json!({
+                    "type": "http", "url": "https://files.example/mcp",
+                    "headers": [{
+                        "name": "X-Region", "previous_name": null, "secret": false,
+                        "value": { "op": "set", "value": "eu" },
+                    }],
+                }),
+            ),
         ),
         (
             "remove_mcp_server",
@@ -662,7 +670,11 @@ fn responses() -> Vec<(&'static str, MutationResponse)> {
     let add = |settings: &mut AgentSettings| {
         settings.instances.insert(id(ACCOUNT), account());
     };
+    // Nothing returns this one until MCP is added.
+    let mut server = response(|_| {}, None, &[]);
+    server.created_mcp_server_id = Some(McpServerId::new("mcp_0123456789abcdef").unwrap());
     vec![
+        ("created_mcp_server", server),
         ("changed", response(|_| {}, None, &[])),
         ("created", response(add, Some(ACCOUNT), &[])),
         (
@@ -709,6 +721,7 @@ fn errors() -> Vec<AgentSettingsError> {
         of(MutationError::AccountBlocked(AccountBlock::TooOld)),
         simple(Code::RateLimited, "too many failed sign-in attempts"),
         of(MutationError::SecretStoreUnavailable),
+        of(MutationError::Repository(RepositoryError::Unavailable)),
     ]
 }
 

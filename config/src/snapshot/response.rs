@@ -6,10 +6,10 @@ use serde::{Deserialize, Serialize};
 
 use super::AgentSettingsSnapshot;
 use crate::check::{InvalidSettings, SettingsPlace};
-use crate::id::InstanceId;
+use crate::id::{InstanceId, McpServerId};
 use crate::mutation::MutationError;
 
-/// The response to a saved change. In JSON, the last two fields are there only if they
+/// The response to a saved change. In JSON, all but the first field are there only if they
 /// have a value. `Debug` hides the folders' paths.
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -19,6 +19,10 @@ pub struct MutationResponse {
     /// The new account.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub created_instance_id: Option<InstanceId>,
+    /// The new MCP server. Its ID is random and never used again. **Nothing sets this until
+    /// MCP is available.**
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_mcp_server_id: Option<McpServerId>,
     /// A removed account's folders, as full paths, starting with the one that it used.
     /// **Show them to the operator, but never log them.**
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -26,7 +30,7 @@ pub struct MutationResponse {
 }
 
 impl MutationResponse {
-    /// Takes the last two from the [`MutationOutcome`](crate::MutationOutcome).
+    /// Takes the account and folders from the [`MutationOutcome`](crate::MutationOutcome).
     pub fn new(
         snapshot: AgentSettingsSnapshot,
         created_instance_id: Option<InstanceId>,
@@ -35,6 +39,7 @@ impl MutationResponse {
         Self {
             snapshot,
             created_instance_id,
+            created_mcp_server_id: None,
             kept_folders,
         }
     }
@@ -45,6 +50,7 @@ impl fmt::Debug for MutationResponse {
         f.debug_struct("MutationResponse")
             .field("snapshot", &self.snapshot)
             .field("created_instance_id", &self.created_instance_id)
+            .field("created_mcp_server_id", &self.created_mcp_server_id)
             .finish_non_exhaustive()
     }
 }
@@ -86,12 +92,17 @@ pub enum ErrorCode {
     SettingsLocked,
     /// The conversation's original setup isn't available.
     ConversationReadOnly,
-    /// The agent can't launch, or its extra accounts can't be created.
+    /// The agent can't launch, or an extra account can't be created. The main account may
+    /// still work then.
     AgentUnavailable,
     /// There were too many failed sign-in attempts.
     RateLimited,
     /// The chosen secret store isn't available.
     SecretStoreUnavailable,
+    /// The app failed before anything was saved, such as its storage. **Never use this if
+    /// a change was saved, or could have been.** That includes when only building the
+    /// response failed.
+    Internal,
 }
 
 impl AgentSettingsError {
@@ -105,10 +116,13 @@ impl AgentSettingsError {
         }
     }
 
-    /// The error for a failed change. **`None` means that the contract has no code for it**:
-    /// the result isn't known, or the app's own storage or random numbers failed. Return
-    /// the host's generic server error then. A UI must treat that as an unknown result,
-    /// so it reloads before it saves anything else.
+    /// The error for a failed change. **If a change's error has a code, nothing was saved.**
+    /// `None` is only for [`UnknownResult`](MutationError::UnknownResult). Return the host's
+    /// generic server error then, without a code. A UI must treat any error without one as
+    /// an unknown result, so it reloads before it saves anything else.
+    ///
+    /// **If a change was saved but its response can't be built, also return that generic
+    /// error.**
     pub fn from_mutation(error: &MutationError) -> Option<Self> {
         use ErrorCode as Code;
         use MutationError as E;
@@ -122,9 +136,8 @@ impl AgentSettingsError {
             E::Locked(_) => (Code::SettingsLocked, None),
             E::SecretStoreUnavailable => (Code::SecretStoreUnavailable, None),
             E::AccountBlocked(_) | E::AccountFolder(_) => (Code::AgentUnavailable, None),
-            E::RandomUnavailable | E::Load(_) | E::Repository(_) | E::UnknownResult => {
-                return None;
-            }
+            E::RandomUnavailable | E::Load(_) | E::Repository(_) => (Code::Internal, None),
+            E::UnknownResult => return None,
         };
         let mut shown = Self::new(code, error.to_string());
         shown.field = place.and_then(|place| match place {

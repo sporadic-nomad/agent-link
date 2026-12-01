@@ -99,7 +99,8 @@ pub struct EpochUnavailable;
 /// Builds snapshots and gives them versions. **Use one for each service, and publish every
 /// snapshot with it**, including the ones in responses to changes.
 ///
-/// The last snapshot stays in memory, but it never has a secret's value.
+/// The last snapshot stays in memory. It never has the value of a known secret, but plain
+/// values in fields that this version doesn't know could be secrets.
 pub struct SnapshotPublisher {
     epoch: String,
     last: Mutex<Option<AgentSettingsSnapshot>>,

@@ -16,6 +16,13 @@
     "checking": false,
     "models": [
       {
+        "id": "default",
+        "label": "Default",
+        "efforts": null,
+        "default_effort": null,
+        "is_default": true
+      },
+      {
         "id": "swift",
         "label": "Swift",
         "efforts": [
