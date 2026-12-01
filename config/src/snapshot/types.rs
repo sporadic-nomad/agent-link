@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::id::{InstanceId, McpServerId, RoleId};
-use crate::instance::SecretBackendKind;
+use crate::instance::{ModelChoice, SecretBackendKind};
 
 /// `Debug` for types that can hold private text. It shows only the type's name.
 macro_rules! private_debug {
@@ -420,10 +420,8 @@ pub struct InstanceSnapshot {
     pub program: Option<String>,
     /// Its config folder, as it's saved.
     pub config_dir: Option<String>,
-    /// Its model. `null` means the agent's default.
-    pub model: Option<String>,
-    /// The model's options.
-    pub model_options: BTreeMap<String, String>,
+    /// Its model and effort. `null` means the agent's default for both.
+    pub model_choice: Option<ModelChoice>,
     /// More models to offer.
     pub custom_models: Vec<String>,
     /// Its extra arguments, **only for their editor**. They can be private.
@@ -674,26 +672,17 @@ pub struct ChipSnapshot {
     pub remove: ChipRemovalSnapshot,
 }
 
-/// Exactly a [`SettingsMutation`](crate::SettingsMutation) in JSON. These two can't hold a
-/// secret, so they can be written.
+/// Exactly a [`SettingsMutation`](crate::SettingsMutation) in JSON. This one can't hold a
+/// secret, so it can be written.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ChipRemovalSnapshot {
-    /// Clears the model and its options.
-    SetInstanceModel {
+    /// Clears the choice, or only its effort. Either way, it's a whole choice.
+    SetInstanceModelChoice {
         /// The instance.
         instance_id: InstanceId,
-        /// Always `null`.
-        value: (),
-    },
-    /// Clears one of the model's options.
-    SetInstanceModelOption {
-        /// The instance.
-        instance_id: InstanceId,
-        /// The option.
-        option: String,
-        /// Always `null`.
-        value: (),
+        /// `null`, or the same model with no effort.
+        value: Option<ModelChoice>,
     },
 }
 

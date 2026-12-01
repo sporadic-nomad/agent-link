@@ -26,8 +26,8 @@ use agent_link_config::{
     RoleDescriptor, RoleId, SecretBackendConfig, SelectOption, SettingsMutation, SettingsPlace,
     SettingsProblem, SettingsStore, ValueChange,
 };
-use common::TestProfile;
 use common::repository::{Fault, MemoryRepository};
+use common::{TestProfile, wrong_choices};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
@@ -500,13 +500,9 @@ fn forms() -> Vec<(Value, &'static [&'static str])> {
         value("set_instance_config_dir", json!("~/folder")),
         value("set_instance_extra_args", json!("--flag")),
         value("set_instance_credential_inheritance", json!(true)),
-        value("set_instance_model", json!("model")),
-        (
-            json!({
-                "type": "set_instance_model_option", "instance_id": "robot",
-                "option": "effort", "value": "deep",
-            }),
-            &["value"],
+        value(
+            "set_instance_model_choice",
+            json!({ "model": "model", "effort": "deep" }),
         ),
         (
             json!({ "type": "add_custom_model", "instance_id": "robot", "model": "mine" }),
@@ -588,7 +584,7 @@ fn is_valid(mutation: &Value) -> bool {
 #[test]
 fn every_change_has_one_exact_form() {
     let forms = forms();
-    assert_eq!(forms.len(), 19);
+    assert_eq!(forms.len(), 18);
     for (form, optional) in forms.into_iter().chain(mcp_forms()) {
         assert!(is_valid(&form), "{form}");
         for key in form.as_object().unwrap().keys() {
@@ -630,6 +626,25 @@ fn every_change_has_one_exact_form() {
         mutation["type"] = json!(kind);
         assert!(!is_valid(&mutation), "{mutation}");
     }
+}
+
+#[test]
+fn a_choice_in_a_change_always_has_a_model_and_an_effort_or_null() {
+    let set = |kind: &str, value: Value| json!({ "type": format!("set_instance_{kind}"), "instance_id": "robot", "value": value });
+    for effort in [json!(null), json!("deep")] {
+        let choice = json!({ "model": "model", "effort": effort });
+        assert!(is_valid(&set("model_choice", choice.clone())), "{choice}");
+        // There's no other way to set only one of them.
+        assert!(!is_valid(&set("model", choice)));
+    }
+    for choice in wrong_choices() {
+        let mutation = set("model_choice", choice);
+        assert!(!is_valid(&mutation), "{mutation}");
+    }
+    assert!(!is_valid(&set("model", json!("model"))));
+    let mut option = set("model_option", json!("deep"));
+    option["option"] = json!("effort");
+    assert!(!is_valid(&option));
 }
 
 #[test]
@@ -734,7 +749,15 @@ fn requests_and_their_errors_never_show_values() {
         for (key, value) in form.as_object_mut().unwrap() {
             match value {
                 Value::String(text) if is_free_text(key) => *text = PRIVATE.into(),
-                Value::Object(value) => value["value"] = json!(PRIVATE),
+                Value::Object(value) if value.contains_key("op") => {
+                    value["value"] = json!(PRIVATE);
+                }
+                // A model choice.
+                Value::Object(choice) => {
+                    for text in choice.values_mut() {
+                        *text = json!(PRIVATE);
+                    }
+                }
                 _ => {}
             }
         }
@@ -919,7 +942,8 @@ fn locked_settings_are_never_changed() {
     for (json, reason) in [
         ("not JSON", LockReason::InvalidJson),
         (r#"{ "schema_version": 1 }"#, LockReason::Invalid),
-        (r#"{ "schema_version": 2 }"#, LockReason::NewerSchema),
+        (r#"{ "schema_version": 2 }"#, LockReason::Invalid),
+        (r#"{ "schema_version": 3 }"#, LockReason::NewerSchema),
     ] {
         let engine = Engine::without_accounts();
         engine.repository.put(7, json);

@@ -114,6 +114,12 @@ impl Fixture {
                 )),
             )
             .unwrap();
+        let split = TestProfile {
+            terminal_refused_effort: Some("deep"),
+            listed_efforts: &["deep", "brisk"],
+            ..TestProfile::full("split_effort")
+        };
+        registry.register(split.driver()).unwrap();
         for (name, allows_args) in [("rpc_only", true), ("no_args", false)] {
             let profile = TestProfile {
                 rpc: true,
@@ -180,11 +186,7 @@ impl Fixture {
             &self.settings,
             target,
             transport,
-            LaunchOverrides {
-                saved,
-                once,
-                ..Default::default()
-            },
+            LaunchOverrides { saved, once },
             &self.status,
         )
     }
@@ -201,106 +203,168 @@ impl Fixture {
         self.settings.instances.insert(id(s), instance);
     }
 }
-fn patch(model: Option<&str>, effort: Option<&str>) -> LaunchPatch {
+fn choice(model: &str, effort: Option<&str>) -> Option<ModelChoice> {
+    Some(ModelChoice {
+        model: model.into(),
+        effort: effort.map(Into::into),
+    })
+}
+fn patch(model: &str, effort: Option<&str>) -> LaunchPatch {
     LaunchPatch {
-        model: model.map(|s| Some(s.into())),
-        effort: effort.map(|s| Some(s.into())),
+        model_choice: Some(choice(model, effort)),
         ..Default::default()
     }
 }
+fn chosen(launch: &ResolvedLaunch) -> (Option<&str>, Option<&str>) {
+    let record = launch.record();
+    (record.model.as_deref(), record.effort.as_deref())
+}
 
 #[test]
-fn effort_provenance_and_exact_one_time_resets() {
+fn the_last_choice_wins_with_its_own_effort() {
     let mut f = Fixture::new();
-    let i = f.edit("robot");
-    i.model = Some("base".into());
-    i.model_options.insert("effort".into(), "deep".into());
+    f.edit("robot").model_choice = choice("base", Some("deep"));
+    // Even a model that's known to support an earlier effort never gets it.
+    let every: BTreeMap<_, _> = ["base", "one", "two"]
+        .map(|model| (model.to_owned(), vec!["brisk".into(), "deep".into()]))
+        .into();
+    let none = LaunchPatch::default;
+    let reset = || LaunchPatch {
+        model_choice: Some(None),
+        ..none()
+    };
+    for known in [every, BTreeMap::new()] {
+        f.status.entry(id("robot")).or_default().model_efforts = known;
+        for (saved, once, expected) in [
+            (vec![], None, ("base", Some("deep"))),
+            (vec![none()], Some(none()), ("base", Some("deep"))),
+            (vec![patch("one", None)], None, ("one", None)),
+            (vec![patch("base", None)], None, ("base", None)),
+            (
+                vec![patch("one", Some("brisk"))],
+                Some(none()),
+                ("one", Some("brisk")),
+            ),
+            (
+                vec![patch("one", Some("brisk")), patch("two", None)],
+                None,
+                ("two", None),
+            ),
+            (
+                vec![patch("one", Some("brisk")), patch("one", None)],
+                None,
+                ("one", None),
+            ),
+            (
+                vec![patch("one", None), patch("two", Some("brisk"))],
+                None,
+                ("two", Some("brisk")),
+            ),
+            (
+                vec![patch("one", Some("brisk"))],
+                Some(patch("two", None)),
+                ("two", None),
+            ),
+            (
+                vec![patch("one", Some("brisk"))],
+                Some(patch("one", Some("deep"))),
+                ("one", Some("deep")),
+            ),
+            // Only a one-time null goes back to the instance's own choice.
+            (
+                vec![patch("one", Some("brisk")), reset()],
+                None,
+                ("one", Some("brisk")),
+            ),
+            (vec![reset()], None, ("base", Some("deep"))),
+            (
+                vec![patch("one", Some("brisk")), patch("two", None)],
+                Some(reset()),
+                ("base", Some("deep")),
+            ),
+        ] {
+            let r = f
+                .get(direct("robot"), AppSession, &saved, once.as_ref())
+                .unwrap();
+            assert_eq!(chosen(&r), (Some(expected.0), expected.1));
+        }
+    }
+    // Without its own choice, going back uses the agent's default.
+    f.edit("robot").model_choice = None;
+    let r = f
+        .get(
+            direct("robot"),
+            AppSession,
+            &[patch("one", Some("brisk"))],
+            Some(&reset()),
+        )
+        .unwrap();
+    assert_eq!(chosen(&r), (None, None));
+}
+
+#[test]
+fn an_unsupported_effort_stops_the_launch_and_is_never_changed() {
+    let mut f = Fixture::new();
+    f.edit("robot").model_choice = choice("base", Some("deep"));
     f.status.entry(id("robot")).or_default().model_efforts = BTreeMap::from([
-        ("verified".into(), vec!["deep".into()]),
         ("limited".into(), vec!["brisk".into()]),
+        ("none".into(), vec![]),
     ]);
-    let reset_model = LaunchPatch {
-        model: Some(None),
-        ..Default::default()
-    };
-    let reset_effort = LaunchPatch {
-        effort: Some(None),
-        ..Default::default()
-    };
-    for (saved, once, model, effort) in [
-        (vec![], None, "base", Some("deep")),
-        (
-            vec![patch(Some("verified"), None)],
-            None,
-            "verified",
-            Some("deep"),
-        ),
-        (vec![patch(Some("unknown"), None)], None, "unknown", None),
-        (vec![patch(Some("limited"), None)], None, "limited", None),
-        (
-            vec![patch(Some("unknown"), Some("brisk"))],
-            None,
-            "unknown",
-            Some("brisk"),
-        ),
-        (
-            vec![patch(None, Some("brisk")), patch(Some("limited"), None)],
-            None,
-            "limited",
-            Some("brisk"),
-        ),
-        (
-            vec![patch(Some("unknown"), None), patch(None, Some("deep"))],
-            None,
-            "unknown",
-            Some("deep"),
-        ),
-        (
-            vec![patch(Some("verified"), None), reset_model.clone()],
-            None,
-            "verified",
-            Some("deep"),
-        ),
-        (
-            vec![patch(Some("verified"), None)],
-            Some(reset_model),
-            "base",
-            Some("deep"),
-        ),
-        (
-            vec![patch(Some("verified"), Some("deep"))],
-            Some(reset_effort),
-            "verified",
-            Some("deep"),
-        ),
+    for (model, effort, works) in [
+        ("limited", Some("brisk"), true),
+        ("limited", Some("deep"), false),
+        ("none", Some("brisk"), false),
+        ("none", None, true),
+        // Nothing is known about this one, so launches decide.
+        ("unknown", Some("deep"), true),
+        ("unknown", Some("invalid"), false),
     ] {
-        let r = f
-            .get(direct("robot"), AppSession, &saved, once.as_ref())
-            .unwrap();
-        assert_eq!(
-            (r.record().model.as_deref(), r.record().effort.as_deref()),
-            (Some(model), effort)
-        );
+        let layer = patch(model, effort);
+        let earlier = patch("earlier", Some("brisk"));
+        for (saved, once) in [
+            (vec![layer.clone()], None),
+            (vec![earlier.clone(), layer.clone()], None),
+            (vec![earlier], Some(&layer)),
+        ] {
+            let result = f.get(direct("robot"), AppSession, &saved, once);
+            if works {
+                assert_eq!(chosen(&result.unwrap()), (Some(model), effort));
+            } else {
+                assert_eq!(result.unwrap_err(), ResolveError::UnsupportedEffort);
+            }
+        }
+        // An instance's own choice follows the same rule.
+        let mut own = Fixture::new();
+        own.status.clone_from(&f.status);
+        own.edit("robot").model_choice = choice(model, effort);
+        let result = own.get(direct("robot"), AppSession, &[], None);
+        assert_eq!(result.is_ok(), works, "{model} {effort:?}");
     }
-    for saved in [
-        vec![patch(Some("limited"), Some("deep"))],
-        vec![patch(Some("limited"), None), patch(None, Some("deep"))],
-        vec![patch(Some("unknown"), Some("invalid"))],
-    ] {
-        assert!(matches!(
-            f.get(direct("robot"), AppSession, &saved, None),
-            Err(ResolveError::UnsupportedEffort)
-        ));
-    }
+    // Only the choice that's used is checked.
+    let bad = patch("limited", Some("deep"));
+    let r = f
+        .get(
+            direct("robot"),
+            AppSession,
+            &[bad.clone(), patch("limited", Some("brisk"))],
+            None,
+        )
+        .unwrap();
+    assert_eq!(chosen(&r), (Some("limited"), Some("brisk")));
+    f.edit("robot").model_choice = choice("limited", Some("deep"));
+    let r = f
+        .get(direct("robot"), AppSession, &[patch("none", None)], None)
+        .unwrap();
+    assert_eq!(chosen(&r), (Some("none"), None));
 }
 
 #[test]
 fn changing_saved_selection_clears_earlier_fields_even_when_role_uses_same_id() {
     let mut f = Fixture::new();
-    f.edit("robot").model = Some("base".into());
+    f.edit("robot").model_choice = choice("base", None);
     let saved = LaunchPatch {
         mcp_servers: Some(Some(vec![McpServerId::new("missing").unwrap()])),
-        ..patch(Some("previous"), Some("deep"))
+        ..patch("previous", Some("deep"))
     };
     let explicit = LaunchPatch {
         instance_id: Some(Some(id("robot"))),
@@ -317,17 +381,13 @@ fn changing_saved_selection_clears_earlier_fields_even_when_role_uses_same_id() 
         (
             vec![saved.clone()],
             Some(LaunchPatch {
-                model: Some(Some("new".into())),
-                ..explicit.clone()
+                instance_id: explicit.instance_id.clone(),
+                ..patch("new", None)
             }),
             "new",
         ),
         (
-            vec![
-                explicit.clone(),
-                patch(Some("previous"), None),
-                explicit.clone(),
-            ],
+            vec![explicit.clone(), patch("previous", None), explicit.clone()],
             None,
             "previous",
         ),
@@ -421,7 +481,7 @@ fn selection_and_transport_errors_never_substitute_a_different_instance() {
         )
         .is_err()
     );
-    f.edit("opencode").model = Some("private-marker".into());
+    f.edit("opencode").model_choice = choice("private-marker", None);
     assert!(f.get(direct("opencode"), Terminal, &[], None).is_err());
     f.status.entry(id("robot")).or_default().installed = Some(false);
     assert!(f.get(direct("robot"), AppSession, &[], None).is_err());
@@ -539,21 +599,17 @@ fn quoted_words_records_previews_and_chips_are_independent_of_secret_storage() {
         .insert("auto_compact_window".into(), StoredValue::plain("100000"));
     f.status.entry(id("claude")).or_default().cli_version = Some("1.2.3".into());
     for transport in [AppSession, Terminal] {
-        for (model, effort, kinds) in [
+        for (model, effort, left) in [
             (None, None, vec![]),
-            (Some("sample"), None, vec!["set_instance_model"]),
+            (Some("sample"), None, vec![None]),
+            // Removing the effort keeps its model.
             (
                 Some("sample"),
                 Some("high"),
-                vec!["set_instance_model", "set_instance_model_option"],
+                vec![None, choice("sample", None)],
             ),
         ] {
-            let i = f.edit("claude");
-            i.model = model.map(String::from);
-            i.model_options = effort
-                .map(|e| ("effort".into(), e.into()))
-                .into_iter()
-                .collect();
+            f.edit("claude").model_choice = model.and_then(|model| choice(model, effort));
             let repo = MemoryRepository::with_row(3, serde_json::to_string(&f.settings).unwrap());
             let secrets = Arc::new(NeverSecrets::default());
             let store = SettingsStore::new(f.host.clone(), repo)
@@ -586,14 +642,14 @@ fn quoted_words_records_previews_and_chips_are_independent_of_secret_storage() {
             for hidden in [PRIVATE, "--add-dir", "secret_ref"] {
                 assert!(!shown.contains(hidden));
             }
-            assert_eq!(preview.chips.len(), kinds.len());
-            for (chip, kind) in preview.chips.iter().zip(kinds) {
+            assert_eq!(preview.chips.len(), left.len());
+            for (chip, left) in preview.chips.iter().zip(left) {
                 assert!(!chip.text.is_empty() && !chip.tooltip.is_empty());
                 let mutation = json!(&chip.remove);
-                let mut expected = json!({"type":kind,"instance_id":"claude","value":null});
-                if kind == "set_instance_model_option" {
-                    expected["option"] = json!("effort");
-                }
+                let value = left
+                    .as_ref()
+                    .map(|it| json!({"model":it.model,"effort":null}));
+                let expected = json!({"type":"set_instance_model_choice","instance_id":"claude","value":value});
                 assert_eq!(mutation, expected);
                 let request =
                     MutationRequest::from_json(json!({"expected_revision":3,"mutation":mutation}))
@@ -608,8 +664,7 @@ fn quoted_words_records_previews_and_chips_are_independent_of_secret_storage() {
                     )
                     .unwrap();
                 let changed = &outcome.settings.instances[&id("claude")];
-                assert!(changed.model_options.is_empty());
-                assert_eq!(changed.model.is_none(), kind == "set_instance_model");
+                assert_eq!(changed.model_choice, left);
             }
         }
     }
@@ -720,7 +775,7 @@ fn keys_cover_effective_inputs_are_unambiguous_and_ignore_appearance_and_order()
                 .push(NamedValue::new("OTHER", StoredValue::plain("first"))),
             "args" => i.extra_args = Some("--extra".into()),
             "program" => i.program = Some("other".into()),
-            "model_provider" => i.model = Some("vendor/new".into()),
+            "model_provider" => i.model_choice = choice("vendor/new", None),
             "field_arg" => {
                 i.driver_fields
                     .insert("detail".into(), StoredValue::plain("abc"));
@@ -740,15 +795,13 @@ fn keys_cover_effective_inputs_are_unambiguous_and_ignore_appearance_and_order()
             "{change}"
         );
     }
-    f.edit("robot").model = Some("vendor/a".into());
+    f.edit("robot").model_choice = choice("vendor/a", None);
     let model = f.keys("robot");
-    f.edit("robot").model = Some("vendor-b/a".into());
+    f.edit("robot").model_choice = choice("vendor-b/a", None);
     let provider = f.keys("robot");
     assert_eq!(model.0, provider.0);
     assert_ne!(model.1, provider.1);
-    f.edit("robot")
-        .model_options
-        .insert("effort".into(), "brisk".into());
+    f.edit("robot").model_choice = choice("vendor-b/a", Some("brisk"));
     let effort = f.keys("robot");
     assert_eq!(provider.0, effort.0);
     assert_ne!(provider.1, effort.1);
@@ -783,15 +836,12 @@ fn profiles_check_actual_transport_arguments_and_real_field_values() {
 #[test]
 fn layers_switch_to_the_new_instances_defaults_and_status() {
     let mut f = Fixture::new();
-    f.edit("robot").model = Some("old-model".into());
-    f.edit("claude").model = Some("new-model".into());
-    f.edit("claude")
-        .model_options
-        .insert("effort".into(), "high".into());
+    f.edit("robot").model_choice = choice("old-model", None);
+    f.edit("claude").model_choice = choice("new-model", Some("high"));
     for (instance, version) in [("robot", "2.0"), ("claude", "1.2.3")] {
         f.status.entry(id(instance)).or_default().cli_version = Some(version.into());
     }
-    let previous = patch(Some("earlier"), Some("deep"));
+    let previous = patch("earlier", Some("deep"));
     let choose = LaunchPatch {
         instance_id: Some(Some(id("claude"))),
         ..Default::default()
@@ -816,7 +866,7 @@ fn layers_switch_to_the_new_instances_defaults_and_status() {
     );
     let explicit = LaunchPatch {
         instance_id: choose.instance_id,
-        ..patch(Some("mine"), Some("low"))
+        ..patch("mine", Some("low"))
     };
     let selected = f
         .get(
@@ -880,61 +930,29 @@ fn resolved_environment_folder_and_keys_use_effective_account_defaults() {
 }
 
 #[test]
-fn a_dropped_effort_stays_cleared_until_a_later_layer_sets_or_resets_it() {
+fn chips_are_only_for_the_instances_own_choice() {
     let mut f = Fixture::new();
-    f.edit("robot").model = Some("base".into());
-    f.edit("robot")
-        .model_options
-        .insert("effort".into(), "deep".into());
-    f.status
-        .entry(id("robot"))
-        .or_default()
-        .model_efforts
-        .insert("supports".into(), vec!["deep".into()]);
-    let saved = [patch(Some("unknown"), None), patch(Some("supports"), None)];
-    let result = f.get(direct("robot"), AppSession, &saved, None).unwrap();
-    assert_eq!(result.record().effort, None);
-    // Explicitly choosing the first model again is another model change. Its
-    // previously configured effort is not proof in the saved model catalogue.
-    let back = [patch(Some("supports"), None), patch(Some("base"), None)];
-    assert!(
-        f.get(direct("robot"), AppSession, &back, None)
-            .unwrap()
-            .record()
-            .effort
-            .is_none()
-    );
-    let reset = LaunchPatch {
-        effort: Some(None),
-        ..Default::default()
-    };
-    let result = f
-        .get(direct("robot"), AppSession, &saved, Some(&reset))
-        .unwrap();
-    assert_eq!(result.record().effort.as_deref(), Some("deep"));
-}
-
-#[test]
-fn chips_only_offer_mutations_that_remove_the_displayed_setting() {
-    let mut f = Fixture::new();
-    f.edit("robot").model = Some("base".into());
-    f.edit("robot")
-        .model_options
-        .insert("effort".into(), "deep".into());
-    for (layer, types) in [
-        (patch(Some("chosen"), Some("brisk")), vec![]),
-        (patch(None, Some("brisk")), vec!["set_instance_model"]),
+    f.edit("robot").model_choice = choice("base", Some("deep"));
+    for (saved, once, chips) in [
+        (vec![], None, 2),
+        (vec![LaunchPatch::default()], None, 2),
+        (vec![patch("chosen", Some("brisk"))], None, 0),
+        (vec![patch("base", None)], None, 0),
         // An explicitly pinned value survives clearing the identical instance setting.
-        (patch(Some("base"), Some("deep")), vec![]),
+        (vec![patch("base", Some("deep"))], None, 0),
+        (
+            vec![patch("chosen", Some("brisk"))],
+            Some(LaunchPatch {
+                model_choice: Some(None),
+                ..Default::default()
+            }),
+            2,
+        ),
     ] {
-        let r = f.get(direct("robot"), AppSession, &[layer], None).unwrap();
-        let found: Vec<_> = r
-            .preview()
-            .chips
-            .iter()
-            .map(|chip| json!(&chip.remove)["type"].clone())
-            .collect();
-        assert_eq!(found, types);
+        let r = f
+            .get(direct("robot"), AppSession, &saved, once.as_ref())
+            .unwrap();
+        assert_eq!(r.preview().chips.len(), chips);
     }
 }
 
@@ -1008,58 +1026,10 @@ fn literal_hash_survives_an_edit_and_both_launch_transports() {
 }
 
 #[test]
-fn merged_patch_keeps_inherited_effort_only_with_evidence_for_the_final_model() {
-    let mut f = Fixture::new();
-    f.edit("robot").model = Some("base".into());
-    f.status.entry(id("robot")).or_default().model_efforts = BTreeMap::from([
-        ("verified".into(), vec!["deep".into()]),
-        ("limited".into(), vec!["brisk".into()]),
-    ]);
-    for (model, expected) in [
-        (Some("verified"), Some("deep")),
-        (Some("limited"), None),
-        (Some("unknown"), None),
-        (None, None),
-    ] {
-        let merged = LaunchPatch {
-            model: Some(model.map(String::from)),
-            ..patch(None, Some("deep"))
-        };
-        let r = resolve(
-            &f.host,
-            &f.settings,
-            direct("robot"),
-            AppSession,
-            LaunchOverrides {
-                once: Some(&merged),
-                effort_inherited: true,
-                ..Default::default()
-            },
-            &f.status,
-        )
-        .unwrap();
-        assert_eq!(r.record().model.as_deref(), model.or(Some("base")));
-        assert_eq!(r.record().effort.as_deref(), expected);
-        let original = [patch(Some("earlier"), Some("deep"))];
-        let last = LaunchPatch {
-            model: merged.model.clone(),
-            ..Default::default()
-        };
-        let layered = f
-            .get(direct("robot"), AppSession, &original, Some(&last))
-            .unwrap();
-        assert_eq!(r.launch_key(), layered.launch_key());
-    }
-}
-
-#[test]
 fn pinned_follow_ups_replay_original_selections_after_role_reassignment() {
     for reset in [false, true] {
         let mut f = Fixture::new();
-        f.edit("robot").model = Some("base".into());
-        f.edit("robot")
-            .model_options
-            .insert("effort".into(), "brisk".into());
+        f.edit("robot").model_choice = choice("base", Some("brisk"));
         let target = LaunchTarget::Role(role());
         let explicit = LaunchPatch {
             instance_id: Some(Some(id("robot"))),
@@ -1072,15 +1042,14 @@ fn pinned_follow_ups_replay_original_selections_after_role_reassignment() {
         let saved = if reset {
             vec![LaunchPatch {
                 instance_id: explicit.instance_id,
-                ..patch(Some("other"), Some("deep"))
+                ..patch("other", Some("deep"))
             }]
         } else {
-            vec![patch(Some("other"), Some("deep")), explicit]
+            vec![patch("other", Some("deep")), explicit]
         };
         let changes = LaunchOverrides {
             saved: &saved,
             once: reset.then_some(&back),
-            ..Default::default()
         };
         let first = resolve(
             &f.host,
@@ -1173,8 +1142,7 @@ fn combined_field_and_operator_args_obey_the_profile_on_both_transports() {
 fn transport_specific_instance_defaults_apply_only_where_supported() {
     let mut f = Fixture::new();
     let i = f.edit("asymmetric");
-    i.model = Some("chosen".into());
-    i.model_options.insert("effort".into(), "deep".into());
+    i.model_choice = choice("chosen", Some("deep"));
     i.driver_fields
         .insert("local".into(), StoredValue::plain(true));
     let terminal = f.get(direct("asymmetric"), Terminal, &[], None).unwrap();
@@ -1187,8 +1155,11 @@ fn transport_specific_instance_defaults_apply_only_where_supported() {
     assert!(app.field_args().is_empty());
     assert!(app.preview().chips.is_empty());
     for (layer, error) in [
-        (patch(Some("chosen"), None), ResolveError::UnsupportedModel),
-        (patch(None, Some("deep")), ResolveError::UnsupportedEffort),
+        (patch("chosen", None), ResolveError::UnsupportedModel),
+        (
+            patch("chosen", Some("deep")),
+            ResolveError::UnsupportedEffort,
+        ),
     ] {
         assert_eq!(
             f.get(direct("asymmetric"), AppSession, &[layer], None)
@@ -1196,9 +1167,7 @@ fn transport_specific_instance_defaults_apply_only_where_supported() {
             error
         );
     }
-    f.edit("asymmetric")
-        .model_options
-        .insert("effort".into(), "unavailable".into());
+    f.edit("asymmetric").model_choice = choice("chosen", Some("unavailable"));
     for transport in [AppSession, Terminal] {
         assert_eq!(
             f.get(direct("asymmetric"), transport, &[], None)
@@ -1209,17 +1178,46 @@ fn transport_specific_instance_defaults_apply_only_where_supported() {
 }
 
 #[test]
-fn null_saved_selection_effort_and_servers_inherit() {
+fn only_an_instances_own_choice_can_leave_out_another_transports_effort() {
+    let mut f = Fixture::new();
+    f.edit("split_effort").model_choice = choice("base", Some("deep"));
+    let get = |f: &Fixture, transport, saved: &[LaunchPatch]| {
+        let launch = f.get(direct("split_effort"), transport, saved, None)?;
+        let (model, effort) = chosen(&launch);
+        let choice = (model.map(String::from), effort.map(String::from));
+        Ok::<_, ResolveError>((choice, launch.preview().chips.len()))
+    };
+    let pair = |effort: Option<&str>| (Some("base".to_owned()), effort.map(String::from));
+    assert_eq!(get(&f, AppSession, &[]), Ok((pair(Some("deep")), 2)));
+    // There's nothing to remove from this launch except the model.
+    assert_eq!(get(&f, Terminal, &[]), Ok((pair(None), 1)));
+    // Even the same choice has to work as a whole in a layer.
+    let layer = [patch("base", Some("deep"))];
+    assert_eq!(get(&f, AppSession, &layer), Ok((pair(Some("deep")), 0)));
+    let error = Err(ResolveError::UnsupportedEffort);
+    assert_eq!(get(&f, Terminal, &layer), error);
+
+    // If the model is known not to support it, it's wrong wherever it would be used.
+    let status = f.status.entry(id("split_effort")).or_default();
+    status.model_efforts = BTreeMap::from([("base".into(), vec!["brisk".into()])]);
+    assert_eq!(get(&f, AppSession, &[]), error);
+    f.edit("split_effort").model_choice = choice("base", Some("brisk"));
+    for transport in [AppSession, Terminal] {
+        assert_eq!(get(&f, transport, &[]), Ok((pair(Some("brisk")), 2)));
+    }
+}
+
+#[test]
+fn null_saved_selection_choice_and_servers_inherit() {
     let f = Fixture::new();
     let mut chosen = LaunchPatch {
         instance_id: Some(Some(id("robot"))),
         mcp_servers: Some(Some(vec![])),
-        ..patch(Some("chosen"), Some("deep"))
+        ..patch("chosen", Some("deep"))
     };
     let nulls = LaunchPatch {
         instance_id: Some(None),
-        model: Some(None),
-        effort: Some(None),
+        model_choice: Some(None),
         mcp_servers: Some(None),
     };
     let r = f
@@ -1261,37 +1259,6 @@ fn edit_extra(
         assert_eq!(repo.row(), before);
     }
     outcome
-}
-
-#[test]
-fn resetting_to_instance_model_restores_its_own_effort() {
-    let mut f = Fixture::new();
-    let i = f.edit("robot");
-    i.model = Some("base".into());
-    i.model_options.insert("effort".into(), "deep".into());
-    let reset = LaunchPatch {
-        model: Some(None),
-        ..Default::default()
-    };
-    let saved = [patch(Some("unknown"), None)];
-    let base = f.launch("robot");
-    for (earlier, inherited) in [(saved.as_slice(), false), (&[][..], true)] {
-        let r = resolve(
-            &f.host,
-            &f.settings,
-            direct("robot"),
-            AppSession,
-            LaunchOverrides {
-                saved: earlier,
-                once: Some(&reset),
-                effort_inherited: inherited,
-            },
-            &f.status,
-        )
-        .unwrap();
-        assert_eq!(r.record(), base.record());
-        assert_eq!(r.launch_key(), base.launch_key());
-    }
 }
 
 #[test]

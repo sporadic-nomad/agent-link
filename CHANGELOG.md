@@ -8,6 +8,14 @@ format. Versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### Added
 
+- `agent-link-config::ModelChoice` is a model and its effort, which are always chosen,
+  saved and replaced together. `effort` can be `null`, which means the model's own
+  default, but it can't be missing. Instances, snapshots and launch overrides have one
+  `model_choice`, and `set_instance_model_choice` changes it. The last choice wins as a
+  whole, and an unsupported effort stops the launch. Version 1 of the saved settings
+  kept them separately, and is upgraded to version 2 with every model and effort
+  unchanged. [Launch resolution](docs/workspace-crates.md#launch-resolution)
+
 - `agent-link-config::SnapshotPublisher` builds the JSON snapshot that a settings UI shows,
   and gives it a version that changes only when its content does. The new
   `StatusCoordinator::observe` reads the settings and their checks at the same revision.
@@ -52,7 +60,7 @@ format. Versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 - `agent-link-config::resolve` resolves layered launch settings, account decisions and
   conversation bindings without accessing a CLI or a secret store. Extra-argument edits
   and launches share quoting and conflict checks. `resolve_pinned` replays the original
-  selections on follow-up turns. Premerged overrides can carry effort provenance. Registered profiles can report a
+  selections on follow-up turns. Registered profiles can report a
   displayable conflict using `Error::ManagedArgument`.
   [Launch resolution](docs/workspace-crates.md#launch-resolution)
 

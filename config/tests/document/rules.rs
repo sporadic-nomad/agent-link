@@ -3,7 +3,7 @@
 use agent_link::agent::DirectLaunchBuilder;
 use agent_link_config::{
     MAX_ENVIRONMENT, MAX_MCP_SERVERS, MAX_VALUE_BYTES, MAX_VALUE_DEPTH, McpServerConfig,
-    McpServerId, McpTransport,
+    McpServerId, McpTransport, ModelChoice,
 };
 
 use super::*;
@@ -194,9 +194,20 @@ type SetText = fn(&mut AgentInstanceConfig, Option<String>);
 
 #[test]
 fn text_fields_are_missing_or_have_text_within_the_limit() {
-    let fields: [(&str, SetText); 4] = [
+    let fields: [(&str, SetText); 5] = [
         ("display_name", |it, text| it.display_name = text),
-        ("model", |it, text| it.model = text),
+        ("model_choice", |it, text| {
+            it.model_choice = text.map(|model| ModelChoice {
+                model,
+                effort: None,
+            });
+        }),
+        ("model_choice", |it, text| {
+            it.model_choice = Some(ModelChoice {
+                model: "gpt".into(),
+                effort: text,
+            });
+        }),
         ("extra_args", |it, text| it.extra_args = text),
         ("custom_models", |it, text| {
             it.custom_models = text.into_iter().collect();
@@ -358,34 +369,6 @@ fn two_instances_of_one_driver_cannot_share_a_config_folder() {
         });
         let expected = in_instance(second, "config_dir", SettingsProblem::SharedFolder);
         assert_eq!(result, expected, "{driver}");
-    }
-}
-
-#[test]
-fn the_only_model_option_is_effort_and_it_needs_a_model() {
-    let result = |model: Option<&str>, option: &str, value: &str| {
-        after_instance("codex", |codex| {
-            codex.model = model.map(String::from);
-            codex.model_options = [(option.into(), value.into())].into();
-        })
-    };
-    let expected = |problem| in_instance("codex", "model_options", problem);
-    let model = Some("gpt");
-    assert_eq!(result(model, "effort", "high"), Ok(()));
-    assert_eq!(result(model, "effort", &longest()), Ok(()));
-    let problem = SettingsProblem::NeedsModel;
-    assert_eq!(result(None, "effort", "high"), expected(problem));
-    for option in ["", "Effort", "speed"] {
-        let problem = SettingsProblem::UnknownOption;
-        assert_eq!(result(model, option, "high"), expected(problem));
-    }
-    let too_long = longest() + "x";
-    for (value, problem) in [
-        (" ", SettingsProblem::Blank),
-        ("a\0", SettingsProblem::Nul),
-        (&too_long, SettingsProblem::TooLarge),
-    ] {
-        assert_eq!(result(model, "effort", value), expected(problem));
     }
 }
 

@@ -284,6 +284,13 @@ pub fn row(snapshot: AgentSettingsSnapshot, instance: &str) -> InstanceSnapshot 
     rows.find(|row| row.id.as_str() == instance).unwrap()
 }
 
+pub fn choice(model: &str, effort: Option<&str>) -> Option<ModelChoice> {
+    Some(ModelChoice {
+        model: model.into(),
+        effort: effort.map(Into::into),
+    })
+}
+
 /// All six agents, each working, with the settings that a user can change.
 fn healthy() -> AgentSettingsSnapshot {
     let host = builtin_host();
@@ -291,8 +298,7 @@ fn healthy() -> AgentSettingsSnapshot {
     let claude = settings.instances.get_mut(&id("claude")).unwrap();
     claude.display_name = Some("Main Claude".into());
     claude.accent_color = Some("#336699".into());
-    claude.model = Some("swift".into());
-    claude.model_options = [("effort".into(), "high".into())].into();
+    claude.model_choice = choice("swift", Some("high"));
     claude.custom_models = vec!["my-model".into()];
     claude.extra_args = Some("--add-dir /fixture/shared".into());
     claude.environment = vec![
@@ -389,7 +395,7 @@ fn snapshots() -> Vec<(&'static str, AgentSettingsSnapshot)> {
     };
     let locked = |reason| {
         let locked = LockedSettings {
-            schema_version: Some(2),
+            schema_version: Some(3),
             revision: 3,
             reason,
         };
@@ -561,14 +567,9 @@ fn mutations() -> Vec<(&'static str, &'static str, Value)> {
         simple("set_instance_config_dir", json!("~/claude-work")),
         simple("set_instance_extra_args", json!("--verbose")),
         simple("set_instance_credential_inheritance", json!(false)),
-        simple("set_instance_model", json!("swift")),
-        (
-            "set_instance_model_option",
-            "set_instance_model_option",
-            json!({
-                "type": "set_instance_model_option", "instance_id": "claude",
-                "option": "effort", "value": "high",
-            }),
+        simple(
+            "set_instance_model_choice",
+            json!({ "model": "swift", "effort": "high" }),
         ),
         (
             "add_custom_model",
@@ -724,7 +725,7 @@ fn errors() -> Vec<AgentSettingsError> {
             current_revision: 4,
         }),
         of(MutationError::Locked(LockedSettings {
-            schema_version: Some(2),
+            schema_version: Some(3),
             revision: 3,
             reason: LockReason::NewerSchema,
         })),
@@ -924,13 +925,11 @@ fn previews() -> Vec<PreviewSnapshot> {
         }
     };
     let effort = |it: &mut AgentInstanceConfig| {
-        it.model = Some("swift".into());
-        it.model_options = [("effort".into(), "extreme".into())].into();
+        it.model_choice = choice("swift", Some("extreme"));
     };
     vec![
         preview(&|it| {
-            it.model = Some("swift".into());
-            it.model_options = [("effort".into(), "deep".into())].into();
+            it.model_choice = choice("swift", Some("deep"));
             it.extra_args = Some("--never-shown".into());
             it.environment = vec![NamedValue::new(
                 "SHOWN_NAME",
@@ -939,7 +938,7 @@ fn previews() -> Vec<PreviewSnapshot> {
         }),
         preview(&set("token", "never-shown")),
         preview(&variable("SECONDS")),
-        preview(&|it| it.model = Some("--not-a-model".into())),
+        preview(&|it| it.model_choice = choice("--not-a-model", None)),
         preview(&effort),
         preview(&|it| it.extra_args = Some("--managed".into())),
         preview(&|it| {

@@ -14,14 +14,14 @@ use super::{
 };
 use crate::accounts::{self, AccountDecision, FolderProblem};
 use crate::check::{
-    EFFORT, InvalidSettings, SettingsPlace, SettingsProblem, check_json, check_text_json,
-    check_value, is_variable, variable_key,
+    InvalidSettings, SettingsPlace, SettingsProblem, check_json, check_text_json, check_value,
+    is_variable, variable_key,
 };
 use crate::driver::DriverDescriptor;
 use crate::driver_check::DriverProblem;
 use crate::host::Host;
 use crate::id::{InstanceId, RoleId};
-use crate::instance::{AgentInstanceConfig, NamedValue, StoredValue};
+use crate::instance::{AgentInstanceConfig, ModelChoice, NamedValue, StoredValue};
 use crate::settings::AgentSettings;
 use crate::{SecretBackendKind, SecretRef, SecretValue};
 
@@ -136,15 +136,10 @@ impl<'a> Change<'a> {
                 instance_id: id,
                 value,
             } => self.instance(&id)?.1.inherit_credentials = value,
-            M::SetInstanceModel {
+            M::SetInstanceModelChoice {
                 instance_id: id,
                 value,
-            } => self.set_model(&id, value.map(trim))?,
-            M::SetInstanceModelOption {
-                instance_id: id,
-                option,
-                value,
-            } => self.set_model_option(&id, option, value.map(trim))?,
+            } => self.set_model_choice(&id, value)?,
             M::AddCustomModel {
                 instance_id: id,
                 model,
@@ -378,49 +373,27 @@ impl<'a> Change<'a> {
 
     // Models
 
-    /// A different model keeps an effort only if the model is known to support it, and a
-    /// launch still can too.
-    fn set_model(&mut self, id: &InstanceId, model: Option<String>) -> Result {
-        let context = self.context;
-        let (driver, instance) = self.instance(id)?;
-        if model.is_some() {
-            check_model_choice(driver, id, "model")?;
-        }
-        if instance.model != model {
-            let known = model.as_ref().and_then(|it| context.model_efforts.get(it));
-            // Effort is the only option.
-            instance.model_options.retain(|_, effort| {
-                driver.offers_effort(effort) && known.is_some_and(|it| it.contains(effort))
-            });
-            instance.model = model;
-        }
-        Ok(())
-    }
-
     /// **If it isn't known which efforts the model supports, any that a launch can use is
     /// allowed.** Otherwise, agents that don't say could never have one.
-    fn set_model_option(
-        &mut self,
-        id: &InstanceId,
-        option: String,
-        value: Option<String>,
-    ) -> Result {
-        let field = "model_options";
+    fn set_model_choice(&mut self, id: &InstanceId, choice: Option<ModelChoice>) -> Result {
+        let field = "model_choice";
         let context = self.context;
         let (driver, instance) = self.instance(id)?;
-        if option != EFFORT {
-            return Err(invalid(id, field, SettingsProblem::UnknownOption));
+        let choice = choice.map(|it| ModelChoice {
+            model: trim(it.model),
+            effort: it.effort.map(trim),
+        });
+        if let Some(ModelChoice { model, effort }) = &choice {
+            check_model_choice(driver, id, field)?;
+            let known = context.model_efforts.get(model);
+            let is_supported = |effort: &String| {
+                driver.offers_effort(effort) && known.is_none_or(|it| it.contains(effort))
+            };
+            if !effort.as_ref().is_none_or(is_supported) {
+                return Err(rejected(id, field, ChangeProblem::UnsupportedEffort));
+            }
         }
-        let Some(effort) = value else {
-            instance.model_options.remove(&option);
-            return Ok(());
-        };
-        let model = instance.model.as_ref();
-        let known = model.and_then(|it| context.model_efforts.get(it));
-        if !driver.offers_effort(&effort) || known.is_some_and(|it| !it.contains(&effort)) {
-            return Err(rejected(id, field, ChangeProblem::UnsupportedEffort));
-        }
-        instance.model_options.insert(option, effort);
+        instance.model_choice = choice;
         Ok(())
     }
 

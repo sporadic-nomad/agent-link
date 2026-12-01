@@ -28,8 +28,7 @@ fn a_row_has_exactly_the_agreed_fields() {
     let row = robot_row(
         |robot| {
             robot.display_name = Some("Work".into());
-            robot.model = Some("swift".into());
-            robot.model_options = [("effort".into(), "deep".into())].into();
+            robot.model_choice = choice("swift", Some("deep"));
             robot.extra_args = Some("--loud".into());
             robot.environment = vec![
                 NamedValue::new("PLAIN", StoredValue::plain("eu")),
@@ -42,15 +41,17 @@ fn a_row_has_exactly_the_agreed_fields() {
     let chips = json!([
         {
             "text": "Model swift",
-            "tooltip": "Remove the instance model and its options",
-            "remove": { "type": "set_instance_model", "instance_id": "robot", "value": null },
+            "tooltip": "Remove the instance model and its effort",
+            "remove": {
+                "type": "set_instance_model_choice", "instance_id": "robot", "value": null,
+            },
         },
         {
             "text": "Effort deep",
             "tooltip": "Remove the instance effort",
             "remove": {
-                "type": "set_instance_model_option", "instance_id": "robot",
-                "option": "effort", "value": null,
+                "type": "set_instance_model_choice", "instance_id": "robot",
+                "value": { "model": "swift", "effort": null },
             },
         },
     ]);
@@ -66,8 +67,7 @@ fn a_row_has_exactly_the_agreed_fields() {
             "customized": true,
             "program": null,
             "config_dir": null,
-            "model": "swift",
-            "model_options": { "effort": "deep" },
+            "model_choice": { "model": "swift", "effort": "deep" },
             "custom_models": [],
             "extra_args": "--loud",
             "inherit_credentials": null,
@@ -125,8 +125,7 @@ fn a_row_has_exactly_the_agreed_fields() {
 fn a_chip_has_the_whole_change_that_removes_it() {
     let row = robot_row(
         |robot| {
-            robot.model = Some("swift".into());
-            robot.model_options = [("effort".into(), "deep".into())].into();
+            robot.model_choice = choice("swift", Some("deep"));
         },
         ObservedInstance::default(),
     );
@@ -141,7 +140,7 @@ fn a_chip_has_the_whole_change_that_removes_it() {
             MutationRequest::from_json(request).unwrap().mutation.kind()
         })
         .collect();
-    assert_eq!(kinds, ["set_instance_model", "set_instance_model_option"]);
+    assert_eq!(kinds, ["set_instance_model_choice"; 2]);
 }
 
 type Facts = (InstanceState, Option<bool>, Option<bool>);
@@ -593,7 +592,8 @@ fn only_a_current_model_result_is_used() {
 fn only_a_profiles_default_entry_is_hidden_unless_it_was_chosen() {
     let ids_on = |host: Host, driver: &str, model: Option<&str>| -> Vec<String> {
         let mut settings = AgentSettings::new(host.drivers());
-        settings.instances.get_mut(&id(driver)).unwrap().model = model.map(Into::into);
+        let instance = settings.instances.get_mut(&id(driver)).unwrap();
+        instance.model_choice = model.and_then(|model| choice(model, None));
         let mut observed = checked(Ok(evidence("2.0.0")));
         observed.models = Some(models(Ok(listed())));
         let observed = ready(settings).with_instance(id(driver), observed);
@@ -789,7 +789,7 @@ fn a_failure_on_one_transport_is_a_warning() {
     let host = split_host();
     let mut settings = AgentSettings::new(host.drivers());
     let split = settings.instances.get_mut(&id("split")).unwrap();
-    split.model = Some("app-only".into());
+    split.model_choice = choice("app-only", None);
     let observed = ready(settings).with_instance(id("split"), checked(Ok(evidence("2.0.0"))));
     let row = row(snapshot(&host, observed), "split");
     let is_ready = |kind| matches!(row.previews[&kind], PreviewSnapshot::Ready { .. });

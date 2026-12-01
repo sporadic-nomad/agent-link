@@ -21,8 +21,8 @@ use agent_link_config::{
     SettingsPlace, SettingsProblem, SettingsRepository, SettingsStore, StoredSettings, StoredValue,
     UpgradeStep,
 };
-use common::TestProfile;
 use common::repository::{Fault, MemoryRepository};
+use common::{TestProfile, wrong_choices};
 use serde_json::{Map, Value, json};
 
 const BUILTINS: [&str; 6] = ["antigravity", "claude", "codex", "cursor", "opencode", "pi"];
@@ -119,8 +119,7 @@ fn new_instance(driver_id: &str) -> Value {
         "enabled": true,
         "program": null,
         "config_dir": null,
-        "model": null,
-        "model_options": {},
+        "model_choice": null,
         "custom_models": [],
         "extra_args": null,
         "inherit_credentials": null,
@@ -137,14 +136,14 @@ fn new_document<'a>(drivers: impl IntoIterator<Item = &'a str>) -> Value {
         .map(|driver| (driver.to_owned(), new_instance(driver)))
         .collect();
     json!({
-        "schema_version": 1,
+        "schema_version": 2,
         "roles": {},
         "instances": instances,
         "mcp_servers": {},
     })
 }
 
-/// Version 1 with every kind of value, two unknown drivers, and an unknown role and field.
+/// Version 2 with every kind of value, two unknown drivers, and an unknown role and field.
 /// **If this has to change, the schema version must too, with a step to upgrade the old one.**
 fn full_document() -> Value {
     let mut document = new_document(BUILTINS);
@@ -156,8 +155,7 @@ fn full_document() -> Value {
         "enabled": false,
         "program": folder("my agent"),
         "config_dir": folder("account"),
-        "model": "opus",
-        "model_options": { "effort": "high" },
+        "model_choice": { "model": "opus", "effort": "high" },
         "custom_models": ["my-model", "other/model"],
         "extra_args": "--add-dir 'a b'",
         "inherit_credentials": true,
@@ -237,7 +235,7 @@ fn parse(json: &str) -> Value {
 
 #[test]
 fn a_first_start_saves_the_defaults_as_revision_1() {
-    assert_eq!(SCHEMA_VERSION, 1);
+    assert_eq!(SCHEMA_VERSION, 2);
     let repository = MemoryRepository::empty();
     let store = store_with(&repository, &["robot"]);
     let (revision, settings) = ready(&store);
@@ -379,8 +377,11 @@ fn every_value_is_read_and_written_back_unchanged() {
     assert!(!account.enabled);
     assert_eq!(account.program, Some(folder("my agent")));
     assert_eq!(account.config_dir, Some(folder("account")));
-    assert_eq!(account.model.as_deref(), Some("opus"));
-    assert_eq!(account.model_options["effort"], "high");
+    let choice = account.model_choice.as_ref().unwrap();
+    assert_eq!(
+        (choice.model.as_str(), choice.effort.as_deref()),
+        ("opus", Some("high"))
+    );
     assert_eq!(account.custom_models, ["my-model", "other/model"]);
     assert_eq!(account.extra_args.as_deref(), Some("--add-dir 'a b'"));
     assert_eq!(account.inherit_credentials, Some(true));
@@ -567,7 +568,7 @@ fn invalid_json_locks_settings() {
     assert_locks(&format!("{good} {{}}"), None, LockReason::InvalidJson);
     assert_locks(&format!("\u{feff}{good}"), None, LockReason::InvalidJson);
     // This would be a newer version, but it isn't JSON.
-    assert_locks(r#"{"schema_version":2"#, None, LockReason::InvalidJson);
+    assert_locks(r#"{"schema_version":3"#, None, LockReason::InvalidJson);
 }
 
 #[test]
@@ -578,7 +579,7 @@ fn a_newer_schema_locks_settings_whatever_else_they_hold() {
         document.to_string()
     };
     let max = u32::MAX;
-    assert_locks(&newer(2), Some(2), LockReason::NewerSchema);
+    assert_locks(&newer(3), Some(3), LockReason::NewerSchema);
     assert_locks(&newer(max.into()), Some(max), LockReason::NewerSchema);
     // It's still newer, but it doesn't fit the type.
     let too_large = u64::from(max) + 1;
@@ -651,7 +652,7 @@ fn is_schema_type(pointer: &str) -> bool {
     match parts.as_slice() {
         [] => true,
         ["roles" | "instances" | "mcp_servers"] => false,
-        ["instances", _, "model_options" | "driver_fields"] => false,
+        ["instances", _, "driver_fields"] => false,
         ["instances", _, "driver_fields", _, "value", ..] => false,
         _ => true,
     }
@@ -667,6 +668,7 @@ fn a_missing_or_unknown_field_in_any_schema_type_locks_settings() {
     for needed in [
         "",
         "/instances/claude",
+        &format!("/instances/{ACCOUNT}/model_choice"),
         &format!("/instances/{ACCOUNT}/environment/0"),
         &format!("/instances/{ACCOUNT}/environment/0/value"),
         &format!("/instances/{ACCOUNT}/environment/2/value"),
@@ -682,7 +684,7 @@ fn a_missing_or_unknown_field_in_any_schema_type_locks_settings() {
     for pointer in &found {
         let mut unknown = document.clone();
         unknown.pointer_mut(pointer).unwrap()["unexpected"] = json!(null);
-        assert_locks(&unknown.to_string(), Some(1), LockReason::Invalid);
+        assert_locks(&unknown.to_string(), Some(2), LockReason::Invalid);
         // The types refuse it too, and not only a load.
         assert!(serde_json::from_value::<AgentSettings>(unknown).is_err());
 
@@ -697,7 +699,7 @@ fn a_missing_or_unknown_field_in_any_schema_type_locks_settings() {
             let mut missing = document.clone();
             let object = missing.pointer_mut(pointer).unwrap().as_object_mut();
             object.unwrap().remove(key);
-            let version = (key != "schema_version").then_some(1);
+            let version = (key != "schema_version").then_some(2);
             assert_locks(&missing.to_string(), version, LockReason::Invalid);
         }
     }
@@ -717,7 +719,7 @@ fn a_secret_entry_cannot_contain_plain_text() {
     let repository = MemoryRepository::with_row(1, document(&secret("")));
     ready(&store(&repository));
     for extra in [r#","value":"hidden-text""#, r#","value":null"#] {
-        assert_locks(&document(&secret(extra)), Some(1), LockReason::Invalid);
+        assert_locks(&document(&secret(extra)), Some(2), LockReason::Invalid);
     }
     for entry in [
         r#""hidden-text""#,
@@ -730,7 +732,7 @@ fn a_secret_entry_cannot_contain_plain_text() {
         r#"{"kind":"other","value":"x"}"#,
         r#"{"value":"x"}"#,
     ] {
-        assert_locks(&document(entry), Some(1), LockReason::Invalid);
+        assert_locks(&document(entry), Some(2), LockReason::Invalid);
     }
 }
 
@@ -762,7 +764,7 @@ fn anything_that_saving_would_change_locks_settings() {
         ),
         (r#"{"kind":"plain","value":null}"#, r#"["plain",null]"#),
     ] {
-        assert_locks(&replaced(from, to), Some(1), LockReason::Invalid);
+        assert_locks(&replaced(from, to), Some(2), LockReason::Invalid);
     }
     // The whole document, with its values in order.
     let list = r#"[1,{},{},{}]"#;
@@ -784,7 +786,7 @@ fn json_that_is_nested_too_deeply_locks_settings() {
     };
     ready(&store(&MemoryRepository::with_row(1, deep(100))));
     for depth in [200, 10_000] {
-        assert_locks(&deep(depth), Some(1), LockReason::Invalid);
+        assert_locks(&deep(depth), Some(2), LockReason::Invalid);
     }
 }
 
@@ -802,7 +804,7 @@ fn invalid_ids_lock_settings() {
     ] {
         let changed = good.replacen(from, to, 1);
         assert_ne!(changed, good, "{from}");
-        assert_locks(&changed, Some(1), LockReason::Invalid);
+        assert_locks(&changed, Some(2), LockReason::Invalid);
     }
 }
 
@@ -813,7 +815,7 @@ fn the_saved_text_can_be_exactly_the_largest_size() {
     assert_eq!(text.len(), MAX_DOCUMENT_BYTES);
     ready(&store(&MemoryRepository::with_row(1, text.clone())));
     text.push(' ');
-    assert_locks(&text, Some(1), LockReason::Invalid);
+    assert_locks(&text, Some(2), LockReason::Invalid);
 }
 
 // Store errors and unknown results
@@ -919,7 +921,7 @@ impl SettingsRepository for Busy {
 fn a_row_that_always_changes_is_an_error_after_a_few_saves() {
     let old = StoredSettings {
         revision: 6,
-        json: full_document().to_string(),
+        json: step_document().to_string(),
     };
     for row in [None, Some(old)] {
         let writes = AtomicUsize::new(0);
@@ -955,8 +957,16 @@ fn hosts_can_read_only_the_revision_and_build_commits() {
     assert_eq!(repository.commit(commit), Ok(CommitOutcome::Conflict));
 }
 
-// Upgrades. There are none yet, so these tests add their own. Version 2 calls `enabled`
-// `on`, and version 3 calls it `enabled` again, so each step only works in its own place.
+// How upgrades work. These tests replace the real steps with their own, and their version 1
+// has the current fields. Version 2 calls `enabled` `on`, and version 3 calls it `enabled`
+// again, so each step only works in its own place.
+
+/// `full_document`, as these steps' version 1.
+fn step_document() -> Value {
+    let mut document = full_document();
+    document["schema_version"] = json!(1);
+    document
+}
 
 fn to_version_2(document: &mut Map<String, Value>) {
     rename_in_each_instance(document, "enabled", "on");
@@ -995,9 +1005,9 @@ fn upgrading(repository: &Arc<MemoryRepository>, steps: &[UpgradeStep]) -> Setti
     store(repository).with_upgrades(steps.to_vec())
 }
 
-/// What `full_document` becomes in version 3.
+/// What `step_document` becomes in version 3.
 fn upgraded_document() -> Value {
-    let mut expected = full_document();
+    let mut expected = step_document();
     expected["schema_version"] = json!(3);
     expected["roles"]["step0"] = json!("claude");
     expected
@@ -1005,7 +1015,7 @@ fn upgraded_document() -> Value {
 
 #[test]
 fn older_settings_are_upgraded_one_version_at_a_time_and_saved_once() {
-    let repository = MemoryRepository::with_row(6, full_document().to_string());
+    let repository = MemoryRepository::with_row(6, step_document().to_string());
     let store = upgrading(&repository, &STEPS);
     let (revision, settings) = ready(&store);
     let expected = upgraded_document();
@@ -1023,7 +1033,7 @@ fn older_settings_are_upgraded_one_version_at_a_time_and_saved_once() {
 
 #[test]
 fn an_upgrade_starts_at_the_saved_version() {
-    let mut document = full_document();
+    let mut document = step_document();
     to_version_2(document.as_object_mut().unwrap());
     document["schema_version"] = json!(2);
     let repository = MemoryRepository::with_row(6, document.to_string());
@@ -1043,7 +1053,7 @@ fn a_first_start_saves_the_current_version_without_upgrading() {
 
 #[test]
 fn an_upgrade_saves_only_the_drivers_that_were_already_there() {
-    let repository = MemoryRepository::with_row(6, full_document().to_string());
+    let repository = MemoryRepository::with_row(6, step_document().to_string());
     let store = store_with(&repository, &["newcomer"]).with_upgrades(STEPS.to_vec());
     let (_, settings) = ready(&store);
     assert!(settings.instances.contains_key(&id("newcomer")));
@@ -1052,7 +1062,7 @@ fn an_upgrade_saves_only_the_drivers_that_were_already_there() {
 
 #[test]
 fn a_failed_upgrade_keeps_the_old_row() {
-    let document = full_document().to_string();
+    let document = step_document().to_string();
     let broken: [[UpgradeStep; 2]; 4] = [
         [does_nothing, breaks_the_document],
         [breaks_a_rule, does_nothing],
@@ -1081,7 +1091,7 @@ fn a_failed_upgrade_keeps_the_old_row() {
 
 #[test]
 fn if_another_engine_upgrades_first_its_row_is_used() {
-    let repository = MemoryRepository::with_row(6, full_document().to_string());
+    let repository = MemoryRepository::with_row(6, step_document().to_string());
     // The other engine does the same, and then saves a change.
     repository.before_write({
         let repository = repository.clone();
@@ -1102,11 +1112,11 @@ fn if_another_engine_upgrades_first_its_row_is_used() {
 
 #[test]
 fn if_another_engine_changes_the_old_row_its_change_is_upgraded() {
-    let repository = MemoryRepository::with_row(6, full_document().to_string());
+    let repository = MemoryRepository::with_row(6, step_document().to_string());
     repository.before_write({
         let repository = repository.clone();
         move || {
-            let mut theirs = full_document();
+            let mut theirs = step_document();
             theirs["instances"]["codex"]["display_name"] = json!("Older engine");
             repository.put(7, theirs.to_string());
         }
@@ -1124,7 +1134,7 @@ fn if_another_engine_changes_the_old_row_its_change_is_upgraded() {
 
 #[test]
 fn if_the_row_becomes_locked_during_an_upgrade_it_stays_locked() {
-    let repository = MemoryRepository::with_row(6, full_document().to_string());
+    let repository = MemoryRepository::with_row(6, step_document().to_string());
     repository.before_write({
         let repository = repository.clone();
         move || repository.put(7, r#"{"schema_version":4}"#)
@@ -1136,18 +1146,150 @@ fn if_the_row_becomes_locked_during_an_upgrade_it_stays_locked() {
 
 #[test]
 fn if_an_upgrade_result_is_unknown_the_row_decides() {
-    let repository = MemoryRepository::with_row(6, full_document().to_string());
+    let repository = MemoryRepository::with_row(6, step_document().to_string());
     repository.next_write(Some(Fault::UnknownSaved));
     let (revision, settings) = ready(&upgrading(&repository, &STEPS));
     assert_eq!((revision, settings.schema_version), (7, 3));
     assert_eq!(repository.writes().len(), 1);
 
-    let repository = MemoryRepository::with_row(6, full_document().to_string());
+    let repository = MemoryRepository::with_row(6, step_document().to_string());
     let row = repository.row();
     repository.next_write(Some(Fault::UnknownNotSaved));
     let store = upgrading(&repository, &STEPS);
     assert_eq!(store.load(), Err(LoadError::UnknownResult));
     assert_eq!((repository.row(), repository.writes().len()), (row, 1));
+}
+
+// The real upgrade. Version 1 saved each instance's model and its options separately.
+
+/// `full_document`, as version 1 saved it.
+fn version_1_document() -> Value {
+    let mut document = full_document();
+    document["schema_version"] = json!(1);
+    for instance in document["instances"].as_object_mut().unwrap().values_mut() {
+        let instance = instance.as_object_mut().unwrap();
+        instance.remove("model_choice");
+        instance.insert("model".into(), Value::Null);
+        instance.insert("model_options".into(), json!({}));
+    }
+    document["instances"][ACCOUNT]["model"] = json!("opus");
+    document["instances"][ACCOUNT]["model_options"] = json!({ "effort": "high" });
+    document
+}
+
+#[test]
+fn version_1_settings_keep_every_model_and_effort() {
+    let mut document = version_1_document();
+    let mut expected = full_document();
+    // Without an effort, and for a driver that this version doesn't know.
+    document["instances"]["codex"]["model"] = json!(" gpt ");
+    expected["instances"]["codex"]["model_choice"] = json!({ "model": " gpt ", "effort": null });
+    document["instances"]["robot"]["model"] = json!("any");
+    document["instances"]["robot"]["model_options"] = json!({ "effort": "unknown" });
+    expected["instances"]["robot"]["model_choice"] = json!({ "model": "any", "effort": "unknown" });
+
+    let repository = MemoryRepository::with_row(6, document.to_string());
+    let store = store(&repository);
+    let (revision, settings) = ready(&store);
+    assert_eq!((revision, settings.schema_version), (7, 2));
+    assert_eq!(serde_json::to_value(&settings).unwrap(), expected);
+    let (revision, saved) = repository.row().unwrap();
+    assert_eq!((revision, parse(&saved)), (7, expected));
+    assert_eq!(repository.writes(), [(Some(6), saved)]);
+
+    // Later loads only read it.
+    assert_eq!(ready(&store), (7, settings));
+    assert_eq!(repository.writes().len(), 1);
+}
+
+#[test]
+fn anything_that_version_1_would_have_locked_still_locks() {
+    // It's the same instance as in `version_1_document`, except for these fields.
+    for (remove, fields) in [
+        (vec!["model"], json!({})),
+        (vec!["model_options"], json!({})),
+        (vec!["model", "model_options"], json!({})),
+        // Only version 2 has this field.
+        (vec![], json!({ "model_choice": null })),
+        (
+            vec![],
+            json!({ "model_choice": { "model": "opus", "effort": "high" } }),
+        ),
+        (
+            vec!["model", "model_options"],
+            json!({ "model_choice": { "model": "opus", "effort": "high" } }),
+        ),
+        // An effort needs a model.
+        (vec![], json!({ "model": null })),
+        (vec![], json!({ "model": 1 })),
+        (vec![], json!({ "model": "" })),
+        (vec![], json!({ "model": " " })),
+        (vec![], json!({ "model": "a\0" })),
+        (
+            vec![],
+            json!({ "model": { "model": "opus", "effort": "high" } }),
+        ),
+        (vec![], json!({ "model_options": null })),
+        (vec![], json!({ "model_options": [] })),
+        (vec![], json!({ "model_options": { "effort": null } })),
+        (vec![], json!({ "model_options": { "effort": 1 } })),
+        (vec![], json!({ "model_options": { "effort": " " } })),
+        (vec![], json!({ "model_options": { "speed": "fast" } })),
+        (
+            vec![],
+            json!({ "model_options": { "effort": "high", "speed": "fast" } }),
+        ),
+        (
+            vec![],
+            json!({ "model": null, "model_options": { "speed": "fast" } }),
+        ),
+    ] {
+        let mut document = version_1_document();
+        let instance = document["instances"][ACCOUNT].as_object_mut().unwrap();
+        for field in remove {
+            instance.remove(field);
+        }
+        instance.extend(fields.as_object().unwrap().clone());
+        assert_locks(&document.to_string(), Some(1), LockReason::Invalid);
+    }
+    for instances in [json!(null), json!([]), json!({ "codex": null })] {
+        let mut document = version_1_document();
+        document["instances"] = instances;
+        assert_locks(&document.to_string(), Some(1), LockReason::Invalid);
+    }
+    let mut document = version_1_document();
+    document.as_object_mut().unwrap().remove("instances");
+    assert_locks(&document.to_string(), Some(1), LockReason::Invalid);
+    // Version 2 doesn't have the old fields.
+    let mut document = version_1_document();
+    document["schema_version"] = json!(2);
+    assert_locks(&document.to_string(), Some(2), LockReason::Invalid);
+}
+
+#[test]
+fn a_saved_choice_always_has_a_model_and_an_effort_or_null() {
+    let with = |choice: &Value| {
+        let mut document = full_document();
+        document["instances"]["codex"]["model_choice"] = choice.clone();
+        document
+    };
+    for choice in [
+        json!(null),
+        json!({ "model": "m", "effort": null }),
+        json!({ "model": "m", "effort": "high" }),
+    ] {
+        let document = with(&choice);
+        let repository = MemoryRepository::with_row(1, document.to_string());
+        let saved = serde_json::to_value(ready(&store(&repository)).1).unwrap();
+        assert_eq!(saved, document);
+    }
+    for choice in wrong_choices() {
+        let document = with(&choice);
+        assert_locks(&document.to_string(), Some(2), LockReason::Invalid);
+        // The types refuse it too, and not only a load.
+        let read = serde_json::from_value::<AgentSettings>(document);
+        assert!(read.is_err(), "{choice}");
+    }
 }
 
 // Privacy
@@ -1165,9 +1307,10 @@ fn debug_output_and_errors_never_show_values() {
     let mut document = full_document();
     let private = |what: &str| json!(format!("private-{what}"));
     let account = &mut document["instances"][ACCOUNT];
-    for field in ["display_name", "program", "model", "extra_args"] {
+    for field in ["display_name", "program", "extra_args"] {
         account[field] = private(field);
     }
+    account["model_choice"] = json!({ "model": private("model"), "effort": private("effort") });
     account["config_dir"] = json!(folder("private-folder"));
     account["custom_models"] = json!([private("model")]);
     account["environment"][0]["value"]["value"] = private("variable");

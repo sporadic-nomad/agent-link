@@ -328,8 +328,7 @@
       "customized": false,
       "program": null,
       "config_dir": null,
-      "model": null,
-      "model_options": {},
+      "model_choice": null,
       "custom_models": [],
       "extra_args": null,
       "inherit_credentials": null,
@@ -389,8 +388,8 @@
       "customized": true,
       "program": null,
       "config_dir": null,
-      "model": "swift",
-      "model_options": {
+      "model_choice": {
+        "model": "swift",
         "effort": "high"
       },
       "custom_models": [
@@ -461,9 +460,9 @@
           "chips": [
             {
               "text": "Model swift",
-              "tooltip": "Remove the instance model and its options",
+              "tooltip": "Remove the instance model and its effort",
               "remove": {
-                "type": "set_instance_model",
+                "type": "set_instance_model_choice",
                 "instance_id": "claude",
                 "value": null
               }
@@ -472,10 +471,12 @@
               "text": "Effort high",
               "tooltip": "Remove the instance effort",
               "remove": {
-                "type": "set_instance_model_option",
+                "type": "set_instance_model_choice",
                 "instance_id": "claude",
-                "option": "effort",
-                "value": null
+                "value": {
+                  "model": "swift",
+                  "effort": null
+                }
               }
             }
           ]
@@ -500,9 +501,9 @@
           "chips": [
             {
               "text": "Model swift",
-              "tooltip": "Remove the instance model and its options",
+              "tooltip": "Remove the instance model and its effort",
               "remove": {
-                "type": "set_instance_model",
+                "type": "set_instance_model_choice",
                 "instance_id": "claude",
                 "value": null
               }
@@ -511,10 +512,12 @@
               "text": "Effort high",
               "tooltip": "Remove the instance effort",
               "remove": {
-                "type": "set_instance_model_option",
+                "type": "set_instance_model_choice",
                 "instance_id": "claude",
-                "option": "effort",
-                "value": null
+                "value": {
+                  "model": "swift",
+                  "effort": null
+                }
               }
             }
           ]
@@ -555,8 +558,7 @@
       "customized": true,
       "program": null,
       "config_dir": null,
-      "model": null,
-      "model_options": {},
+      "model_choice": null,
       "custom_models": [],
       "extra_args": null,
       "inherit_credentials": null,
@@ -644,8 +646,7 @@
       "customized": true,
       "program": null,
       "config_dir": null,
-      "model": null,
-      "model_options": {},
+      "model_choice": null,
       "custom_models": [],
       "extra_args": null,
       "inherit_credentials": null,
@@ -698,8 +699,7 @@
       "customized": false,
       "program": null,
       "config_dir": null,
-      "model": null,
-      "model_options": {},
+      "model_choice": null,
       "custom_models": [],
       "extra_args": null,
       "inherit_credentials": null,
@@ -756,8 +756,7 @@
       "customized": false,
       "program": null,
       "config_dir": null,
-      "model": null,
-      "model_options": {},
+      "model_choice": null,
       "custom_models": [],
       "extra_args": null,
       "inherit_credentials": null,

@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Map, Value};
 
 use crate::driver::{DriverDescriptor, DriverRegistry};
 use crate::id::{McpServerId, SecretId, is_id};
@@ -31,10 +31,8 @@ pub struct AgentInstanceConfig {
     /// The config folder, as an absolute path. Launches use exactly this text. Extra
     /// accounts need one, and no two instances of a driver can have the same one.
     pub config_dir: Option<String>,
-    /// The model. `None` uses the agent's own default.
-    pub model: Option<String>,
-    /// The model's options. For now, `effort` is the only one, and it needs a model.
-    pub model_options: BTreeMap<String, String>,
+    /// The model and its effort. `None` uses the agent's own default for both.
+    pub model_choice: Option<ModelChoice>,
     /// More models to offer, each listed once.
     pub custom_models: Vec<String>,
     /// More arguments, as one line. Launches split it and check each one.
@@ -61,8 +59,7 @@ impl AgentInstanceConfig {
             enabled: true,
             program: None,
             config_dir: None,
-            model: None,
-            model_options: BTreeMap::new(),
+            model_choice: None,
             custom_models: Vec::new(),
             extra_args: None,
             inherit_credentials: None,
@@ -93,6 +90,46 @@ impl fmt::Debug for AgentInstanceConfig {
 /// a value there, such as by pasting `NAME=value`.
 fn shown(text: &str, is_valid: bool) -> &str {
     if is_valid { text } else { "(not valid)" }
+}
+
+/// A model and its effort, which are **always chosen, saved and replaced together.** An
+/// effort is never used with a model that it wasn't chosen with.
+///
+/// In JSON, it's an object with exactly these two fields, so a missing effort isn't the
+/// same as `null`. Launches use agent-link's
+/// [type of the same name](agent_link::agent::ModelChoice).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "Map<String, Value>")]
+pub struct ModelChoice {
+    /// The model.
+    pub model: String,
+    /// Its effort. `None` is the model's own default.
+    pub effort: Option<String>,
+}
+
+/// Reads an object, because on its own, Serde also accepts a list, and a missing effort.
+impl TryFrom<Map<String, Value>> for ModelChoice {
+    type Error = &'static str;
+
+    fn try_from(mut fields: Map<String, Value>) -> Result<Self, Self::Error> {
+        let effort = match fields.remove("effort") {
+            Some(Value::Null) => None,
+            Some(Value::String(effort)) => Some(effort),
+            _ => return Err("a model choice needs its effort, or null"),
+        };
+        match fields.remove("model") {
+            Some(Value::String(model)) if fields.is_empty() => Ok(Self { model, effort }),
+            _ => Err("a model choice needs its model, and nothing else"),
+        }
+    }
+}
+
+impl From<ModelChoice> for agent_link::agent::ModelChoice {
+    fn from(choice: ModelChoice) -> Self {
+        let mut launch = Self::new(choice.model);
+        launch.effort = choice.effort;
+        launch
+    }
 }
 
 /// A variable or header. `Debug` hides its value. It shows its name only if that has just

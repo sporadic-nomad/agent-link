@@ -14,25 +14,16 @@ pub struct ArgvChip {
     pub remove: ChipRemoval,
 }
 
-/// Only these two settings changes are safe to serialize. Both always encode a null value.
+/// The only settings change that's safe to serialize. It's always a whole choice.
 #[derive(Debug, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ChipRemoval {
-    /// Clear the model and all its options.
-    SetInstanceModel {
+    /// Clear the choice, or keep its model with the model's own default effort.
+    SetInstanceModelChoice {
         /// Selected instance.
         instance_id: InstanceId,
-        /// Always null.
-        value: (),
-    },
-    /// Clear one option and keep the model.
-    SetInstanceModelOption {
-        /// Selected instance.
-        instance_id: InstanceId,
-        /// The option key.
-        option: &'static str,
-        /// Always null.
-        value: (),
+        /// Null, or the same model without its effort.
+        value: Option<ModelChoice>,
     },
 }
 
@@ -121,26 +112,26 @@ pub(super) fn preview(
     let mut names: BTreeSet<_> = record.env_keys.iter().cloned().collect();
     names.extend(env.into_iter().chain(defaults).map(|(name, _)| name));
     let mut chips = Vec::new();
-    if let Some(model) = record.model.as_ref().filter(|_| choices.instance_model) {
+    if let Some(model) = record.model.as_ref().filter(|_| choices.is_instance) {
+        let remove = |value| ChipRemoval::SetInstanceModelChoice {
+            instance_id: record.instance_id.clone(),
+            value,
+        };
         chips.push(ArgvChip {
             text: format!("Model {model}"),
-            tooltip: "Remove the instance model and its options".into(),
-            remove: ChipRemoval::SetInstanceModel {
-                instance_id: record.instance_id.clone(),
-                value: (),
-            },
+            tooltip: "Remove the instance model and its effort".into(),
+            remove: remove(None),
         });
-    }
-    if let Some(effort) = record.effort.as_ref().filter(|_| choices.instance_effort) {
-        chips.push(ArgvChip {
-            text: format!("Effort {effort}"),
-            tooltip: "Remove the instance effort".into(),
-            remove: ChipRemoval::SetInstanceModelOption {
-                instance_id: record.instance_id.clone(),
-                option: crate::check::EFFORT,
-                value: (),
-            },
-        });
+        if let Some(effort) = &record.effort {
+            chips.push(ArgvChip {
+                text: format!("Effort {effort}"),
+                tooltip: "Remove the instance effort".into(),
+                remove: remove(Some(ModelChoice {
+                    model: model.clone(),
+                    effort: None,
+                })),
+            });
+        }
     }
     Ok(LaunchPreview {
         program,

@@ -59,8 +59,7 @@ variants!(mutation_kind: &SettingsMutation {
     SettingsMutation::SetInstanceExtraArgs { .. } => "set_instance_extra_args",
     SettingsMutation::SetInstanceCredentialInheritance { .. } =>
         "set_instance_credential_inheritance",
-    SettingsMutation::SetInstanceModel { .. } => "set_instance_model",
-    SettingsMutation::SetInstanceModelOption { .. } => "set_instance_model_option",
+    SettingsMutation::SetInstanceModelChoice { .. } => "set_instance_model_choice",
     SettingsMutation::AddCustomModel { .. } => "add_custom_model",
     SettingsMutation::RemoveCustomModel { .. } => "remove_custom_model",
     SettingsMutation::SetInstanceEnv { .. } => "set_instance_env",
@@ -217,8 +216,7 @@ variants!(preview_error: PreviewErrorCode {
 });
 
 variants!(chip: &ChipRemovalSnapshot {
-    ChipRemovalSnapshot::SetInstanceModel { .. } => "set_instance_model",
-    ChipRemovalSnapshot::SetInstanceModelOption { .. } => "set_instance_model_option",
+    ChipRemovalSnapshot::SetInstanceModelChoice { .. } => "set_instance_model_choice",
 });
 
 variants!(model_status: ModelsStatus {

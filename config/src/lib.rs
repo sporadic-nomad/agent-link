@@ -129,7 +129,9 @@ pub use field::{
 };
 pub use host::{Host, HostConfig, HostError, RoleDefault, RoleDescriptor, SecretBackendConfig};
 pub use id::{InstanceId, InvalidId, MAX_DRIVER_ID, McpServerId, RoleId, SecretId};
-pub use instance::{AgentInstanceConfig, NamedValue, SecretBackendKind, SecretRef, StoredValue};
+pub use instance::{
+    AgentInstanceConfig, ModelChoice, NamedValue, SecretBackendKind, SecretRef, StoredValue,
+};
 pub use materialize::{
     LaunchAction, LaunchContext, MaterializeError, MaterializedLaunch, PreparedModels,
     PreparedStatus, StatusResult, TerminalLaunch, TerminalTrust,

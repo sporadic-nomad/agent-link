@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use serde::Deserialize;
 use serde::de::{Deserializer, Error as _, IgnoredAny, MapAccess, SeqAccess, Visitor};
-use serde_json::{Map, Value};
+use serde_json::{Map, Value, json};
 
 use crate::check::{self, InvalidSettings, MAX_DOCUMENT_BYTES};
 use crate::host::Host;
@@ -25,8 +25,43 @@ use crate::settings::AgentSettings;
 #[doc(hidden)]
 pub type UpgradeStep = fn(&mut Map<String, Value>);
 
-/// The steps, in order. The first one upgrades version 1. There are none yet.
-pub(crate) const UPGRADES: &[UpgradeStep] = &[];
+/// The steps, in order. The first one upgrades version 1.
+pub(crate) const UPGRADES: &[UpgradeStep] = &[join_model_choices];
+
+/// Version 1 had a `model`, and `model_options` with at most its `effort`. Version 2 has
+/// one `model_choice` instead, **which it needs.** An instance that version 1 doesn't
+/// allow never gets one, even if it already had that field, so its document still locks.
+fn join_model_choices(document: &mut Map<String, Value>) {
+    let Some(Value::Object(instances)) = document.get_mut("instances") else {
+        return;
+    };
+    for instance in instances.values_mut().filter_map(Value::as_object_mut) {
+        let Some(choice) = joined_choice(instance) else {
+            instance.remove("model_choice");
+            continue;
+        };
+        instance.remove("model");
+        instance.remove("model_options");
+        instance.insert("model_choice".into(), choice);
+    }
+}
+
+/// The choice in a version 1 instance, or `None` if version 1 doesn't allow it.
+fn joined_choice(instance: &Map<String, Value>) -> Option<Value> {
+    if instance.contains_key("model_choice") {
+        return None;
+    }
+    let options = instance.get("model_options")?.as_object()?;
+    let effort = options.get("effort");
+    match (instance.get("model")?, effort, options.len()) {
+        (Value::Null, None, 0) => Some(Value::Null),
+        (model @ Value::String(_), None, 0) => Some(json!({ "model": model, "effort": null })),
+        (model @ Value::String(_), Some(effort @ Value::String(_)), 1) => {
+            Some(json!({ "model": model, "effort": effort }))
+        }
+        _ => None,
+    }
+}
 
 /// The version that all these steps lead to.
 pub(crate) const fn current_version(upgrades: &[UpgradeStep]) -> u32 {

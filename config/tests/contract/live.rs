@@ -907,7 +907,7 @@ fn a_panic_while_finding_the_folders_problem_keeps_the_block() {
 /// Checks don't depend on which transport the saved settings work with.
 #[test]
 fn a_check_uses_an_available_transport_that_accepts_the_settings() {
-    let edit = |split: &mut AgentInstanceConfig| split.model = Some("app-only".into());
+    let edit = |split: &mut AgentInstanceConfig| split.model_choice = choice("app-only", None);
     let live = Live::with(split_host(), "split", Arc::new(Runner), edit);
     live.coordinator.before_launch(&id("split")).unwrap();
     live.coordinator.wait_idle(WAIT).unwrap();

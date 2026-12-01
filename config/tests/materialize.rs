@@ -588,11 +588,10 @@ exec /bin/sh -c "$4"
             ] {
                 let entry = f.edit("claude");
                 entry.inherit_credentials = Some(inherit);
-                entry.model = model.map(String::from);
-                entry.model_options.clear();
-                if let Some(effort) = effort {
-                    entry.model_options.insert("effort".into(), effort.into());
-                }
+                entry.model_choice = model.map(|model: &str| ModelChoice {
+                    model: model.into(),
+                    effort: effort.map(str::to_owned),
+                });
                 for action in [
                     LaunchAction::Session,
                     LaunchAction::Terminal(TerminalTrust::LeaveAll, SIZE),
@@ -640,8 +639,10 @@ exec /bin/sh -c "$4"
         entry
             .driver_fields
             .insert("auto_compact_window".into(), StoredValue::plain("300000"));
-        entry.model = Some("test-model".into());
-        entry.model_options.insert("effort".into(), "high".into());
+        entry.model_choice = Some(ModelChoice {
+            model: "test-model".into(),
+            effort: Some("high".into()),
+        });
         entry.extra_args = Some("--verbose".into());
         for action in [
             LaunchAction::Terminal(TerminalTrust::AnswerAll, SIZE),

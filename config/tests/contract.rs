@@ -417,11 +417,11 @@ fn every_change_error_has_its_agreed_code() {
         ),
         (
             MutationError::Invalid(InvalidSettings {
-                place: place("model"),
+                place: place("model_choice"),
                 problem: SettingsProblem::Blank,
             }),
             Code::Invalid,
-            Some("model"),
+            Some("model_choice"),
         ),
         (
             MutationError::Rejected {

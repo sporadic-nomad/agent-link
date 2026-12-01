@@ -15,6 +15,7 @@ use agent_link::agent::{
 };
 use agent_link::{Error, Result};
 use agent_link_config::Driver;
+use serde_json::{Value, json};
 
 /// A made-up agent. By default, it has only an ID.
 #[derive(Clone, Default)]
@@ -27,6 +28,8 @@ pub struct TestProfile {
     pub terminal_model: bool,
     /// A model that only terminal launches refuse.
     pub terminal_refused_model: Option<&'static str>,
+    /// An effort that only terminal launches refuse.
+    pub terminal_refused_effort: Option<&'static str>,
     /// Supply a distinct profile that leaves trust to the operator.
     pub leave_trust_copy: bool,
     /// Synthetic login-status command for tests that observe both subprocesses.
@@ -151,6 +154,10 @@ impl AgentProfile for TestProfile {
         if self.terminal_refused_model == Some(choice.model.as_str()) {
             return Err(Error::Unsupported("that model in terminals".into()));
         }
+        let effort = choice.effort.as_deref();
+        if effort.is_some() && effort == self.terminal_refused_effort {
+            return Err(Error::Unsupported("that effort in terminals".into()));
+        }
         self.check_choice(choice)?;
         Ok(vec!["--model".into(), choice.model.clone()])
     }
@@ -267,4 +274,26 @@ fn pairs(names: &[&str]) -> Vec<(String, String)> {
         .iter()
         .map(|name| (name.to_string(), "value".into()))
         .collect()
+}
+
+/// Values that aren't a model and its effort. A value with only one of them is never a
+/// choice.
+pub fn wrong_choices() -> Vec<Value> {
+    vec![
+        json!("private-value"),
+        json!(5),
+        json!({}),
+        json!({ "model": "private-value" }),
+        json!({ "effort": "private-value" }),
+        json!({ "effort": null }),
+        json!({ "model": null, "effort": null }),
+        json!({ "model": null, "effort": "private-value" }),
+        json!({ "model": 5, "effort": null }),
+        json!({ "model": "private-value", "effort": 5 }),
+        json!({ "model": "private-value", "effort": ["high"] }),
+        json!({ "model": "private-value", "effort": null, "speed": null }),
+        // Serde can also read a list as an object.
+        json!(["private-value", null]),
+        json!(["private-value", "high"]),
+    ]
 }

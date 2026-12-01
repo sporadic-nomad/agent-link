@@ -17,6 +17,7 @@ use crate::check::{InvalidSettings, SettingsPlace};
 use crate::driver::DriverRegistry;
 use crate::driver_check::DriverProblem;
 use crate::id::{InstanceId, McpServerId, RoleId};
+use crate::instance::ModelChoice;
 use crate::repository::{CommitOutcome, RepositoryError, SettingsCommit};
 use crate::secret_worker::Ticket;
 use crate::settings::AgentSettings;
@@ -169,21 +170,13 @@ pub enum SettingsMutation {
         /// Whether it gets them. Without a value, only built-in instances do.
         value: Option<bool>,
     },
-    /// Sets the model. A different one keeps only options that it's known to support.
-    SetInstanceModel {
+    /// Sets the model and its effort. **Nothing is kept from the old choice**, so always
+    /// send both.
+    SetInstanceModelChoice {
         /// The instance.
         instance_id: InstanceId,
-        /// Its model. Without one, the options are cleared too.
-        value: Option<String>,
-    },
-    /// Sets one of the model's options.
-    SetInstanceModelOption {
-        /// The instance.
-        instance_id: InstanceId,
-        /// For now, `effort` is the only one.
-        option: String,
-        /// Its value.
-        value: Option<String>,
+        /// Its choice. Without one, the agent uses its own default for both.
+        value: Option<ModelChoice>,
     },
     /// Adds a model to offer.
     AddCustomModel {
@@ -284,8 +277,7 @@ impl SettingsMutation {
             Self::SetInstanceConfigDir { .. } => "set_instance_config_dir",
             Self::SetInstanceExtraArgs { .. } => "set_instance_extra_args",
             Self::SetInstanceCredentialInheritance { .. } => "set_instance_credential_inheritance",
-            Self::SetInstanceModel { .. } => "set_instance_model",
-            Self::SetInstanceModelOption { .. } => "set_instance_model_option",
+            Self::SetInstanceModelChoice { .. } => "set_instance_model_choice",
             Self::AddCustomModel { .. } => "add_custom_model",
             Self::RemoveCustomModel { .. } => "remove_custom_model",
             Self::SetInstanceEnv { .. } => "set_instance_env",
@@ -436,7 +428,7 @@ impl MutationContext {
         self
     }
 
-    /// For a model or its options: each model in **this instance's** saved list, with the
+    /// For a model choice: each model in **this instance's** saved list, with the
     /// efforts that the agent says it supports. Leave out models if it doesn't say. An
     /// empty list means that it supports none.
     #[must_use]

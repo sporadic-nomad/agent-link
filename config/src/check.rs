@@ -38,9 +38,6 @@ pub const MAX_ENVIRONMENT: usize = 100;
 /// The most MCP servers in a document.
 pub const MAX_MCP_SERVERS: usize = 64;
 
-/// The only model option.
-pub(crate) const EFFORT: &str = "effort";
-
 /// Why a document can't be used. It holds only valid IDs, and never a value.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 #[error("{place}: {problem}")]
@@ -144,12 +141,6 @@ pub enum SettingsProblem {
     /// A variable or header isn't text or a secret.
     #[error("a value must be text")]
     NotText,
-    /// There's no such model option.
-    #[error("there's no such model option")]
-    UnknownOption,
-    /// There's a model option, but no model.
-    #[error("an option needs a model")]
-    NeedsModel,
     /// The role's instance isn't in the document.
     #[error("its instance doesn't exist")]
     NoInstance,
@@ -246,8 +237,10 @@ fn check_instance(
         None if is_account => return Err(("config_dir", Problem::Missing)),
         None => {}
     }
-    check_optional(&instance.model).map_err(at("model"))?;
-    check_model_options(instance).map_err(at("model_options"))?;
+    if let Some(choice) = &instance.model_choice {
+        check_text(&choice.model).map_err(at("model_choice"))?;
+        check_optional(&choice.effort).map_err(at("model_choice"))?;
+    }
     check_custom_models(instance).map_err(at("custom_models"))?;
     check_optional(&instance.extra_args).map_err(at("extra_args"))?;
     if instance.environment.len() > MAX_ENVIRONMENT {
@@ -345,19 +338,6 @@ fn check_folder(folder: &str) -> Result {
     } else {
         Err(Problem::InvalidFolder)
     }
-}
-
-fn check_model_options(instance: &AgentInstanceConfig) -> Result {
-    for (option, value) in &instance.model_options {
-        if option != EFFORT {
-            return Err(Problem::UnknownOption);
-        }
-        check_text(value)?;
-    }
-    if instance.model.is_none() && !instance.model_options.is_empty() {
-        return Err(Problem::NeedsModel);
-    }
-    Ok(())
 }
 
 fn check_custom_models(instance: &AgentInstanceConfig) -> Result {

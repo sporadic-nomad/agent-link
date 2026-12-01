@@ -369,8 +369,7 @@ impl Rows<'_> {
             customized: is_customized(it),
             program: it.program.clone(),
             config_dir: it.config_dir.clone(),
-            model: it.model.clone(),
-            model_options: it.model_options.clone(),
+            model_choice: it.model_choice.clone(),
             custom_models: it.custom_models.clone(),
             extra_args: it.extra_args.clone(),
             inherit_credentials: it.inherit_credentials,
@@ -812,21 +811,12 @@ fn preview(preview: &LaunchPreview) -> PreviewSnapshot {
         text: chip.text.clone(),
         tooltip: chip.tooltip.clone(),
         remove: match &chip.remove {
-            ChipRemoval::SetInstanceModel { instance_id, value } => {
-                ChipRemovalSnapshot::SetInstanceModel {
+            ChipRemoval::SetInstanceModelChoice { instance_id, value } => {
+                ChipRemovalSnapshot::SetInstanceModelChoice {
                     instance_id: instance_id.clone(),
-                    value: *value,
+                    value: value.clone(),
                 }
             }
-            ChipRemoval::SetInstanceModelOption {
-                instance_id,
-                option,
-                value,
-            } => ChipRemovalSnapshot::SetInstanceModelOption {
-                instance_id: instance_id.clone(),
-                option: (*option).to_owned(),
-                value: *value,
-            },
         },
     });
     PreviewSnapshot::Ready {
@@ -857,7 +847,8 @@ fn models(
             (ModelsStatus::NotSupported, Vec::new(), None)
         }
         Some(Ok(list)) => {
-            let hidden = default.filter(|alias| it.model.as_deref() != Some(alias));
+            let chosen = it.model_choice.as_ref().map(|it| it.model.as_str());
+            let hidden = default.filter(|alias| chosen != Some(alias));
             let models = list.models.iter();
             let models = models
                 .filter(|model| Some(model.id.as_str()) != hidden)

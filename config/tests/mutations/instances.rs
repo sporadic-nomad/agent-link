@@ -213,8 +213,7 @@ fn a_reset_clears_everything_except_roles() {
             "enabled": false,
             "program": "other",
             "config_dir": folder,
-            "model": "model",
-            "model_options": { "effort": "deep" },
+            "model_choice": { "model": "model", "effort": "deep" },
             "custom_models": ["mine"],
             "extra_args": "--flag",
             "inherit_credentials": false,
@@ -371,28 +370,38 @@ fn invalid_simple_settings_are_refused() {
         ("program", "~/robot", InvalidProgram),
         ("extra_args", " ", Blank),
         ("extra_args", "--key private-value\0", Nul),
-        ("model", " ", Blank),
-        ("model", "private-value\0", Nul),
     ] {
         let error = engine.refuse(set(kind, "robot", text));
         assert_eq!(error, invalid("robot", kind, problem), "{kind} {problem:?}");
+    }
+    for (model, problem) in [
+        ("", Blank),
+        (" ", Blank),
+        ("private-value\0", Nul),
+        (long.as_str(), TooLarge),
+    ] {
+        for effort in [json!(null), json!("deep")] {
+            let error = engine.refuse(choose("robot", model, effort));
+            let expected = invalid("robot", "model_choice", problem);
+            assert_eq!(error, expected, "{problem:?}");
+        }
     }
 }
 
 // Models
 
-fn set_effort(instance: &str, value: impl Into<Value>) -> Value {
-    json!({
-        "type": "set_instance_model_option", "instance_id": instance, "option": "effort",
-        "value": value.into(),
-    })
+fn choice(model: &str, effort: impl Into<Value>) -> Value {
+    json!({ "model": model, "effort": effort.into() })
+}
+
+fn choose(instance: &str, model: &str, effort: impl Into<Value>) -> Value {
+    set("model_choice", instance, choice(model, effort))
 }
 
 /// An engine with these saved model details, where `robot` uses `old` with this effort.
 fn with_models(effort: &str, models: &[(&str, &[&str])]) -> Engine {
     let mut engine = Engine::with(|saved| {
-        saved["instances"]["robot"]["model"] = json!("old");
-        saved["instances"]["robot"]["model_options"] = json!({ "effort": effort });
+        saved["instances"]["robot"]["model_choice"] = choice("old", effort);
     });
     let models = models
         .iter()
@@ -402,110 +411,93 @@ fn with_models(effort: &str, models: &[(&str, &[&str])]) -> Engine {
 }
 
 #[test]
-fn a_new_model_keeps_only_an_effort_that_it_is_known_to_support() {
-    let models: &[(&str, &[&str])] = &[
-        ("both", &["brisk", "deep", "extreme"]),
-        ("brisk only", &["brisk"]),
-        ("none", &[]),
-    ];
-    for (model, effort, kept) in [
-        ("both", "brisk", true),
-        ("both", "deep", true),
-        ("brisk only", "brisk", true),
-        ("brisk only", "deep", false),
-        ("none", "brisk", false),
-        // Nothing is known about this one.
-        ("unknown", "brisk", false),
-        // The model supports it, but launches don't.
-        ("both", "extreme", false),
-        // It's the same model, so nothing changes.
-        ("old", "brisk", true),
-        (" old ", "brisk", true),
+fn a_choice_always_replaces_the_model_and_the_effort() {
+    // `new` supports the old effort, but the choice doesn't ask for it.
+    let models: &[(&str, &[&str])] = &[("old", &["brisk", "deep"]), ("new", &["brisk", "deep"])];
+    for (model, effort) in [
+        ("new", json!(null)),
+        ("new", json!("deep")),
+        ("new", json!("brisk")),
+        ("old", json!(null)),
+        ("old", json!("deep")),
+        ("old", json!("brisk")),
+        ("unknown", json!(null)),
+        ("unknown", json!("deep")),
     ] {
-        let engine = with_models(effort, models);
-        engine.change(set("model", "robot", model));
+        let engine = with_models("brisk", models);
+        engine.change(choose("robot", model, effort.clone()));
         let saved = engine.instance("robot");
-        assert_eq!(saved["model"], json!(model.trim()));
-        let expected = if kept {
-            json!({ "effort": effort })
-        } else {
-            json!({})
-        };
-        assert_eq!(saved["model_options"], expected, "{model} {effort}");
+        assert_eq!(saved["model_choice"], choice(model, effort));
     }
-}
-
-#[test]
-fn clearing_the_model_clears_its_options() {
-    let engine = with_models("brisk", &[("old", &["brisk"])]);
-    engine.change(set("model", "robot", Value::Null));
+    let engine = with_models("brisk", models);
+    engine.change(choose("robot", "  new ", " deep\t"));
     let saved = engine.instance("robot");
-    assert_eq!(
-        (&saved["model"], &saved["model_options"]),
-        (&Value::Null, &json!({}))
-    );
+    assert_eq!(saved["model_choice"], choice("new", "deep"));
+    engine.change(set("model_choice", "robot", Value::Null));
+    assert_eq!(engine.instance("robot")["model_choice"], Value::Null);
 }
 
 #[test]
 fn an_effort_needs_a_model_and_launch_that_support_it() {
-    let models: &[(&str, &[&str])] = &[("brisk only", &["brisk"]), ("none", &[])];
-    let engine = with_models("brisk", models);
-    let unsupported = rejected("robot", "model_options", ChangeProblem::UnsupportedEffort);
+    let models: &[(&str, &[&str])] = &[
+        ("brisk only", &["brisk"]),
+        ("none", &[]),
+        ("extreme", &["extreme"]),
+    ];
+    let unsupported = rejected("robot", "model_choice", ChangeProblem::UnsupportedEffort);
     for (model, effort, allowed) in [
         ("brisk only", "brisk", true),
-        ("brisk only", " brisk ", true),
+        (" brisk only ", " brisk ", true),
         ("brisk only", "deep", false),
+        (" brisk only ", " deep ", false),
         ("none", "brisk", false),
+        // The model supports it, but launches don't.
+        ("extreme", "extreme", false),
         // The agent doesn't say, so launches decide.
         ("unknown", "brisk", true),
         ("unknown", "deep", true),
         ("unknown", "extreme", false),
         ("unknown", "", false),
+        ("unknown", "private-value", false),
     ] {
-        engine.change(set("model", "robot", model));
+        let engine = with_models("brisk", models);
         if allowed {
-            engine.change(set_effort("robot", effort));
+            engine.change(choose("robot", model, effort));
             let saved = engine.instance("robot");
-            assert_eq!(saved["model_options"], json!({ "effort": effort.trim() }));
+            assert_eq!(saved["model_choice"], choice(model.trim(), effort.trim()));
         } else {
-            let error = engine.refuse(set_effort("robot", effort));
+            // The model isn't saved without its effort.
+            let error = engine.refuse(choose("robot", model, effort));
             assert_eq!(error, unsupported, "{model} {effort}");
         }
-        engine.change(set_effort("robot", Value::Null));
-        assert_eq!(engine.instance("robot")["model_options"], json!({}));
-        engine.change(set_effort("robot", Value::Null));
+        // Every model can use its own default.
+        engine.change(choose("robot", model, Value::Null));
     }
-
-    engine.change(set("model", "robot", Value::Null));
-    let error = engine.refuse(set_effort("robot", "brisk"));
-    let no_model = invalid("robot", "model_options", SettingsProblem::NeedsModel);
-    assert_eq!(error, no_model);
-    for value in [json!("text"), Value::Null] {
-        let error = engine.refuse(json!({
-            "type": "set_instance_model_option", "instance_id": "robot",
-            "option": "private-value", "value": value,
-        }));
-        let unknown = invalid("robot", "model_options", SettingsProblem::UnknownOption);
-        assert_eq!(error, unknown);
-    }
+    // A saved choice isn't an exception.
+    let engine = with_models("deep", &[("old", &["brisk"])]);
+    let error = engine.refuse(choose("robot", "old", "deep"));
+    assert_eq!(error, unsupported);
 }
 
 #[test]
 fn a_model_needs_a_launch_that_can_use_it() {
     let engine = Engine::with(|saved| {
-        saved["instances"]["opencode"]["model"] = json!("saved");
+        saved["instances"]["opencode"]["model_choice"] = choice("saved", Value::Null);
         saved["instances"]["opencode"]["custom_models"] = json!(["saved"]);
     });
     for driver in ["opencode", "antigravity", "cursor"] {
         let problem = ChangeProblem::NoModelChoice;
-        let error = engine.refuse(set("model", driver, "model"));
-        assert_eq!(error, rejected(driver, "model", problem.clone()));
+        for model in ["model", "saved"] {
+            let error = engine.refuse(choose(driver, model, Value::Null));
+            let expected = rejected(driver, "model_choice", problem.clone());
+            assert_eq!(error, expected);
+        }
         let add = json!({ "type": "add_custom_model", "instance_id": driver, "model": "m" });
         let error = engine.refuse(add);
         assert_eq!(error, rejected(driver, "custom_models", problem));
     }
     // Saved ones can still be cleared.
-    engine.change(set("model", "opencode", Value::Null));
+    engine.change(set("model_choice", "opencode", Value::Null));
     engine.change(json!({
         "type": "remove_custom_model", "instance_id": "opencode", "model": "saved",
     }));
@@ -524,7 +516,7 @@ fn custom_models_can_be_added_and_removed_without_changing_the_model() {
     engine.change(custom("add", " other/second "));
     let saved = engine.instance("robot");
     assert_eq!(saved["custom_models"], json!(["first", "other/second"]));
-    assert_eq!(saved["model"], Value::Null);
+    assert_eq!(saved["model_choice"], Value::Null);
     for (model, problem) in [
         ("first", SettingsProblem::Duplicate),
         (" first", SettingsProblem::Duplicate),
@@ -535,13 +527,11 @@ fn custom_models_can_be_added_and_removed_without_changing_the_model() {
         assert_eq!(error, invalid("robot", "custom_models", problem));
     }
 
-    engine.change(set("model", "robot", "first"));
-    engine.change(set_effort("robot", "deep"));
+    engine.change(choose("robot", "first", "deep"));
     engine.change(custom("remove", "first"));
     let saved = engine.instance("robot");
     assert_eq!(saved["custom_models"], json!(["other/second"]));
-    assert_eq!(saved["model"], json!("first"));
-    assert_eq!(saved["model_options"], json!({ "effort": "deep" }));
+    assert_eq!(saved["model_choice"], choice("first", "deep"));
     for missing in ["first", "second", "private-value"] {
         let error = engine.refuse(custom("remove", missing));
         assert_eq!(error, MutationError::NotFound(MissingItem::CustomModel));

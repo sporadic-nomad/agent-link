@@ -4,7 +4,7 @@ mod keys;
 mod layers;
 mod preview;
 
-use agent_link::agent::{AgentProfile, ModelChoice};
+use agent_link::agent::AgentProfile;
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -12,8 +12,8 @@ use std::sync::Arc;
 
 use crate::{
     AccountDecision, AgentInstanceConfig, AgentSettings, DriverDescriptor, DriverProblem,
-    DriverSetting, FieldTarget, Host, InstanceId, McpServerId, RoleId, StoredValue, Transport,
-    TransportSupport,
+    DriverSetting, FieldTarget, Host, InstanceId, McpServerId, ModelChoice, RoleId, StoredValue,
+    Transport, TransportSupport,
 };
 pub use layers::{LaunchOverrides, LaunchPatch, LaunchTarget};
 pub use preview::{ArgvChip, ChipRemoval, LaunchPreview};
@@ -118,7 +118,7 @@ pub enum ResolveError {
     /// The model can't be selected on this transport.
     #[error("this model choice is unsupported")]
     UnsupportedModel,
-    /// No model, an unsupported effort, or contrary saved model information.
+    /// An unsupported effort, or contrary saved model information.
     #[error("this effort is unsupported for the selected model or transport")]
     UnsupportedEffort,
     /// A nonempty MCP subset was requested on a transport without support.
@@ -332,14 +332,7 @@ fn resolve_for(
     if status.installed == Some(false) {
         return Err(ResolveError::MissingProgram);
     }
-    let choices = layers::choices(
-        instance,
-        &layers,
-        status,
-        driver,
-        support,
-        changes.effort_inherited,
-    )?;
+    let choices = layers::choices(instance, &layers, status, driver, support)?;
     let field_args = arguments::field_args(driver, profile.as_ref(), instance, transport)?;
     let args = extra_args(
         driver,
