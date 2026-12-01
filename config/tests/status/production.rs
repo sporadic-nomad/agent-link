@@ -454,3 +454,38 @@ fn queued_extra_account_lookup_keeps_its_admitting_version_after_discovery_fails
         (2, Err(ModelProbeError::NoModels))
     );
 }
+
+/// An extra account's check can have two steps. If it's withdrawn during the first, it must
+/// not read the settings before the second.
+#[test]
+fn a_check_withdrawn_between_its_steps_restarts_nothing() {
+    let mut p = Programs::new();
+    let extra = id("robot_0123456789abcdef");
+    let folder = p.root.path().join("account");
+    fs::create_dir(&folder).unwrap();
+    let mut it = p.settings.instances[&id("robot")].clone();
+    it.enabled = true;
+    it.config_dir = Some(folder.to_str().unwrap().into());
+    p.settings.instances.insert(extra.clone(), it);
+    p.save(1);
+    let (tx, calls) = mpsc::channel();
+    let runner = Arc::new(Runner(tx));
+    let c = StatusCoordinator::with_runner(p.store.clone(), runner, Instant::now, |_| {}).unwrap();
+    c.refresh(&extra).unwrap();
+    let first_step = || {
+        let Call::Status(which, true, reply) = calls.recv_timeout(WAIT).unwrap() else {
+            panic!("expected a version check")
+        };
+        assert_eq!(which, extra);
+        reply
+    };
+    let reply = first_step();
+    p.repo.next_load(Some(RepositoryError::Unavailable));
+    assert_eq!(c.settings_changed(), Err(CheckFailure::Settings));
+    reply.send(available()).unwrap();
+    c.wait_idle(WAIT).unwrap();
+    assert!(calls.try_recv().is_err(), "it was restarted");
+    c.settings_changed().unwrap();
+    drop(first_step());
+    c.shutdown();
+}

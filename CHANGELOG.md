@@ -17,7 +17,11 @@ format. Versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   account's folder is blocked, including when it's shared. Changes to MCP servers have
   their final form, but fail with `McpUnavailable` for now. If a change's error has a
   code, that change wasn't saved. If a snapshot showed a check or lookup, a notice says
-  when it ends, even if the settings couldn't be read. **Plain values in fields that this version doesn't know are
+  when it ends. If the settings couldn't be read or were locked, that's
+  `CheckChange::Withdrawn`, so `Status` always means that a check finished. Withdrawn
+  work stays paused until one of the host's own calls reads the settings. A withdrawn
+  run that's still going never restarts it, because that could repeat without a limit.
+  **Plain values in fields that this version doesn't know are
   shown, and could be secrets.** That's a deliberate decision for v1.
   [Settings snapshots](docs/workspace-crates.md#settings-snapshots)
 

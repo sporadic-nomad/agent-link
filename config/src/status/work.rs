@@ -115,7 +115,7 @@ impl Shared {
             let job = match next {
                 Ok(job) => job,
                 Err(id) => {
-                    self.announce(CheckChange::Status(id));
+                    self.announce(CheckChange::Withdrawn(id));
                     self.state().running -= 1;
                     self.changed.notify_all();
                     continue;
@@ -163,11 +163,24 @@ impl Shared {
     fn announce(&self, change: CheckChange) {
         let _ = catch_unwind(AssertUnwindSafe(|| (self.notify)(change)));
     }
+    /// Whether this job is still current, after it has read the settings. **A job that isn't
+    /// current never reads them**, because a read that works restarts withdrawn work, and
+    /// only the host's own calls can do that. Otherwise, each withdrawn run could restart
+    /// the next one, without a limit.
+    ///
+    /// All of a job's reads must use this, or [`valid`](Self::valid), which takes the gate.
+    /// No other read can withdraw the job between these steps while the gate is held.
+    fn sync_for(&self, job: &Job) -> bool {
+        // A closure, so that the state is unlocked again before the read.
+        let is_current = || self.state().current(job);
+        is_current() && self.sync_under_gate().is_ok() && is_current()
+    }
     fn valid(&self, job: &Job) -> bool {
-        self.sync().is_ok() && self.state().current(job)
+        let _gate = self.publish.lock().unwrap();
+        self.sync_for(job)
     }
     fn execute(&self, job: &Job) {
-        if self.sync().is_err() {
+        if !self.valid(job) {
             return;
         }
         let state = self.state();
@@ -257,8 +270,7 @@ impl Shared {
         // the observed version before attempting that protected action.
         if version_only && observed.blocked.is_none() && observed.program == ProgramState::Available
         {
-            self.sync()?;
-            if !self.state().current(job) {
+            if !self.valid(job) {
                 return Err(CheckFailure::Unavailable);
             }
             let launch = self.resolve(&job.id, settings, observed.cli_version)?;
@@ -277,7 +289,7 @@ impl Shared {
         let now = (self.now)();
         {
             let _gate = self.publish.lock().unwrap();
-            if self.sync_under_gate().is_err() {
+            if !self.sync_for(job) {
                 return;
             }
             let mut state = self.state();
@@ -385,7 +397,7 @@ impl Shared {
         // manual refresh can upgrade a queued cache read before this decision.
         let reused = {
             let _gate = self.publish.lock().unwrap();
-            if self.sync_under_gate().is_err() {
+            if !self.sync_for(job) {
                 return;
             }
             let mut state = self.state();
@@ -471,7 +483,7 @@ impl Shared {
     ) {
         let announce = loop {
             let _gate = self.publish.lock().unwrap();
-            if self.sync_under_gate().is_err() || !self.state().current(job) {
+            if !self.sync_for(job) {
                 return;
             }
             match self.store.repository.save_model_cache(
@@ -488,7 +500,7 @@ impl Shared {
                     break Self::complete_row(slot, row, true);
                 }
                 Ok(CommitOutcome::Conflict) => {
-                    if self.sync_under_gate().is_err() || !self.state().current(job) {
+                    if !self.sync_for(job) {
                         return;
                     }
                     match self.read_row(&job.id) {
@@ -536,7 +548,7 @@ impl Shared {
     fn cache_error(&self, job: &Job) {
         let announce = {
             let _gate = self.publish.lock().unwrap();
-            self.sync_under_gate().is_ok() && self.fail_cache(job)
+            self.sync_for(job) && self.fail_cache(job)
         };
         if announce {
             self.announce(CheckChange::Models(job.id.clone()));

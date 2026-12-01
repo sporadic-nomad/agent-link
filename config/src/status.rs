@@ -142,11 +142,16 @@ pub struct StoredModelCache {
 /// A callback tells the host which snapshot to reload. It contains no settings or output.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CheckChange {
-    /// A current status check finished, including a failure. Or the settings couldn't be
-    /// read or were locked, which withdrew a check or lookup that
-    /// [`observe`](StatusCoordinator::observe) had shown. Nothing restarts it until the
-    /// settings are read again.
+    /// A current status check finished, including a failure. **This always means that one
+    /// finished.** It also ends a shown lookup that the check cancelled.
     Status(InstanceId),
+    /// The settings couldn't be read or were locked, which withdrew a check or lookup that
+    /// [`observe`](StatusCoordinator::observe) had shown. Its result no longer counts.
+    /// **It stays paused until one of the host's own calls reads the settings**, because
+    /// the withdrawn run never restarts it. Such a read can restart it, so limit how often
+    /// this notice leads to one. Otherwise, reads that keep failing can restart checks
+    /// without a limit.
+    Withdrawn(InstanceId),
     /// A current model result or cache failure became available.
     Models(InstanceId),
 }
@@ -327,7 +332,9 @@ impl StatusCoordinator {
         })
     }
     /// Every exit requests newer status. A failed exit preserves outstanding lookup triggers.
-    /// A settings read error suspends the recorded request until the next successful sync.
+    /// A settings read error pauses the recorded request until one of the host's own calls
+    /// reads the settings. Publish a snapshot afterwards, so that a later
+    /// [`Withdrawn`](CheckChange::Withdrawn) notice isn't left out.
     pub fn sign_in_exited(
         &self,
         ticket: SignInTicket,

@@ -628,3 +628,71 @@ fn unreadable_check_after_a_rename_preserves_the_unpublished_version() {
         (observed, 2, Err(ModelProbeError::NoModels))
     );
 }
+
+/// Reads fail and work again while a lookup reads its saved row. Neither a row nor an error
+/// from that read may restart the withdrawn work.
+#[test]
+fn a_lookup_withdrawn_while_it_reads_its_row_restarts_nothing() {
+    for read_fails in [false, true] {
+        let f = Fixture::new(&["pi"]);
+        let pi = id("pi");
+        f.coordinator.refresh(&pi).unwrap();
+        let (repo, coordinator) = (f.repo.clone(), Arc::downgrade(&f.coordinator));
+        f.repo.before_cache_read(move || {
+            repo.next_load(Some(RepositoryError::Unavailable));
+            let synced = coordinator.upgrade().unwrap().settings_changed();
+            assert_eq!(synced, Err(CheckFailure::Settings));
+            if read_fails {
+                repo.fail_next_cache_read();
+            }
+        });
+        f.status().send(available()).unwrap();
+        f.coordinator.wait_idle(WAIT).unwrap();
+        assert!(f.calls.try_recv().is_err(), "it was restarted");
+        assert!(f.repo.load_model_cache(&pi).unwrap().is_none());
+
+        // The host's own read does restart it, with the same request for new models.
+        f.coordinator.settings_changed().unwrap();
+        f.status().send(available()).unwrap();
+        f.models().send(Err(ModelProbeError::NoModels)).unwrap();
+        f.coordinator.wait_idle(WAIT).unwrap();
+        assert!(f.repo.load_model_cache(&pi).unwrap().is_some());
+    }
+}
+
+/// A worker takes the fourth check while a failing load still has the gate. That load then
+/// withdraws it before it can start.
+#[test]
+fn a_check_withdrawn_before_it_starts_restarts_nothing() {
+    let f = Fixture::new(&["claude", "codex", "opencode", "pi"]);
+    f.coordinator.start().unwrap();
+    let mut held: Vec<_> = (0..3)
+        .map(|_| match f.calls.recv_timeout(WAIT).unwrap() {
+            Call::Status(_, _, reply) => reply,
+            _ => panic!("expected status"),
+        })
+        .collect();
+
+    let (reached, is_reached) = mpsc::channel();
+    let (go_on, may_go_on) = mpsc::channel();
+    f.repo.next_load(Some(RepositoryError::Unavailable));
+    f.repo.after_load(move || {
+        reached.send(()).unwrap();
+        may_go_on.recv_timeout(WAIT).unwrap();
+    });
+    let coordinator = f.coordinator.clone();
+    let failing = std::thread::spawn(move || coordinator.settings_changed());
+    is_reached.recv_timeout(WAIT).unwrap();
+    // Without its reply, the runner panics. That frees its worker without a read. If the
+    // worker needs longer than this to take the check, the test still passes.
+    drop(held.pop());
+    std::thread::sleep(Duration::from_millis(200));
+    go_on.send(()).unwrap();
+    assert_eq!(failing.join().unwrap(), Err(CheckFailure::Settings));
+
+    for reply in held {
+        reply.send(available()).unwrap();
+    }
+    f.coordinator.wait_idle(WAIT).unwrap();
+    assert!(f.calls.try_recv().is_err(), "it was restarted");
+}

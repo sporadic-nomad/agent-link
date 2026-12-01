@@ -210,6 +210,10 @@ impl CheckRunner for Paused {
     ) -> Result<CheckEvidence, CheckFailure> {
         if !self.pauses_lookups {
             self.pause();
+            // Like the real runner, which asks this before and between its commands.
+            if !valid() {
+                return Err(CheckFailure::Unavailable);
+            }
         }
         let mut found = Runner.status(launch, version_only, valid)?;
         if self.is_missing.load(Ordering::SeqCst) {
@@ -223,10 +227,11 @@ impl CheckRunner for Paused {
         _: &ResolvedLaunch,
         _: &str,
         _: Duration,
-        _: &dyn Fn() -> bool,
+        valid: &dyn Fn() -> bool,
     ) -> Result<ModelList, LookupFailure> {
         if self.pauses_lookups {
             self.pause();
+            valid();
         }
         Ok(list(self.lookups.fetch_add(1, Ordering::SeqCst)))
     }
@@ -611,6 +616,7 @@ fn is_shown(live: &Live) -> (bool, bool) {
 fn a_workers_failed_load_ends_the_work_that_was_shown() {
     let robot = || id("robot");
     let status = || CheckChange::Status(robot());
+    let withdrawn = || CheckChange::Withdrawn(robot());
     for is_lookup in [false, true] {
         let (runner, started, release) = Paused::new(is_lookup);
         let live = Live::with(robot_host(), "robot", runner, |_| {});
@@ -622,7 +628,7 @@ fn a_workers_failed_load_ends_the_work_that_was_shown() {
         assert_eq!(is_shown(&live), (!is_lookup, is_lookup));
         live.repository.next_load(Some(RepositoryError::Unreadable));
         release.send(()).unwrap();
-        assert_eq!(live.last_notices(), [status()]);
+        assert_eq!(live.last_notices(), [withdrawn()]);
 
         // Nothing is running until the next snapshot, which restarts it.
         assert!(is_shown(&live).0);
@@ -637,11 +643,13 @@ fn a_workers_failed_load_ends_the_work_that_was_shown() {
     }
 }
 
-/// Other calls can also stop work. The notice doesn't wait for an action that's running.
+/// Other calls can also stop work. The notice doesn't wait for an action that's running,
+/// and that action never restarts the work. Only another call does.
 #[test]
 fn a_callers_failed_load_ends_the_work_that_was_shown() {
     let robot = || id("robot");
     let status = || CheckChange::Status(robot());
+    let withdrawn = || CheckChange::Withdrawn(robot());
     for is_lookup in [false, true] {
         let (runner, started, release) = Paused::new(is_lookup);
         let live = Live::with(robot_host(), "robot", runner, |_| {});
@@ -654,14 +662,66 @@ fn a_callers_failed_load_ends_the_work_that_was_shown() {
         live.repository.next_load(Some(RepositoryError::Unreadable));
         let failed = live.coordinator.status(&robot());
         assert_eq!(failed.unwrap_err(), CheckFailure::Settings);
-        assert_eq!(live.notice(), status());
+        assert_eq!(live.notice(), withdrawn());
 
-        // The action that was running then loads the settings, which restarts the work.
         drop(release);
+        assert!(live.last_notices().is_empty());
+        assert!(started.try_recv().is_err());
+        assert!(is_shown(&live).0);
         let restarted = [status(), CheckChange::Models(robot())];
         assert_eq!(live.last_notices(), restarted);
         assert_eq!(is_shown(&live), (false, false));
     }
+}
+
+/// Reads fail and then work again during each action. Before, each action restarted the
+/// next one, without a limit.
+#[test]
+fn withdrawn_work_restarts_only_when_the_host_reads_the_settings() {
+    let robot = || id("robot");
+    for is_lookup in [false, true] {
+        let (runner, started, release) = Paused::new(is_lookup);
+        let live = Live::with(robot_host(), "robot", runner, |_| {});
+        live.coordinator.refresh(&robot()).unwrap();
+        for _ in 0..12 {
+            started.recv_timeout(WAIT).unwrap();
+            live.snapshot();
+            live.repository.next_load(Some(RepositoryError::Unreadable));
+            assert!(live.coordinator.settings_changed().is_err());
+            release.send(()).unwrap();
+            let notices = live.last_notices();
+            assert_eq!(notices.last(), Some(&CheckChange::Withdrawn(robot())));
+            assert!(started.try_recv().is_err(), "the old action restarted it");
+            live.coordinator.settings_changed().unwrap();
+        }
+        // This one can finish.
+        started.recv_timeout(WAIT).unwrap();
+        release.send(()).unwrap();
+        let notices = live.last_notices();
+        assert_eq!(notices.last(), Some(&CheckChange::Models(robot())));
+        assert!(!notices.contains(&CheckChange::Withdrawn(robot())));
+    }
+}
+
+/// A run that's still current does read the settings, so it notices a new revision.
+#[test]
+fn a_current_run_still_notices_another_engines_change() {
+    let (runner, started, release) = Paused::new(false);
+    let mut live = Live::with(robot_host(), "robot", runner, |_| {});
+    let robot = id("robot");
+    live.coordinator.refresh(&robot).unwrap();
+    started.recv_timeout(WAIT).unwrap();
+    live.settings.instances.get_mut(&robot).unwrap().extra_args = Some("--new".into());
+    live.save(2);
+    release.send(()).unwrap();
+    // Its result is for the old settings, so it's checked again.
+    started.recv_timeout(WAIT).unwrap();
+    release.send(()).unwrap();
+    let expected = [
+        CheckChange::Status(robot.clone()),
+        CheckChange::Models(robot),
+    ];
+    assert_eq!(live.last_notices(), expected);
 }
 
 /// Without a snapshot, nobody needs to know.
@@ -691,8 +751,10 @@ fn a_failed_load_ends_shown_work_that_was_replaced() {
     live.repository.next_load(Some(RepositoryError::Unreadable));
     let exited = live.coordinator.sign_in_exited(ticket, None);
     assert_eq!(exited, Err(CheckFailure::Settings));
-    assert_eq!(live.notice(), CheckChange::Status(robot.clone()));
+    assert_eq!(live.notice(), CheckChange::Withdrawn(robot.clone()));
     drop(release);
+    assert!(live.last_notices().is_empty());
+    assert!(is_shown(&live).0);
     let restarted = [
         CheckChange::Status(robot.clone()),
         CheckChange::Models(robot),
