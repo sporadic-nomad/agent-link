@@ -1120,6 +1120,62 @@ fn only_active_routing_switches_affect_the_command_and_keys() {
 }
 
 #[test]
+fn an_instance_has_the_binding_that_its_launches_would_have() {
+    let mut f = Fixture::new();
+    f.account(ACCOUNT, "/accounts/one");
+    let current = |f: &Fixture, s: &str| instance_binding(&f.host, &f.settings, &id(s));
+    for s in ["robot", ACCOUNT] {
+        let mut seen = std::collections::BTreeSet::new();
+        for edit in [
+            (|_| {}) as fn(&mut AgentInstanceConfig),
+            |i| i.config_dir = Some("/accounts/two".into()),
+            |i| i.inherit_credentials = Some(false),
+            |i| i.inherit_credentials = Some(true),
+            |i| {
+                i.environment
+                    .push(NamedValue::new("ENDPOINT", secret("endpoint")))
+            },
+            |i| {
+                i.driver_fields
+                    .insert("flag".into(), StoredValue::plain(true));
+            },
+        ] {
+            edit(f.edit(s));
+            let binding = current(&f, s).unwrap();
+            assert_eq!(&binding, f.launch(s).binding());
+            seen.insert(binding.account_key);
+        }
+        assert!(seen.len() >= 5, "{s}: {seen:?}");
+
+        // No launch can use these, but they aren't part of the binding.
+        let before = current(&f, s).unwrap();
+        let instance = f.edit(s);
+        instance.extra_args = Some("--owned".into());
+        instance.model_choice = choice("base", Some("unavailable"));
+        instance.program = Some("two words".into());
+        assert!(f.get(direct(s), AppSession, &[], None).is_err());
+        assert_eq!(current(&f, s), Ok(before.clone()));
+        // A different account is still noticed.
+        f.edit(s).config_dir = Some("/accounts/three".into());
+        assert_ne!(current(&f, s).unwrap(), before);
+    }
+}
+
+#[test]
+fn an_instance_that_cannot_be_used_has_no_binding() {
+    let mut f = Fixture::new();
+    let current = |f: &Fixture, s: &str| instance_binding(&f.host, &f.settings, &id(s));
+    f.edit("robot").enabled = false;
+    assert_eq!(current(&f, "robot"), Err(ResolveError::Disabled));
+    f.edit("robot").enabled = true;
+    f.edit("robot").driver_id = "unknown".into();
+    assert_eq!(current(&f, "robot"), Err(ResolveError::Unavailable));
+    f.settings.instances.remove(&id("robot"));
+    let missing = ResolveError::MissingInstance(id("robot"));
+    assert_eq!(current(&f, "robot"), Err(missing));
+}
+
+#[test]
 fn combined_field_and_operator_args_obey_the_profile_on_both_transports() {
     let mut f = Fixture::new();
     f.edit("robot")

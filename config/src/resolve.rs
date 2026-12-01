@@ -283,6 +283,68 @@ pub fn resolve_pinned(
     )
 }
 
+/// The binding that this instance's launches have now. It only fails if the instance is
+/// missing, turned off, or its driver isn't registered. **Every setting that isn't part of
+/// the binding is ignored,** even one that no launch could use. So before starting a launch
+/// that was resolved earlier, use this to check that it's still for the same account.
+pub fn instance_binding(
+    host: &Host,
+    settings: &AgentSettings,
+    id: &InstanceId,
+) -> Result<ConversationBinding, ResolveError> {
+    let usable = usable(host, settings, id)?;
+    let profile = usable.profile.as_ref();
+    Ok(binding(usable.instance, id, usable.driver, profile))
+}
+
+struct Usable<'a> {
+    instance: &'a AgentInstanceConfig,
+    driver: &'a DriverDescriptor,
+    profile: &'a Arc<dyn AgentProfile>,
+}
+
+fn usable<'a>(
+    host: &'a Host,
+    settings: &'a AgentSettings,
+    id: &InstanceId,
+) -> Result<Usable<'a>, ResolveError> {
+    let instance = settings
+        .instances
+        .get(id)
+        .ok_or_else(|| ResolveError::MissingInstance(id.clone()))?;
+    let drivers = host.drivers();
+    let driver = instance.driver(drivers).ok_or(ResolveError::Unavailable)?;
+    let profile = drivers.profile(&driver.id).expect("registered driver");
+    if !instance.enabled {
+        return Err(ResolveError::Disabled);
+    }
+    Ok(Usable {
+        instance,
+        driver,
+        profile,
+    })
+}
+
+/// By default, only built-in instances inherit credentials.
+fn inherits(instance: &AgentInstanceConfig, id: &InstanceId) -> bool {
+    let is_account = id.as_str() != instance.driver_id;
+    instance.inherit_credentials.unwrap_or(!is_account)
+}
+
+fn binding(
+    instance: &AgentInstanceConfig,
+    id: &InstanceId,
+    driver: &DriverDescriptor,
+    profile: &dyn AgentProfile,
+) -> ConversationBinding {
+    let inherit = inherits(instance, id);
+    ConversationBinding {
+        instance_id: id.clone(),
+        driver_id: driver.id.clone(),
+        account_key: keys::account(instance, driver, profile, inherit),
+    }
+}
+
 fn resolve_for(
     host: &Host,
     settings: &AgentSettings,
@@ -308,15 +370,11 @@ fn resolve_for(
             .ok_or_else(|| ResolveError::MissingRole(role.clone()))?,
     };
     let drivers = host.drivers();
-    let instance = settings
-        .instances
-        .get(id)
-        .ok_or_else(|| ResolveError::MissingInstance(id.clone()))?;
-    let driver = instance.driver(drivers).ok_or(ResolveError::Unavailable)?;
-    let profile = drivers.profile(&driver.id).expect("registered driver");
-    if !instance.enabled {
-        return Err(ResolveError::Disabled);
-    }
+    let Usable {
+        instance,
+        driver,
+        profile,
+    } = usable(host, settings, id)?;
     let problems = instance.driver_problems(id, drivers);
     if !problems.is_empty() {
         return Err(ResolveError::DriverSettings(problems));
@@ -354,9 +412,7 @@ fn resolve_for(
             .map(|s| vec![s.clone()])
             .unwrap_or_else(|| driver.launchers.clone()),
         config_dir: instance.config_dir.clone(),
-        inherit_credentials: instance
-            .inherit_credentials
-            .unwrap_or(account_decision.is_none()),
+        inherit_credentials: inherits(instance, id),
         extra_args: args,
         field_args,
         environment: BTreeMap::new(),
@@ -383,16 +439,7 @@ fn resolve_for(
         mcp_server_ids: vec![],
     };
     let preview = preview::preview(profile.as_ref(), &inputs, choices, &record)?;
-    let binding = ConversationBinding {
-        instance_id: id.clone(),
-        driver_id: driver.id.clone(),
-        account_key: keys::account(
-            instance,
-            driver,
-            profile.as_ref(),
-            inputs.inherit_credentials,
-        ),
-    };
+    let binding = binding(instance, id, driver, profile.as_ref());
     let launch_key = keys::launch(&binding, &record, &inputs);
     let peer_folders = if account_decision.is_some() {
         settings

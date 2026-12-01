@@ -8,6 +8,11 @@ format. Versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### Added
 
+- `agent-link-config::instance_binding` returns an instance's current conversation
+  binding without resolving a launch. It ignores every setting that isn't part of the
+  binding. A host that starts a launch it resolved earlier can use it to check that the
+  account hasn't changed. [Launch resolution](docs/workspace-crates.md#launch-resolution)
+
 - `agent-link-config::ModelChoice` is a model and its effort, which are always chosen,
   saved and replaced together. `effort` can be `null`, which means the model's own
   default, but it can't be missing. Instances, snapshots and launch overrides have one
