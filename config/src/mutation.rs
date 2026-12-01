@@ -63,16 +63,13 @@ fn objects<'de, D: Deserializer<'de>, T: DeserializeOwned>(
         .collect()
 }
 
-/// A request to check instances again. Like a [`MutationRequest`], it's only read.
+/// A request to check instances again. **It always requests a new model lookup too.** Like
+/// a [`MutationRequest`], it's only read.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RefreshRequest {
     /// The instance to check. Without one, it's every enabled instance.
     pub instance_id: Option<InstanceId>,
-    /// Whether to look up models again too. **It's `true` if it's missing or `null`**,
-    /// because a manual refresh always requests a new lookup.
-    #[serde(default = "yes", deserialize_with = "or_yes")]
-    pub refresh_models: bool,
 }
 
 impl RefreshRequest {
@@ -81,14 +78,6 @@ impl RefreshRequest {
     pub fn from_json(request: Value) -> Result<Self, MutationError> {
         object(request).map_err(|_| MutationError::InvalidRequest)
     }
-}
-
-fn yes() -> bool {
-    true
-}
-
-fn or_yes<'de, D: Deserializer<'de>>(deserializer: D) -> Result<bool, D::Error> {
-    Ok(Option::deserialize(deserializer)?.unwrap_or_else(yes))
 }
 
 /// One change to the settings. In JSON, `type` is its name in snake case. An optional

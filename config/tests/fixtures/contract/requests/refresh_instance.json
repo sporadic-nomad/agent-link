@@ -1,4 +1,3 @@
 {
-  "instance_id": "claude",
-  "refresh_models": true
+  "instance_id": "claude"
 }

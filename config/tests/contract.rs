@@ -265,23 +265,20 @@ fn mcp_values_have_one_exact_form_and_stay_private() {
 #[test]
 fn a_refresh_request_has_one_exact_form() {
     let read = |json| RefreshRequest::from_json(json);
-    let empty = read(json!({})).unwrap();
-    // A manual refresh always requests a new lookup.
-    assert_eq!((empty.instance_id, empty.refresh_models), (None, true));
-    let null = read(json!({ "instance_id": null, "refresh_models": null })).unwrap();
-    assert_eq!((null.instance_id, null.refresh_models), (None, true));
-    let chosen = read(json!({ "refresh_models": false })).unwrap();
-    assert!(!chosen.refresh_models);
-    let full = read(json!({ "instance_id": "claude", "refresh_models": true })).unwrap();
-    assert_eq!(full.instance_id.unwrap().as_str(), "claude");
-    assert!(full.refresh_models);
+    assert_eq!(read(json!({})).unwrap().instance_id, None);
+    let null = read(json!({ "instance_id": null })).unwrap();
+    assert_eq!(null.instance_id, None);
+    let one = read(json!({ "instance_id": "claude" })).unwrap();
+    assert_eq!(one.instance_id.unwrap().as_str(), "claude");
     for bad in [
         json!([]),
-        json!(["claude", true]),
+        json!(["claude"]),
         json!(null),
         json!({ "instance_id": "Not valid" }),
-        json!({ "refresh_models": "yes" }),
         json!({ "extra": 1 }),
+        // A manual refresh always requests a new lookup, so there's no choice.
+        json!({ "refresh_models": true }),
+        json!({ "refresh_models": false }),
     ] {
         assert_eq!(read(bad).unwrap_err(), MutationError::InvalidRequest);
     }

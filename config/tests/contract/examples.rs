@@ -942,10 +942,7 @@ pub fn examples() -> BTreeMap<String, Example> {
     }
     for (name, request) in [
         ("refresh_all", json!({})),
-        (
-            "refresh_instance",
-            json!({ "instance_id": "claude", "refresh_models": true }),
-        ),
+        ("refresh_instance", json!({ "instance_id": "claude" })),
     ] {
         add(
             format!("requests/{name}.json"),
