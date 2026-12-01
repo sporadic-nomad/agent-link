@@ -102,7 +102,8 @@ impl AgentInstanceConfig {
     ///   driver's config folder variable
     /// - one of the driver's fields sets or reserves it, because each setting has one place
     /// - it can move an extra account's login
-    ///   ([`login_storage_env`](agent_link::agent::AgentProfile::login_storage_env))
+    ///   ([`login_storage_env`](agent_link::agent::AgentProfile::login_storage_env)),
+    ///   including by changing `HOME`, `USERPROFILE`, `APPDATA` or `LOCALAPPDATA`
     ///
     /// This doesn't check if the name is valid, or if a shell can keep it.
     pub fn check_variable(

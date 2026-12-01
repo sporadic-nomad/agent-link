@@ -972,6 +972,18 @@ pub trait AgentProfile: Send + Sync {
         &[]
     }
 
+    /// Inherited model settings to remove before and after shell startup. A probe or
+    /// sign-in passes no choice. A managed launch passes only the choice it will apply.
+    /// Profiles can keep provider-specific defaults with inherited credentials while
+    /// protecting explicit model and effort selections. Default: no exclusions.
+    fn excluded_model_env(
+        &self,
+        _inherit_credentials: bool,
+        _choice: Option<&ModelChoice>,
+    ) -> Vec<&'static str> {
+        Vec::new()
+    }
+
     /// Variables that hold a key, token or other credential the CLI can sign in with,
     /// including cloud providers' own. Some name a file that holds one. No name is in two
     /// of the three lists, or is [`config_dir_env`](Self::config_dir_env). Default: empty.

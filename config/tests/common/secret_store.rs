@@ -1,10 +1,15 @@
 //! A controllable substitute for the configured backend. It never opens a keychain.
 use agent_link_config::{SecretError, SecretId, SecretStore, SecretValue};
 use std::collections::BTreeMap;
-use std::sync::{Arc, Mutex};
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicBool, AtomicUsize, Ordering},
+};
 
 #[derive(Default)]
 pub struct MemorySecrets {
+    pub unavailable: AtomicBool,
+    pub reads: AtomicUsize,
     pub values: Mutex<BTreeMap<SecretId, String>>,
 }
 
@@ -17,6 +22,10 @@ impl SecretStore for MemorySecrets {
         Ok(())
     }
     fn get(&self, id: &SecretId) -> Result<SecretValue, SecretError> {
+        self.reads.fetch_add(1, Ordering::SeqCst);
+        if self.unavailable.load(Ordering::SeqCst) {
+            return Err(SecretError::Unavailable);
+        }
         self.values
             .lock()
             .unwrap()

@@ -29,16 +29,8 @@ impl VersionLine {
         (number.split('.').count() == 3 && crate::accounts::is_version(number)).then_some(number)
     }
 
-    fn parse(self, output: Option<&str>, incomplete: bool) -> Option<&str> {
-        let text = output?;
-        // A writer may have left its pipe open. A complete line before that point
-        // is usable, but an unterminated tail can be just the start of a version.
-        let complete = if incomplete {
-            &text[..text.rfind('\n')? + 1]
-        } else {
-            text
-        };
-        let mut matches = complete.lines().filter_map(|line| self.number(line));
+    fn parse(self, text: &str) -> Option<&str> {
+        let mut matches = text.lines().filter_map(|line| self.number(line));
         let number = matches.next()?;
         matches.next().is_none().then_some(number)
     }
@@ -52,14 +44,43 @@ impl VersionLine {
             return None;
         }
         // The guarded probe has already discarded incomplete tails from *both* streams.
-        self.parse(report.version_output.as_deref(), false)
+        self.parse(report.version_output.as_deref()?)
     }
 }
 
 impl DriverDescriptor {
-    /// Extract exactly one complete release line. Set `incomplete` when capture ended early to
-    /// discard an unterminated tail. Pass `None` for capped or lossy captures. Never display or persist the original output.
-    pub fn cli_version<'a>(&self, output: Option<&'a str>, incomplete: bool) -> Option<&'a str> {
-        self.version_line?.parse(output, incomplete)
+    /// Extract exactly one whole release line from a report produced by
+    /// [`probe_profile_guarded`](agent_link::probe::probe_profile_guarded), which preserves
+    /// surrounding whitespace and drops incomplete tails. Capped or lossy output is unreadable.
+    /// Discard the original output after parsing.
+    pub fn cli_version<'a>(&self, report: &'a ProbeReport) -> Option<&'a str> {
+        self.version_line?.parse_report(report)
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn only_one_complete_driver_version_line_counts() {
+    let drivers = crate::DriverRegistry::builtin();
+    for (id, line, version) in [
+        ("claude", "2.1.332 (Claude Code)", "2.1.332"),
+        ("codex", "codex-cli 0.172.0", "0.172.0"),
+        ("pi", "1.7.0", "1.7.0"),
+        ("opencode", "opencode v2.4.2", "2.4.2"),
+        ("antigravity", "1.5.20", "1.5.20"),
+        ("cursor", "2026.11.13-eacade1", "2026.11.13"),
+    ] {
+        let format = drivers.get(id).unwrap().version_line.unwrap();
+        let startup = format!("other 5.6.7\r\n{line}\r\nlater 9.8.7");
+        assert_eq!(format.parse(&startup), Some(version), "{id}");
+        for invalid in [
+            format!("{line}\n{line}"),
+            format!(" {line}"),
+            format!("{line} "),
+            format!("other {line}"),
+        ] {
+            assert_eq!(format.parse(&invalid), None);
+        }
+        assert_eq!(format.parse("other 5.6.7"), None);
     }
 }

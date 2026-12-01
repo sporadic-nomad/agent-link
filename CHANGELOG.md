@@ -8,6 +8,12 @@ format. Versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### Added
 
+- Profiles expose `managed_launch_env` and `excluded_model_env` for inherited launch settings.
+  `SignInCommand::direct_args` builds direct sign-in arguments. `probe_profile_guarded`
+  preserves version lines and lets hosts check admission before the login command.
+  `EnvPolicy::child_var` reads the effective child value and `env::same_key` compares
+  variable names using platform semantics.
+
 - `agent-link-config::SettingsStore::materialize` prepares sessions, terminals, sign-in,
   status and model lookups using the resolved instance's executable, PATH and credentials.
   Extra-account probes check folder identity before each command and version evidence

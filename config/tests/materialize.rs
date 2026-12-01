@@ -1,52 +1,9 @@
 //! Exact launch contracts, using isolated programs and homes.
 mod common;
+#[cfg(unix)]
 use agent_link_config::*;
+#[cfg(unix)]
 use common::TestProfile;
-
-#[test]
-fn only_one_complete_driver_version_line_counts() {
-    let mut drivers = DriverRegistry::builtin();
-    drivers
-        .register(TestProfile::full("unknown").driver())
-        .unwrap();
-    for (id, line, version) in [
-        ("claude", "2.1.332 (Claude Code)", "2.1.332"),
-        ("codex", "codex-cli 0.172.0", "0.172.0"),
-        ("pi", "1.7.0", "1.7.0"),
-        ("opencode", "opencode v2.4.2", "2.4.2"),
-        ("antigravity", "1.5.20", "1.5.20"),
-        ("cursor", "2026.11.13-eacade1", "2026.11.13"),
-    ] {
-        let driver = drivers.get(id).unwrap();
-        let startup = format!("other 5.6.7\r\n{line}\r\nlater 9.8.7");
-        assert_eq!(
-            driver.cli_version(Some(&startup), false),
-            Some(version),
-            "{id}"
-        );
-        for invalid in [
-            format!("{line}\n{line}"),
-            format!(" {line}"),
-            format!("{line} "),
-            format!("other {line}"),
-        ] {
-            assert_eq!(driver.cli_version(Some(&invalid), false), None);
-        }
-        assert_eq!(driver.cli_version(Some(line), true), None);
-        assert_eq!(
-            driver.cli_version(Some(&format!("{line}\nunfinished")), true),
-            Some(version)
-        );
-        assert_eq!(driver.cli_version(None, false), None);
-    }
-    assert_eq!(
-        drivers
-            .get("unknown")
-            .unwrap()
-            .cli_version(Some("2.0.0"), false),
-        None
-    );
-}
 
 #[cfg(unix)]
 mod launches {
@@ -215,6 +172,13 @@ exec /bin/sh -c "$4"
             make(LaunchAction::Version),
             Err(MaterializeError::Secret(SecretError::Missing))
         ));
+        let order = std::sync::atomic::Ordering::SeqCst;
+        let reads = f.secrets.reads.load(order);
+        assert!(matches!(
+            make(LaunchAction::FindProgram),
+            Ok(MaterializedLaunch::Program(_))
+        ));
+        assert_eq!(f.secrets.reads.load(order), reads);
         fs::remove_dir(f.root.path().join("account")).unwrap();
         assert!(matches!(
             make(LaunchAction::Version),
@@ -599,6 +563,73 @@ exec /bin/sh -c "$4"
     }
 
     #[test]
+    fn claude_provider_defaults_follow_inheritance_and_explicit_choices() {
+        let mut f = Fixture::new();
+        let startup = f.root.path().join("startup");
+        let mut script = fs::read_to_string(&startup).unwrap();
+        for name in [
+            "ANTHROPIC_BASE_URL",
+            "ANTHROPIC_DEFAULT_HAIKU_MODEL",
+            "CLAUDE_CODE_SUBAGENT_MODEL",
+            "CLAUDE_CODE_EFFORT_LEVEL",
+            "MAX_THINKING_TOKENS",
+            "CLAUDE_CODE_EXTRA_BODY",
+            "CLAUDE_CODE_SUBPROCESS_ENV_SCRUB",
+        ] {
+            f.context.env.set(name, "provider");
+            script.push_str(&format!("export {name}=provider\n"));
+        }
+        fs::write(startup, script).unwrap();
+        for inherit in [true, false] {
+            for (model, effort) in [
+                (None, None),
+                (Some("haiku"), None),
+                (Some("haiku"), Some("high")),
+            ] {
+                let entry = f.edit("claude");
+                entry.inherit_credentials = Some(inherit);
+                entry.model = model.map(String::from);
+                entry.model_options.clear();
+                if let Some(effort) = effort {
+                    entry.model_options.insert("effort".into(), effort.into());
+                }
+                for action in [
+                    LaunchAction::Session,
+                    LaunchAction::Terminal(TerminalTrust::LeaveAll, SIZE),
+                    LaunchAction::Models,
+                ] {
+                    let managed = !matches!(action, LaunchAction::Models);
+                    let calls = f.run("claude", action);
+                    assert_eq!(calls.len(), 1);
+                    let call = &calls[0];
+                    let expected = |keep| if keep { "provider" } else { "unset" };
+                    for key in [
+                        "ANTHROPIC_BASE_URL",
+                        "ANTHROPIC_DEFAULT_HAIKU_MODEL",
+                        "CLAUDE_CODE_SUBAGENT_MODEL",
+                    ] {
+                        assert_eq!(call.var(key), expected(inherit), "{key}");
+                    }
+                    for key in ["CLAUDE_CODE_EFFORT_LEVEL", "MAX_THINKING_TOKENS"] {
+                        assert_eq!(
+                            call.var(key),
+                            expected(inherit && !(managed && effort.is_some())),
+                            "{key}"
+                        );
+                    }
+                    assert_eq!(
+                        call.var("CLAUDE_CODE_EXTRA_BODY"),
+                        expected(inherit && !(managed && model.is_some()))
+                    );
+                    if managed {
+                        assert_eq!(call.var("CLAUDE_CODE_SUBPROCESS_ENV_SCRUB"), "unset");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn driver_fields_and_model_precede_operator_words_and_secrets_stay_pinned() {
         let mut f = Fixture::new();
         let startup = f.root.path().join("startup");
@@ -734,7 +765,13 @@ exec /bin/sh -c "$4"
             Ok(MaterializedLaunch::Program(_))
         ));
         assert!(f.capture().is_empty());
-        assert_eq!(f.run("robot", LaunchAction::Version).len(), 1);
+        for action in [
+            LaunchAction::Version,
+            LaunchAction::Session,
+            LaunchAction::Terminal(TerminalTrust::LeaveAll, SIZE),
+        ] {
+            assert_eq!(f.run("robot", action).len(), 1);
+        }
     }
 
     #[test]
@@ -794,14 +831,124 @@ exec /bin/sh -c "$4"
     }
 
     #[test]
+    fn folder_removed_by_the_lookup_shell_blocks_the_prepared_launch() {
+        let f = Fixture::new();
+        let resolved = f.resolve(EXTRA, Transport::AppSession, "2.0.0");
+        let startup = f.root.path().join("startup");
+        let script = fs::read_to_string(&startup).unwrap() + "/bin/rmdir \"$HOME/account\"\n";
+        fs::write(startup, script).unwrap();
+        assert!(matches!(
+            f.store
+                .materialize(&resolved, LaunchAction::Session, &f.context),
+            Err(MaterializeError::MissingFolder)
+        ));
+        assert!(f.capture().is_empty());
+    }
+
+    #[test]
+    fn folder_removed_after_preparation_blocks_every_deferred_probe() {
+        let f = Fixture::new();
+        let resolved = f.resolve(EXTRA, Transport::Terminal, "2.0.0");
+        let checks = [
+            LaunchAction::Version,
+            LaunchAction::Status,
+            LaunchAction::Models,
+        ]
+        .map(|action| f.store.materialize(&resolved, action, &f.context).unwrap());
+        fs::remove_dir(f.root.path().join("account")).unwrap();
+        for check in checks {
+            let result = match check {
+                MaterializedLaunch::Models(lookup) => lookup.run().map(|_| ()),
+                MaterializedLaunch::Status(probe) => probe.run().map(|_| ()),
+                _ => panic!(),
+            };
+            assert!(matches!(result, Err(MaterializeError::MissingFolder)));
+        }
+        assert!(f.capture().is_empty());
+    }
+
+    #[test]
+    fn driver_version_uses_complete_lines_and_capture_diagnostics() {
+        use agent_link::probe::{ProbeOptions, ProbeTarget, probe_profile_guarded};
+        let f = Fixture::new();
+        let drivers = f.store.host().drivers();
+        let mut no_format = DriverRegistry::builtin();
+        no_format
+            .register(TestProfile::full("unknown").driver())
+            .unwrap();
+        let driver = drivers.get("robot").unwrap();
+        let profile = drivers.profile("robot").unwrap();
+        let resolved = f.resolve("robot", Transport::Terminal, "2.0.0");
+        let MaterializedLaunch::Program(found) = f
+            .store
+            .materialize(&resolved, LaunchAction::FindProgram, &f.context)
+            .unwrap()
+        else {
+            panic!()
+        };
+        let target = ProbeTarget::new(Ok(found), f.context.env.clone());
+        let mut options = ProbeOptions::default();
+        options.version_only = true;
+        options.cwd = Some(f.context.cwd.clone());
+        options.shell.clone_from(&f.context.shell);
+        for (body, expected, cut, capped, lossy) in [
+            (
+                "echo 'robot 1.2.3'; printf 'robot 9.'; /bin/sleep 3 &",
+                Some("1.2.3"),
+                true,
+                false,
+                false,
+            ),
+            (
+                "printf 'robot 1.2.3'; /bin/sleep 3 &",
+                None,
+                true,
+                false,
+                false,
+            ),
+            ("echo ' robot 1.2.3 '", None, false, false, false),
+            (
+                "echo 'robot 1.2.3'; printf '%09000d\\n' 0",
+                None,
+                false,
+                true,
+                false,
+            ),
+            (
+                "echo 'robot 1.2.3'; printf '\\377\\n'",
+                None,
+                false,
+                false,
+                true,
+            ),
+        ] {
+            executable(
+                &f.root.path().join("fixture-agent"),
+                &format!("#!/bin/sh\n{body}\n"),
+            );
+            let report = probe_profile_guarded(profile.as_ref(), &target, &options, |_| false);
+            let observation = &report.observations[0];
+            assert_eq!(observation.output_cut_short, cut);
+            assert_eq!(observation.output_truncated, capped);
+            assert_eq!(observation.output_lossy, lossy);
+            assert_eq!(driver.cli_version(&report), expected);
+            assert_eq!(no_format.get("unknown").unwrap().cli_version(&report), None);
+        }
+    }
+
+    #[test]
     fn version_and_folder_are_checked_again_between_status_processes() {
         let mut f = Fixture::new();
         let resolved = f.resolve(EXTRA, Transport::Terminal, "2.0.0");
-        for (line, allowed) in [
-            ("robot 2.0.0", true),
-            ("robot 1.0.0", false),
-            ("unknown", false),
-            ("robot 2.0.0\nrobot 3.0.0", false),
+        for (line, version, blocked) in [
+            ("robot 2.0.0", Some("2.0.0"), None),
+            ("robot 1.0.0", Some("1.0.0"), Some(AccountBlock::TooOld)),
+            ("unknown", None, Some(AccountBlock::UnreadableVersion)),
+            (
+                "robot 2.0.0\nrobot 3.0.0",
+                None,
+                Some(AccountBlock::UnreadableVersion),
+            ),
         ] {
             f.context.env.set("VERSION_LINE", line);
             let MaterializedLaunch::Status(probe) = f
@@ -811,9 +958,25 @@ exec /bin/sh -c "$4"
             else {
                 panic!()
             };
-            assert_eq!(probe.run().is_ok(), allowed);
-            assert_eq!(f.capture().len(), if allowed { 2 } else { 1 });
+            let result = probe.run().unwrap();
+            assert_eq!(result.cli_version.as_deref(), version);
+            assert_eq!(result.blocked, blocked);
+            assert!(result.report.version_output.is_none());
+            assert_eq!(f.capture().len(), if blocked.is_none() { 2 } else { 1 });
         }
+        // A version-only refresh has no login callback, but carries the same account evidence.
+        f.context.env.set("VERSION_LINE", "robot 1.0.0");
+        let MaterializedLaunch::Status(probe) = f
+            .store
+            .materialize(&resolved, LaunchAction::Version, &f.context)
+            .unwrap()
+        else {
+            panic!()
+        };
+        let result = probe.run().unwrap();
+        assert_eq!(result.blocked, Some(AccountBlock::TooOld));
+        assert_eq!(result.cli_version.as_deref(), Some("1.0.0"));
+        assert_eq!(f.capture().len(), 1);
         f.context.env.set("VERSION_LINE", "robot 2.0.0");
         let after = f.root.path().join("after");
         fs::write(&after, "/bin/rmdir \"$HOME/account\"\n").unwrap();
@@ -976,6 +1139,21 @@ exec /bin/sh -c "$4"
             f.store.materialize(&saved, action, &f.context),
             Err(MaterializeError::Secret(SecretError::Missing))
         ));
+        let order = std::sync::atomic::Ordering::SeqCst;
+        f.secrets.unavailable.store(true, order);
+        let before = f.secrets.reads.load(order);
+        assert!(matches!(
+            f.store
+                .materialize(&saved, LaunchAction::FindProgram, &f.context),
+            Ok(MaterializedLaunch::Program(_))
+        ));
+        assert_eq!(f.secrets.reads.load(order), before);
+        assert!(matches!(
+            f.store.materialize(&saved, action, &f.context),
+            Err(MaterializeError::Secret(SecretError::Unavailable))
+        ));
+        assert_eq!(f.secrets.reads.load(order), before + 1);
+        f.secrets.unavailable.store(false, order);
         let timed = SettingsStore::new(f.store.host().clone(), MemoryRepository::empty())
             .with_secret_store(f.secrets.clone(), Arc::new(Expired));
         assert!(matches!(

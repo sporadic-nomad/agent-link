@@ -142,7 +142,7 @@ pub struct ProbeObservation {
     /// stopped before the output closed. A startup file or the CLI left that process
     /// running. If it was passing the output on, as `tee` does, the end can be missing. So
     /// **a last line with no line ending isn't used**: it could be part of a version.
-    /// Only [`probe_profile_detailed`](super::probe_profile_detailed) sets this, on Unix.
+    /// Targeted probes set this on Unix.
     pub output_cut_short: bool,
 }
 
@@ -196,7 +196,8 @@ pub struct ProbeReport {
     pub shell: Option<String>,
     /// Requested absolute working directory, before shell startup files.
     pub cwd: Option<PathBuf>,
-    /// Successful `--version` stdout then stderr, trimmed (at most 16 KiB + separator).
+    /// Successful `--version` stdout then stderr (at most 16 KiB + separator).
+    /// [`probe_profile_guarded`](super::probe_profile_guarded) preserves outer whitespace. Other probes trim it.
     /// Unparsed: banners and future version formats remain visible. Empty output is
     /// `None`. A login shell's own output and startup files' output are included too.
     /// This may contain sensitive CLI output; persist only with host consent.

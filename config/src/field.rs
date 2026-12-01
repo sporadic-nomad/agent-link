@@ -518,8 +518,7 @@ pub(crate) fn prepare(
     Ok(())
 }
 
-/// Variables that no field can set. Every launch uses one exact `PATH`, and moving the home
-/// or app data folders can move logins. Built-in profiles refuse those folders too.
+/// Home and app-data variables that can move login storage. No field may set them.
 pub(crate) const HOME_ENV: &[&str] = &["HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA"];
 
 /// Checks one field's rule, and that following the rules from there reaches an end.

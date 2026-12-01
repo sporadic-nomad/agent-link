@@ -62,7 +62,8 @@ pub enum TerminalTrust {
 /// One use of a resolution. Sign-in requires a provider only for drivers that request one.
 #[derive(Clone, Copy)]
 pub enum LaunchAction<'a> {
-    /// Find the executable and exact PATH without starting the agent.
+    /// Find the executable without reading secrets or starting the agent. If shell startup
+    /// uses a secret to select PATH, the subsequent launch's own lookup can differ.
     FindProgram,
     /// Run only the version command, even when version evidence blocks other actions.
     Version,
@@ -192,6 +193,8 @@ pub struct StatusResult {
     pub report: ProbeReport,
     /// Number extracted from exactly one complete driver version line.
     pub cli_version: Option<String>,
+    /// Version evidence that blocks further extra-account actions, including sign-in.
+    pub blocked: Option<AccountBlock>,
 }
 
 /// Single-use version/status check for the resolved executable.
@@ -213,25 +216,30 @@ impl PreparedStatus {
         if let Some(account) = &self.account {
             account.check()?;
         }
-        let mut admission = Ok(());
+        let block = |version: Option<&str>| {
+            let account = self.account.as_ref()?;
+            match crate::account_decision(
+                self.profile.separation_evidence(),
+                account.platform,
+                version,
+            ) {
+                AccountDecision::Blocked(reason) => Some(reason),
+                _ => None,
+            }
+        };
+        let mut folder_check = Ok(());
         let mut report =
             probe_profile_guarded(self.profile.as_ref(), &self.target, &self.options, |r| {
                 if let Some(account) = &self.account {
-                    admission = account.check().and_then(|()| {
-                        let decision = crate::account_decision(
-                            self.profile.separation_evidence(),
-                            account.platform,
-                            version(r).as_deref(),
-                        );
-                        admit(Some(decision))
-                    });
+                    folder_check = account.check();
                 }
-                admission.is_ok()
+                folder_check.is_ok() && block(version(r).as_deref()).is_none()
             });
+        folder_check?;
         let cli_version = version(&report);
         report.version_output = None;
-        admission?;
         Ok(StatusResult {
+            blocked: block(cli_version.as_deref()),
             report,
             cli_version,
         })
@@ -419,11 +427,18 @@ impl SettingsStore {
             .iter()
             .chain(profile.routing_env())
             .filter(|_| !resolved.inherit_credentials());
+        let managed_launch = matches!(command, CommandPlan::Direct { .. } | CommandPlan::Rpc(_));
         let managed = profile
             .managed_launch_env()
             .iter()
-            .filter(|_| matches!(command, CommandPlan::Direct { .. } | CommandPlan::Rpc(_)));
-        for &name in keys.chain(managed) {
+            .filter(|_| managed_launch);
+        let choice = if managed_launch {
+            model(resolved)
+        } else {
+            None
+        };
+        let model_env = profile.excluded_model_env(resolved.inherit_credentials(), choice.as_ref());
+        for &name in keys.chain(managed).chain(&model_env) {
             let key = OsStr::new(name);
             if same_key(key, "PATH".as_ref()) {
                 return Err(MaterializeError::Environment);
@@ -442,6 +457,9 @@ impl SettingsStore {
                     .as_str()
                     .ok_or(MaterializeError::Environment)?
                     .to_owned(),
+                StoredValue::Secret { .. } if matches!(command, CommandPlan::FindProgram) => {
+                    continue;
+                }
                 StoredValue::Secret { reference } => {
                     let secret = self.read_secret(reference)?;
                     if secret.expose().is_empty() {

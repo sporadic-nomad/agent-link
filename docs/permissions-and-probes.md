@@ -141,6 +141,7 @@ the other facts are empty.
 | `display_name()`, `homepage()` | The agent's name and home page |
 | `config_dir_env()` | The variable that moves its config folder |
 | `default_config_dir()` | The folder it uses without that variable, as a path in the home folder with `/` between its parts. `None` means that it isn't known |
+| `excluded_model_env(inherit_credentials, choice)` | Inherited model defaults to clear for this instance and explicit launch choice. Probes pass no choice. |
 | `managed_launch_env()` | Inherited variables that can override a session or terminal's managed access or launch options |
 | `api_key_env()` | Variables that hold a credential, or name a file that holds one |
 | `routing_env()` | Variables that choose where requests go, or as whom, including where a cloud account's credentials are found |

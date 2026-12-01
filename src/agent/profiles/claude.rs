@@ -205,17 +205,10 @@ const LOGIN_STORAGE_ENV: &[&str] = &[
     "CLAUDE_CODE_FORCE_WINDOWS_CREDMAN",
 ];
 
-/// `CLAUDE_CODE_EXTRA_BODY` can replace any request field, including the model. The
-/// `ANTHROPIC_DEFAULT_*_MODEL` names change what `--model opus` and other aliases run.
-/// **`CLAUDE_CODE_SUBPROCESS_ENV_SCRUB` forces the default permission mode**, whatever the
-/// launch asks for. `CLAUDE_CODE_SANDBOXED`, `IS_DEMO` and `CLAUBBIT` can skip the folder
-/// trust prompt. `CLAUDE_CODE_CHILD_SESSION` can turn off saved sessions. Thinking settings can make
-/// the chosen effort fail, and subagent settings choose other models and efforts.
+/// These change access, trust, or session ownership even with explicit launch flags.
+/// For example, subprocess scrubbing forces default permissions, sandbox mode can skip
+/// folder trust, and a child-session marker can disable saved sessions.
 const MANAGED_ENV: &[&str] = &[
-    "ANTHROPIC_MODEL",
-    "ANTHROPIC_DEFAULT_MODEL",
-    "CLAUDE_CODE_EFFORT_LEVEL",
-    "CLAUDE_CODE_EXTRA_BODY",
     "CLAUDE_CODE_RESTRICTED",
     "CLAUDE_CODE_SAFE_MODE",
     "CLAUDE_CODE_SIMPLE",
@@ -229,11 +222,6 @@ const MANAGED_ENV: &[&str] = &[
     "CLAUDE_CODE_SKIP_PROMPT_HISTORY",
     "CLAUDE_CODE_RESUME_INTERRUPTED_TURN",
     "CLAUDE_CODE_PROJECT_DIR_NAME",
-    "ANTHROPIC_DEFAULT_OPUS_MODEL",
-    "ANTHROPIC_DEFAULT_SONNET_MODEL",
-    "ANTHROPIC_DEFAULT_HAIKU_MODEL",
-    "ANTHROPIC_DEFAULT_FABLE_MODEL",
-    "ANTHROPIC_SMALL_FAST_MODEL",
     "CLAUDE_CODE_SANDBOXED",
     "CLAUDE_CODE_RELAUNCH_HOME_TRUST",
     "CLAUDE_CODE_RESUME_FROM_SESSION",
@@ -247,13 +235,6 @@ const MANAGED_ENV: &[&str] = &[
     "CLAUDE_CODE_DISABLE_POWERSHELL_CMD_RM_DENY",
     "CLAUDE_CODE_DISABLE_POWERSHELL_LIBRARY_LOAD_GUARD",
     "CLAUDE_CODE_DISABLE_REDIRECT_DENY_RECHECK",
-    "MAX_THINKING_TOKENS",
-    "CLAUDE_CODE_DISABLE_THINKING",
-    "CLAUDE_CODE_DISABLE_ADAPTIVE_THINKING",
-    "CLAUDE_CODE_SUBAGENT_MODEL",
-    "CLAUDE_CODE_SUBAGENT_MODEL_FORCE",
-    "CLAUDE_CODE_SUBAGENT_EFFORT",
-    "CLAUDE_CODE_WORKFLOW_SUBAGENT_MODEL",
     "CLAUDE_CODE_SUBPROCESS_ENV_SCRUB",
     "CLAUDE_CODE_BRIDGE_CHILD_HELD_TO_AUTO",
     "CLAUDE_CODE_BRIDGE_CHILD_AUTO_DEFAULT",
@@ -264,6 +245,30 @@ const MANAGED_ENV: &[&str] = &[
     "CLAUDE_CODE_DISABLE_EXPORTED_VARIABLE_PROMPT",
     "CLAUDE_CODE_DISABLE_POWERSHELL_ALIAS_SHADOW_CHECK",
     "CLAUDE_CODE_RESTRICT_PERSONAL_CONFIG",
+];
+
+/// The main model flag takes precedence over the default. Aliases still need their
+/// provider-specific mappings, and subagents can use their own model and effort.
+const MODEL_DEFAULTS: &[&str] = &[
+    "ANTHROPIC_MODEL",
+    "ANTHROPIC_DEFAULT_MODEL",
+    "ANTHROPIC_DEFAULT_OPUS_MODEL",
+    "ANTHROPIC_DEFAULT_SONNET_MODEL",
+    "ANTHROPIC_DEFAULT_HAIKU_MODEL",
+    "ANTHROPIC_DEFAULT_FABLE_MODEL",
+    "ANTHROPIC_SMALL_FAST_MODEL",
+    "CLAUDE_CODE_SUBAGENT_MODEL",
+    "CLAUDE_CODE_SUBAGENT_MODEL_FORCE",
+    "CLAUDE_CODE_SUBAGENT_EFFORT",
+    "CLAUDE_CODE_WORKFLOW_SUBAGENT_MODEL",
+];
+
+/// These can override or disable the effort requested for the main model.
+const EFFORT_ENV: &[&str] = &[
+    "CLAUDE_CODE_EFFORT_LEVEL",
+    "MAX_THINKING_TOKENS",
+    "CLAUDE_CODE_DISABLE_THINKING",
+    "CLAUDE_CODE_DISABLE_ADAPTIVE_THINKING",
 ];
 
 /// Settings files, agents and `--bare` can each change access, the model or the login.
@@ -885,8 +890,29 @@ impl AgentProfile for ClaudeProfile {
         MANAGED_ENV
     }
 
+    fn excluded_model_env(
+        &self,
+        inherit_credentials: bool,
+        choice: Option<&ModelChoice>,
+    ) -> Vec<&'static str> {
+        let mut excluded = Vec::new();
+        if !inherit_credentials {
+            excluded.extend_from_slice(MODEL_DEFAULTS);
+        }
+        if !inherit_credentials || choice.is_some_and(|model| model.effort.is_some()) {
+            excluded.extend_from_slice(EFFORT_ENV);
+        }
+        // Extra body fields are merged into the request and can replace the selected model or effort.
+        if !inherit_credentials || choice.is_some() {
+            excluded.push("CLAUDE_CODE_EXTRA_BODY");
+        }
+        excluded
+    }
+
     fn check_user_env(&self, name: &str) -> crate::Result<()> {
-        check_env(self.id(), name, self.config_dir_env(), MANAGED_ENV)
+        let mut reserved = self.excluded_model_env(false, None);
+        reserved.extend_from_slice(MANAGED_ENV);
+        check_env(self.id(), name, self.config_dir_env(), &reserved)
     }
 
     fn rpc_overrides(&self) -> RpcOverrides {

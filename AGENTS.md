@@ -197,7 +197,7 @@ that merely reproduce an implementation expression or unnecessarily expose priva
 | Application tool attachment/configuration | `src/tools/tests.rs`, `tests/tool_attachments.rs`; affected native adapter tests for MCP admission |
 | Async adapters or cancellation | `tests/tokio_api.rs` and async module tests |
 | README and runnable examples | `tests/readme.rs`, `tests/example_behaviors.rs` and the compiled examples |
-| Driver descriptions, form fields, host configuration, saved settings, changes, account rules or launch resolution | `cargo test --locked -p agent-link-config --all-features -- --test-threads=1` (`config/tests/document.rs` has the exact saved format, `config/tests/mutations.rs` covers the exact form of each change, and `config/tests/resolve.rs` covers launch resolution) |
+| Driver descriptions, form fields, host configuration, saved settings, changes, account rules, launch resolution or materialization | `cargo test --locked -p agent-link-config --all-features -- --test-threads=1` (`config/tests/document.rs` has the exact saved format, `config/tests/mutations.rs` covers the exact form of each change, `config/tests/resolve.rs` covers launch resolution, and `config/tests/materialize.rs` exercises the resulting processes) |
 | HTTP/SSE presentation | `cargo test --locked -p agent-link-http --all-features -- --test-threads=1`; offline bounded socket fixtures |
 | Local daemon/IPC | `cargo test --locked -p agent-link-daemon --all-features -- --test-threads=1`; offline bounded IPC/process fixtures |
 | Durable supervision, ownership or persistence | `cargo test --locked -p agent-link-supervisor --all-features -- --test-threads=1`; isolated ledger and crash/launcher fixtures |
