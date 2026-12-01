@@ -14,7 +14,7 @@ fn id(name: &str) -> InstanceId {
 fn available() -> CheckEvidence {
     CheckEvidence {
         program: ProgramState::Available,
-        signed_in: Some(true),
+        signed_in: None,
         method: SignInMethod::Unknown,
         cli_version: Some("2.0.0".into()),
         blocked: None,
@@ -360,7 +360,7 @@ fn settings_change_during_lookup_replaces_the_work_and_locking_discards_it() {
 }
 
 #[test]
-fn overlapping_exits_discard_both_older_results_including_success() {
+fn cancelled_exit_replaces_status_and_preserves_a_pending_lookup() {
     let f = Fixture::new(&["pi"]);
     let first = f.coordinator.sign_in(&id("pi")).unwrap();
     let second = f.coordinator.sign_in(&id("pi")).unwrap();
@@ -373,10 +373,11 @@ fn overlapping_exits_discard_both_older_results_including_success() {
     latest.send(available()).unwrap();
     older.send(available()).unwrap();
     initial.send(available()).unwrap();
+    f.models().send(Err(ModelProbeError::NoModels)).unwrap();
     f.coordinator.wait_idle(WAIT).unwrap();
     assert_eq!(
         f.notices.try_iter().collect::<Vec<_>>(),
-        vec![CheckChange::Status(id("pi"))]
+        vec![CheckChange::Status(id("pi")), CheckChange::Models(id("pi"))]
     );
     assert!(f.calls.try_recv().is_err());
 }
@@ -428,7 +429,7 @@ fn disabled_and_removed_instances_retire_work_and_presentation_changes_do_not_sc
     let initial = f.settings.clone();
     f.settings.instances.get_mut(&id("pi")).unwrap().enabled = false;
     f.save(2);
-    let diff = reconcile(&initial, &f.settings);
+    let diff = reconcile_with_drivers(&initial, &f.settings, f.store.host().drivers());
     assert!(diff.launches.contains(&id("pi")) && diff.checks.is_empty());
     assert_eq!(
         f.coordinator.refresh(&id("pi")),
@@ -439,7 +440,7 @@ fn disabled_and_removed_instances_retire_work_and_presentation_changes_do_not_sc
     assert!(f.notices.try_recv().is_err() && f.calls.try_recv().is_err());
     let mut renamed = initial.clone();
     renamed.instances.get_mut(&id("pi")).unwrap().accent_color = Some("#123456".into());
-    let diff = reconcile(&initial, &renamed);
+    let diff = reconcile_with_drivers(&initial, &renamed, f.store.host().drivers());
     assert!(
         diff.presentation.contains(&id("pi")) && diff.launches.is_empty() && diff.checks.is_empty()
     );
@@ -569,7 +570,7 @@ fn queued_lookup_reads_the_other_engines_result_immediately_before_starting() {
     assert!(f.calls.try_recv().is_err());
     assert_eq!(
         f.notices.try_iter().collect::<Vec<_>>(),
-        vec![CheckChange::Status(id("pi"))]
+        vec![CheckChange::Status(id("pi")), CheckChange::Models(id("pi"))]
     );
     assert_eq!(
         f.repo.load_model_cache(&id("pi")).unwrap().unwrap().result,
@@ -599,3 +600,6 @@ fn settings_saved_inside_the_model_commit_fence_out_the_old_result() {
         CheckFailure::Unavailable
     );
 }
+
+#[path = "status/recovery.rs"]
+mod recovery;

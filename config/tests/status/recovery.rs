@@ -1,0 +1,390 @@
+//! Separate engines, paused actions and transient faults at publication boundaries.
+use super::*;
+
+fn second(f: &Fixture) -> (StatusCoordinator, mpsc::Receiver<Call>) {
+    let (tx, calls) = mpsc::channel();
+    (
+        StatusCoordinator::with_runner(f.store.clone(), Arc::new(Runner(tx)), Instant::now, |_| {})
+            .unwrap(),
+        calls,
+    )
+}
+fn answer_status(calls: &mpsc::Receiver<Call>, evidence: CheckEvidence) {
+    let Call::Status(_, _, answer) = calls.recv_timeout(WAIT).unwrap() else {
+        panic!("expected status")
+    };
+    answer.send(evidence).unwrap();
+}
+fn other_models(calls: &mpsc::Receiver<Call>) -> mpsc::Sender<Result<ModelList, ModelProbeError>> {
+    let Call::Models(_, _, answer) = calls.recv_timeout(WAIT).unwrap() else {
+        panic!("expected lookup")
+    };
+    answer
+}
+
+#[test]
+fn explicit_lookup_saves_its_result_after_an_older_engine_writes() {
+    for signin in [false, true] {
+        let f = Fixture::new(&["pi"]);
+        let pi = id("pi");
+        let (old, calls) = second(&f);
+        old.start().unwrap();
+        answer_status(&calls, available());
+        let stale = other_models(&calls);
+        if signin {
+            let ticket = f.coordinator.sign_in(&pi).unwrap();
+            f.coordinator.sign_in_exited(ticket, Some(0)).unwrap();
+        } else {
+            f.coordinator.refresh(&pi).unwrap();
+        }
+        f.status().send(available()).unwrap();
+        let fresh = f.models();
+        stale.send(Err(ModelProbeError::Failed)).unwrap();
+        old.wait_idle(WAIT).unwrap();
+        fresh.send(Err(ModelProbeError::NoModels)).unwrap();
+        f.coordinator.wait_idle(WAIT).unwrap();
+        assert_eq!(
+            f.repo.load_model_cache(&pi).unwrap().unwrap().result,
+            Err(ModelProbeError::NoModels)
+        );
+    }
+}
+
+#[test]
+fn sign_in_survives_read_failure_and_recovery_reuses_an_older_revision() {
+    let mut f = Fixture::new(&["pi"]);
+    let pi = id("pi");
+    f.coordinator.start().unwrap();
+    f.status().send(available()).unwrap();
+    f.models().send(Err(ModelProbeError::Failed)).unwrap();
+    f.coordinator.wait_idle(WAIT).unwrap();
+    let ticket = f.coordinator.sign_in(&pi).unwrap();
+    f.repo.next_load(Some(RepositoryError::Unavailable));
+    assert_eq!(
+        f.coordinator.sign_in_exited(ticket, Some(0)),
+        Err(CheckFailure::Settings)
+    );
+    f.coordinator.settings_changed().unwrap();
+    f.status().send(available()).unwrap();
+    f.models().send(Err(ModelProbeError::NoModels)).unwrap();
+    f.coordinator.wait_idle(WAIT).unwrap();
+    f.settings.instances.get_mut(&pi).unwrap().display_name = Some("new name".into());
+    f.save(2);
+    f.repo.next_load(Some(RepositoryError::Unavailable));
+    assert_eq!(
+        f.coordinator.settings_changed(),
+        Err(CheckFailure::Settings)
+    );
+    f.coordinator.settings_changed().unwrap();
+    f.status().send(available()).unwrap();
+    f.coordinator.wait_idle(WAIT).unwrap();
+    assert!(f.calls.try_recv().is_err());
+    assert_eq!(f.repo.load_model_cache(&pi).unwrap().unwrap().revision, 1);
+}
+
+#[test]
+fn late_engine_accepts_a_row_between_the_old_inputs_and_the_latest_revision() {
+    let mut f = Fixture::new(&["pi"]);
+    let (late, calls) = second(&f);
+    late.start().unwrap();
+    answer_status(&calls, available());
+    other_models(&calls)
+        .send(Err(ModelProbeError::NoModels))
+        .unwrap();
+    late.wait_idle(WAIT).unwrap();
+    let pi = id("pi");
+    f.settings.instances.get_mut(&pi).unwrap().program = Some("new-program".into());
+    f.save(2);
+    f.coordinator.start().unwrap();
+    f.status().send(available()).unwrap();
+    f.models().send(Err(ModelProbeError::Failed)).unwrap();
+    f.coordinator.wait_idle(WAIT).unwrap();
+    f.settings.instances.get_mut(&pi).unwrap().display_name = Some("new name".into());
+    f.save(3);
+    late.settings_changed().unwrap();
+    answer_status(&calls, available());
+    late.wait_idle(WAIT).unwrap();
+    assert!(calls.try_recv().is_err());
+    assert_eq!(f.repo.load_model_cache(&pi).unwrap().unwrap().revision, 2);
+}
+
+#[test]
+fn refresh_shared_with_a_discarded_lookup_is_still_owed() {
+    let mut f = Fixture::new(&["pi"]);
+    let pi = id("pi");
+    f.coordinator.start().unwrap();
+    f.status().send(available()).unwrap();
+    f.models().send(Err(ModelProbeError::NoModels)).unwrap();
+    f.coordinator.wait_idle(WAIT).unwrap();
+    let ticket = f.coordinator.sign_in(&pi).unwrap();
+    f.coordinator.sign_in_exited(ticket, Some(0)).unwrap();
+    f.status().send(available()).unwrap();
+    let stale = f.models();
+    f.coordinator.refresh(&pi).unwrap();
+    let old_status = f.status();
+    f.settings.instances.get_mut(&pi).unwrap().display_name = Some("renamed".into());
+    f.save(2);
+    f.coordinator.settings_changed().unwrap();
+    old_status.send(available()).unwrap();
+    f.status().send(available()).unwrap();
+    stale.send(Err(ModelProbeError::TimedOut)).unwrap();
+    f.models().send(Err(ModelProbeError::Failed)).unwrap();
+    f.coordinator.wait_idle(WAIT).unwrap();
+    let row = f.repo.load_model_cache(&pi).unwrap().unwrap();
+    assert_eq!(
+        (row.revision, row.result),
+        (2, Err(ModelProbeError::Failed))
+    );
+}
+
+#[test]
+fn unreadable_version_preserves_the_lookup_and_the_saved_key_across_restart() {
+    let f = Fixture::new(&["pi"]);
+    let pi = id("pi");
+    f.coordinator.start().unwrap();
+    f.status().send(available()).unwrap();
+    let models = f.models();
+    *f.clock.lock().unwrap() += Duration::from_secs(31);
+    let unknown = CheckEvidence {
+        program: ProgramState::Unknown,
+        cli_version: None,
+        ..available()
+    };
+    let launch = launch_async(&f.coordinator, pi.clone());
+    f.status().send(unknown.clone()).unwrap();
+    assert!(
+        launch
+            .recv_timeout(WAIT)
+            .unwrap()
+            .unwrap()
+            .result
+            .unwrap()
+            .cli_version
+            .is_none()
+    );
+    models.send(Err(ModelProbeError::NoModels)).unwrap();
+    f.coordinator.wait_idle(WAIT).unwrap();
+    let row = f.repo.load_model_cache(&pi).unwrap().unwrap();
+    let (other, calls) = second(&f);
+    other.start().unwrap();
+    answer_status(&calls, unknown.clone());
+    other.wait_idle(WAIT).unwrap();
+    assert_eq!(
+        other
+            .status(&pi)
+            .unwrap()
+            .unwrap()
+            .model_fingerprint
+            .as_ref(),
+        Some(&row.fingerprint)
+    );
+    assert!(calls.try_recv().is_err());
+    for signin in [false, true] {
+        if signin {
+            let ticket = other.sign_in(&pi).unwrap();
+            other.sign_in_exited(ticket, Some(0)).unwrap();
+        } else {
+            other.refresh(&pi).unwrap();
+        }
+        answer_status(&calls, unknown.clone());
+        other_models(&calls)
+            .send(Err(ModelProbeError::Failed))
+            .unwrap();
+        other.wait_idle(WAIT).unwrap();
+        assert_eq!(
+            f.repo.load_model_cache(&pi).unwrap().unwrap().fingerprint,
+            row.fingerprint
+        );
+    }
+    let fresh = launch_async(&f.coordinator, pi);
+    f.status().send(available()).unwrap();
+    fresh.recv_timeout(WAIT).unwrap().unwrap();
+    f.coordinator.wait_idle(WAIT).unwrap();
+    assert!(f.calls.try_recv().is_err());
+}
+
+#[test]
+fn refresh_during_an_automatic_lookup_survives_a_different_cache_winner() {
+    let f = Fixture::new(&["pi"]);
+    let pi = id("pi");
+    f.coordinator.start().unwrap();
+    f.status().send(available()).unwrap();
+    let older = f.models();
+    f.coordinator.refresh(&pi).unwrap();
+    f.status().send(available()).unwrap();
+    f.notice(CheckChange::Status(pi.clone()));
+    f.notice(CheckChange::Status(pi.clone()));
+
+    let newer = CheckEvidence {
+        cli_version: Some("3.0.0".into()),
+        ..available()
+    };
+    let (other, calls) = second(&f);
+    other.start().unwrap();
+    answer_status(&calls, newer.clone());
+    other_models(&calls)
+        .send(Err(ModelProbeError::Failed))
+        .unwrap();
+    other.wait_idle(WAIT).unwrap();
+
+    older.send(Err(ModelProbeError::TimedOut)).unwrap();
+    f.status().send(newer).unwrap();
+    f.models().send(Err(ModelProbeError::NoModels)).unwrap();
+    f.coordinator.wait_idle(WAIT).unwrap();
+    assert_eq!(
+        f.repo.load_model_cache(&pi).unwrap().unwrap().result,
+        Err(ModelProbeError::NoModels)
+    );
+}
+
+#[test]
+fn an_inconclusive_program_search_keeps_the_current_model_process() {
+    let f = Fixture::new(&["pi"]);
+    let pi = id("pi");
+    f.coordinator.start().unwrap();
+    f.status().send(available()).unwrap();
+    let running = f.models();
+    f.coordinator.refresh(&pi).unwrap();
+    f.status()
+        .send(CheckEvidence {
+            program: ProgramState::LookupFailed,
+            ..Default::default()
+        })
+        .unwrap();
+    f.notice(CheckChange::Status(pi.clone()));
+    f.notice(CheckChange::Status(pi.clone()));
+    running.send(Err(ModelProbeError::Unreadable)).unwrap();
+    f.coordinator.wait_idle(WAIT).unwrap();
+    let row = f.repo.load_model_cache(&pi).unwrap().unwrap();
+    assert_eq!(row.result, Err(ModelProbeError::Unreadable));
+    assert_eq!(
+        f.coordinator
+            .status(&pi)
+            .unwrap()
+            .unwrap()
+            .model_fingerprint,
+        Some(row.fingerprint)
+    );
+    assert!(f.calls.try_recv().is_err());
+}
+
+#[test]
+fn runner_panics_publish_each_failure_and_release_the_worker() {
+    let f = Fixture::new(&["pi"]);
+    f.coordinator.start().unwrap();
+    drop(f.status());
+    f.notice(CheckChange::Status(id("pi")));
+    assert_eq!(
+        f.coordinator.status(&id("pi")).unwrap().unwrap().result,
+        Err(CheckFailure::Worker)
+    );
+    f.coordinator.refresh(&id("pi")).unwrap();
+    f.status().send(available()).unwrap();
+    drop(f.models());
+    f.notice(CheckChange::Status(id("pi")));
+    f.notice(CheckChange::Models(id("pi")));
+    f.coordinator.wait_idle(WAIT).unwrap();
+    assert_eq!(
+        f.coordinator.model_error(&id("pi")),
+        Some(CheckFailure::Worker)
+    );
+}
+
+struct FaultRunner(Result<CheckEvidence, CheckFailure>);
+impl CheckRunner for FaultRunner {
+    fn status(
+        &self,
+        _: &ResolvedLaunch,
+        _: bool,
+        _: &dyn Fn() -> bool,
+    ) -> Result<CheckEvidence, CheckFailure> {
+        self.0.clone()
+    }
+    fn models(
+        &self,
+        _: &ResolvedLaunch,
+        _: &str,
+        _: Duration,
+        _: &dyn Fn() -> bool,
+    ) -> Result<ModelList, LookupFailure> {
+        Err(LookupFailure::Changed)
+    }
+}
+
+#[test]
+fn changing_program_rechecks_once_then_caches_a_typed_failure() {
+    let f = Fixture::new(&["pi"]);
+    let (notify, notices) = mpsc::channel();
+    let c = StatusCoordinator::with_runner(
+        f.store.clone(),
+        Arc::new(FaultRunner(Ok(available()))),
+        Instant::now,
+        move |n| notify.send(n).unwrap(),
+    )
+    .unwrap();
+    let pi = id("pi");
+    c.start().unwrap();
+    c.wait_idle(WAIT).unwrap();
+    assert_eq!(
+        notices.try_iter().collect::<Vec<_>>(),
+        [
+            CheckChange::Status(pi.clone()),
+            CheckChange::Status(pi.clone()),
+            CheckChange::Models(pi.clone())
+        ]
+    );
+    assert_eq!(
+        f.repo.load_model_cache(&pi).unwrap().unwrap().result,
+        Err(ModelProbeError::ProgramLookupFailed)
+    );
+}
+
+#[test]
+fn transient_secret_and_settings_errors_are_evidence_for_launch() {
+    let f = Fixture::new(&["pi"]);
+    for error in [
+        CheckFailure::Secret(SecretError::Unavailable),
+        CheckFailure::Settings,
+    ] {
+        let c = StatusCoordinator::with_runner(
+            f.store.clone(),
+            Arc::new(FaultRunner(Err(error))),
+            Instant::now,
+            |_| {},
+        )
+        .unwrap();
+        let evidence = c.before_launch(&id("pi")).unwrap();
+        assert_eq!(evidence.result, Err(error));
+        assert_eq!(evidence.launch_block, None);
+    }
+}
+
+#[test]
+fn peer_folders_only_change_checks_and_unsupported_servers_have_no_effect() {
+    let f = Fixture::new(&["pi"]);
+    let mut old = f.settings.clone();
+    let first = id("pi_0123456789abcdef");
+    let mut account = old.instances[&id("pi")].clone();
+    account.config_dir = Some("/fixture/first".into());
+    old.instances.insert(first.clone(), account.clone());
+    let mut new = old.clone();
+    let second = id("pi_fedcba9876543210");
+    account.config_dir = Some("/fixture/second".into());
+    new.instances.insert(second.clone(), account);
+    let changes = reconcile(&old, &new);
+    assert_eq!(changes.launches, [second.clone()].into());
+    assert_eq!(changes.checks, [first, second].into());
+    let before = new.clone();
+    new.mcp_servers.insert(
+        McpServerId::new("one").unwrap(),
+        McpServerConfig {
+            display_name: "one".into(),
+            enabled: true,
+            transport: McpTransport::Http {
+                url: "https://fixture.invalid".into(),
+                headers: vec![],
+            },
+        },
+    );
+    assert_eq!(reconcile(&before, &new), InstanceChanges::default());
+}

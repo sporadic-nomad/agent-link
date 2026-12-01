@@ -148,5 +148,5 @@ pub use store::{
 pub use secret_worker::{SecretClock, SystemSecretClock};
 pub use secrets::{SecretError, SecretStore, SecretValue};
 
-pub use reconcile::{InstanceChanges, reconcile};
+pub use reconcile::{InstanceChanges, reconcile, reconcile_with_drivers};
 pub use status::*;

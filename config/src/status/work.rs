@@ -11,7 +11,7 @@ impl Shared {
         let _gate = self.publish.lock().unwrap();
         self.sync_under_gate()
     }
-    fn sync_under_gate(&self) -> Result<(), CheckFailure> {
+    pub(super) fn sync_under_gate(&self) -> Result<(), CheckFailure> {
         self.state().live()?;
         let loaded = self.store.load();
         let mut state = self.state();
@@ -19,14 +19,11 @@ impl Shared {
             settings, revision, ..
         }) = loaded
         else {
-            state.settings = None;
-            state.revision = None;
-            state.slots.clear();
-            state.queue.clear();
+            state.suspend();
             self.changed.notify_all();
             return Err(CheckFailure::Settings);
         };
-        if state.revision != Some(revision) {
+        if state.suspended || state.revision != Some(revision) {
             state.install(self.store.host(), revision, settings);
             self.changed.notify_all();
         }
@@ -51,7 +48,7 @@ impl Shared {
                 let mut state = self.state();
                 if state.current(&job) {
                     let slot = state.slots.get_mut(&job.id).unwrap();
-                    match job.kind {
+                    let change = match job.kind {
                         Kind::Status => {
                             slot.check = None;
                             slot.status = Some(CheckedStatus {
@@ -60,12 +57,16 @@ impl Shared {
                                 model_fingerprint: None,
                                 launch_block: None,
                             });
+                            CheckChange::Status(job.id.clone())
                         }
                         Kind::Models => {
                             slot.models = None;
                             slot.model_error = Some(CheckFailure::Worker);
+                            CheckChange::Models(job.id.clone())
                         }
-                    }
+                    };
+                    drop(state);
+                    self.announce(change);
                 }
             }
             let mut state = self.state();
@@ -75,6 +76,9 @@ impl Shared {
             }
             self.changed.notify_all();
         }
+    }
+    fn announce(&self, change: CheckChange) {
+        let _ = catch_unwind(AssertUnwindSafe(|| (self.notify)(change)));
     }
     fn valid(&self, job: &Job) -> bool {
         self.sync().is_ok() && self.state().current(job)
@@ -100,13 +104,19 @@ impl Shared {
             Kind::Status => {
                 let result = self.status_action(job, &settings, version);
                 let block = match &result {
-                    Err(CheckFailure::Worker) => None,
-                    Err(e) => Some(*e),
+                    Err(e @ (CheckFailure::MissingFolder | CheckFailure::Account(_))) => Some(*e),
+                    Err(_) => None,
                     Ok(e) => {
                         launch_block(e, &job.id, &settings.instances[&job.id], self.store.host())
                     }
                 };
-                self.finish_status(job, result, block);
+                let checks_login = self
+                    .store
+                    .host()
+                    .drivers()
+                    .profile(&settings.instances[&job.id].driver_id)
+                    .is_some_and(|p| p.login_check().is_some());
+                self.finish_status(job, result, block, checks_login);
             }
             Kind::Models => self.model_action(job, &settings, version),
         }
@@ -171,6 +181,7 @@ impl Shared {
         job: &Job,
         result: Result<CheckEvidence, CheckFailure>,
         block: Option<CheckFailure>,
+        checks_login: bool,
     ) {
         let now = (self.now)();
         {
@@ -183,57 +194,95 @@ impl Shared {
                 return;
             }
             let slot = state.slots.get_mut(&job.id).unwrap();
+            slot.checks_login = checks_login;
             let intent = slot.check.take().unwrap().intent;
             let evidence = result.as_ref().ok();
-            let key = evidence.and_then(|e| {
-                let program = e.program_key.as_ref()?;
-                (block.is_none() && e.program == ProgramState::Available).then(|| {
-                    crate::reconcile::digest(("models-v1", &slot.input, program, &e.cli_version))
+            let version_unknown = evidence.is_some_and(|e| e.cli_version.is_none());
+            let program = evidence.and_then(|e| e.program_key.clone());
+            let inconclusive = block.is_none()
+                && evidence.is_some_and(|e| {
+                    matches!(
+                        e.program,
+                        ProgramState::Unknown | ProgramState::LookupFailed
+                    )
+                });
+            let key = evidence.zip(program.as_ref()).and_then(|(e, program)| {
+                if block.is_some()
+                    || !matches!(e.program, ProgramState::Available | ProgramState::Unknown)
+                {
+                    return None;
+                }
+                // A missing version alone is never a model trigger. The prefix also lets
+                // a new engine recover the last readable version from the shared row.
+                let base = format!(
+                    "{}:",
+                    crate::reconcile::digest(("models-v2", &slot.input, program))
+                );
+                Some(match &e.cli_version {
+                    Some(v) => base + &crate::reconcile::digest(v),
+                    None => slot
+                        .last_key
+                        .as_ref()
+                        .filter(|k| k.starts_with(&base))
+                        .cloned()
+                        .unwrap_or(base),
                 })
             });
-            let eligible = match (&intent, evidence) {
-                (Intent::SignIn(success), Some(e)) => *success && e.signed_in != Some(false),
-                _ => true,
-            };
+            let eligible = !matches!(intent, Intent::StatusOnly)
+                && !(matches!(intent, Intent::SignIn)
+                    && evidence.is_some_and(|e| e.signed_in == Some(false)));
+            if key.is_some() {
+                slot.last_key.clone_from(&key);
+            }
             slot.status = Some(CheckedStatus {
                 result,
                 checked_at: now,
                 launch_block: block,
-                model_fingerprint: key.clone(),
+                model_fingerprint: if inconclusive {
+                    key.clone().or_else(|| slot.last_key.clone())
+                } else {
+                    key.clone()
+                },
             });
-            match key {
-                Some(key) if eligible => state.lookup(&job.id, key, intent),
-                _ => state.cancel_models(&job.id),
+            slot.announcing_status = Some(job.serial);
+            match (key, program) {
+                (Some(key), Some(program)) if eligible => {
+                    state.lookup(&job.id, key, program, version_unknown, intent)
+                }
+                _ if inconclusive && slot.models.is_some() => {
+                    slot.models.as_mut().unwrap().intent.merge(intent);
+                }
+                _ => {
+                    slot.retried_program = false;
+                    state.cancel_models(&job.id);
+                }
             }
             self.changed.notify_all();
         }
-        (self.notify)(CheckChange::Status(job.id.clone()));
+        self.announce(CheckChange::Status(job.id.clone()));
+        let mut state = self.state();
+        if let Some(slot) = state.slots.get_mut(&job.id) {
+            if slot.announcing_status == Some(job.serial) {
+                slot.announcing_status = None;
+                self.changed.notify_all();
+            }
+        }
     }
     fn model_action(&self, job: &Job, settings: &AgentSettings, version: Option<String>) {
-        let (lookup, revision, program) = {
+        let (mut lookup, revision) = {
             let state = self.state();
             if !state.current(job) {
                 return;
             }
-            let slot = &state.slots[&job.id];
-            let Some(program) = slot
-                .status
-                .as_ref()
-                .and_then(|s| s.result.as_ref().ok())
-                .and_then(|e| e.program_key.clone())
-            else {
-                return;
-            };
             (
-                slot.models.clone().unwrap(),
+                state.slots[&job.id].models.clone().unwrap(),
                 state.revision.unwrap(),
-                program,
             )
         };
         let previous = match self.store.repository.load_model_cache(&job.id) {
             Ok(row) => row,
             Err(_) => {
-                self.finish_cache(job, Err(CheckFailure::Cache));
+                self.cache_error(job);
                 return;
             }
         };
@@ -249,26 +298,38 @@ impl Shared {
                 return;
             }
             let slot = state.slots.get_mut(&job.id).unwrap();
+            let current = slot.models.as_mut().unwrap();
+            let mut status_key_changed = false;
+            if let Some(row) = previous.as_ref().filter(|row| {
+                current.version_unknown
+                    && lookup
+                        .key
+                        .split_once(':')
+                        .zip(row.fingerprint.split_once(':'))
+                        .is_some_and(|(local, saved)| local.0 == saved.0)
+            }) {
+                status_key_changed = row.fingerprint != lookup.key;
+                lookup.key.clone_from(&row.fingerprint);
+                current.key.clone_from(&lookup.key);
+                slot.last_key = Some(lookup.key.clone());
+                if let Some(status) = &mut slot.status {
+                    status.model_fingerprint = Some(lookup.key.clone());
+                }
+            }
             let intent = &slot.models.as_ref().unwrap().intent;
-            let reusable = previous.as_ref().is_some_and(|r| {
+            let reusable = previous.as_ref().filter(|r| {
                 r.fingerprint == lookup.key
                     && match intent {
-                        Intent::Auto => true,
-                        Intent::Changed => r.revision >= revision,
-                        Intent::Manual(_) | Intent::SignIn(_) => false,
+                        Intent::Auto | Intent::StatusOnly => true,
+                        Intent::Changed(old) => r.revision > *old,
+                        Intent::Manual(_) | Intent::SignIn => false,
                     }
             });
-            if reusable {
-                slot.models = None;
-                Some(slot.model_error.take().is_some())
-            } else {
-                slot.last_started = Some((job.serial, lookup.key.clone()));
-                None
-            }
+            reusable.map(|row| Self::complete_row(slot, row, status_key_changed))
         };
         if let Some(announce) = reused {
             if announce {
-                (self.notify)(CheckChange::Models(job.id.clone()));
+                self.announce(CheckChange::Models(job.id.clone()));
             }
             return;
         }
@@ -279,17 +340,22 @@ impl Shared {
             .map_err(|_| LookupFailure::Probe(ModelProbeError::InvalidCommand))
             .and_then(|launch| {
                 self.runner
-                    .models(&launch, &program, budget, &|| self.valid(job))
+                    .models(&launch, &lookup.program, budget, &|| self.valid(job))
             });
         let result = match outcome {
             Err(LookupFailure::Changed) => {
                 let mut state = self.state();
-                if state.current(job) {
-                    state.cancel_models(&job.id);
-                    state.request(&job.id, lookup.intent);
-                    self.changed.notify_all();
+                if !state.current(job) {
+                    return;
                 }
-                return;
+                let slot = state.slots.get_mut(&job.id).unwrap();
+                if !slot.retried_program {
+                    slot.retried_program = true;
+                    state.replace(&job.id, Intent::Auto);
+                    self.changed.notify_all();
+                    return;
+                }
+                Err(ModelProbeError::ProgramLookupFailed)
             }
             _ if (self.now)().saturating_duration_since(start) >= budget => {
                 Err(ModelProbeError::TimedOut)
@@ -302,61 +368,92 @@ impl Shared {
             fingerprint: lookup.key,
             result,
         };
-        let announce = {
+        self.publish_row(job, previous, &row);
+    }
+
+    /// Each attempt compares the exact row. Release the publication gate between
+    /// attempts so newer local triggers and shutdown can invalidate a contested write.
+    fn publish_row(
+        &self,
+        job: &Job,
+        mut previous: Option<StoredModelCache>,
+        row: &StoredModelCache,
+    ) {
+        let announce = loop {
             let _gate = self.publish.lock().unwrap();
             if self.sync_under_gate().is_err() || !self.state().current(job) {
                 return;
             }
-            let saved =
-                self.store
-                    .repository
-                    .save_model_cache(revision, &job.id, previous.as_ref(), &row);
-            if matches!(saved, Ok(CommitOutcome::Conflict)) {
-                if self.sync_under_gate().is_err() || !self.state().current(job) {
-                    return;
+            match self.store.repository.save_model_cache(
+                row.revision,
+                &job.id,
+                previous.as_ref(),
+                row,
+            ) {
+                Ok(CommitOutcome::Saved) => {
+                    let mut state = self.state();
+                    break Self::complete_row(state.slots.get_mut(&job.id).unwrap(), row, true);
                 }
-                // Another engine won the row while the settings stayed current. Accept
-                // its matching result, or recheck which executable/version is current.
-                match self.store.repository.load_model_cache(&job.id) {
-                    Ok(Some(winner)) if winner.fingerprint == row.fingerprint => {
-                        self.complete_cache(job, None)
+                Ok(CommitOutcome::Conflict) => {
+                    if self.sync_under_gate().is_err() || !self.state().current(job) {
+                        return;
                     }
-                    Ok(_) => {
-                        let mut state = self.state();
-                        state.cancel_models(&job.id);
-                        state.request(&job.id, Intent::Auto);
-                        self.changed.notify_all();
-                        false
+                    match self.store.repository.load_model_cache(&job.id) {
+                        Ok(Some(winner)) if winner.fingerprint == row.fingerprint => {
+                            let mut state = self.state();
+                            let slot = state.slots.get_mut(&job.id).unwrap();
+                            if slot.models.as_ref().unwrap().intent.forced() && winner != *row {
+                                previous = Some(winner);
+                                continue;
+                            }
+                            break Self::complete_row(slot, &winner, true);
+                        }
+                        Ok(_) => {
+                            self.state().replace(&job.id, Intent::Auto);
+                            self.changed.notify_all();
+                            return;
+                        }
+                        Err(_) => break self.fail_cache(job),
                     }
-                    Err(_) => self.complete_cache(job, Some(CheckFailure::Cache)),
                 }
-            } else {
-                let error =
-                    (!matches!(saved, Ok(CommitOutcome::Saved))).then_some(CheckFailure::Cache);
-                self.complete_cache(job, error)
+                _ => break self.fail_cache(job),
             }
         };
         if announce {
-            (self.notify)(CheckChange::Models(job.id.clone()));
+            self.announce(CheckChange::Models(job.id.clone()));
         }
     }
-    fn finish_cache(&self, job: &Job, result: Result<(), CheckFailure>) {
+
+    /// Only a published or adopted row fulfills a manual request sharing this serial.
+    fn complete_row(slot: &mut state::Slot, row: &StoredModelCache, announce: bool) -> bool {
+        let lookup = slot.models.take().unwrap();
+        slot.last_completed = Some((lookup.serial, row.fingerprint.clone()));
+        slot.retried_program = false;
+        let recovered = slot.model_error.take().is_some();
+        let changed = slot.announced.as_ref() != Some(row);
+        if changed {
+            slot.announced = Some(row.clone());
+        }
+        announce || recovered || changed
+    }
+    fn cache_error(&self, job: &Job) {
         let announce = {
             let _gate = self.publish.lock().unwrap();
-            self.sync_under_gate().is_ok() && self.complete_cache(job, result.err())
+            self.sync_under_gate().is_ok() && self.fail_cache(job)
         };
         if announce {
-            (self.notify)(CheckChange::Models(job.id.clone()));
+            self.announce(CheckChange::Models(job.id.clone()));
         }
     }
-    fn complete_cache(&self, job: &Job, error: Option<CheckFailure>) -> bool {
+    fn fail_cache(&self, job: &Job) -> bool {
         let mut state = self.state();
         if !state.current(job) {
             return false;
         }
         let slot = state.slots.get_mut(&job.id).unwrap();
         slot.models = None;
-        slot.model_error = error;
+        slot.retried_program = false;
+        slot.model_error = Some(CheckFailure::Cache);
         true
     }
 }

@@ -43,8 +43,8 @@ pub(super) struct ProductionRunner {
 }
 
 impl ProductionRunner {
-    /// The process environment may contain non-Unicode data. Hash length-prefixed native
-    /// bytes, including the base policy, before the materializer reads configured secrets.
+    /// Identify the selected executable across shell sessions. Launch settings already
+    /// encode configured environment and secret references without expanding them.
     fn program_key(
         &self,
         launch: &ResolvedLaunch,
@@ -56,7 +56,7 @@ impl ProductionRunner {
             hash.update((bytes.len() as u64).to_be_bytes());
             hash.update(bytes);
         };
-        add(OsStr::new("probe-program-v1"));
+        add(OsStr::new("probe-program-v2"));
         let profile = launch.profile();
         let driver_inputs = crate::reconcile::digest((
             launch.launch_key(),
@@ -79,33 +79,24 @@ impl ProductionRunner {
                 add(folder.as_os_str());
             }
         }
-        add(found.program.as_os_str());
-        add(&found.path);
-        add(self.context.cwd.as_os_str());
-        add(OsStr::new(self.context.shell.as_deref().unwrap_or("")));
-        let env = &self.context.env;
-        // Keep category and pair boundaries distinct, including empty values.
-        if env.inherit {
-            add(OsStr::new("inherit"));
-            for (name, value) in std::env::vars_os().collect::<BTreeMap<_, _>>() {
-                add(OsStr::new("base"));
-                add(&name);
+        let program = found
+            .program
+            .canonicalize()
+            .unwrap_or_else(|_| found.program.clone());
+        add(program.as_os_str());
+        // These base directories select an account even for a main instance with
+        // no explicit folder. Session IDs and the discovery PATH do not.
+        for name in ["HOME", "USERPROFILE", "XDG_CONFIG_HOME", "XDG_DATA_HOME"]
+            .into_iter()
+            .chain(profile.config_dir_env())
+        {
+            if let Some(value) = self.context.env.child_var(OsStr::new(name)) {
+                add(OsStr::new(name));
                 add(&value);
             }
         }
-        for (name, value) in &env.set {
-            add(OsStr::new("set"));
-            add(name);
-            add(value);
-        }
-        for name in &env.remove {
-            add(OsStr::new("remove"));
-            add(name);
-        }
-        for path in &env.path_prepend {
-            add(OsStr::new("prefix"));
-            add(path.as_os_str());
-        }
+        add(self.context.cwd.as_os_str());
+        add(OsStr::new(self.context.shell.as_deref().unwrap_or("")));
         format!("{:x}", hash.finalize())
     }
 }

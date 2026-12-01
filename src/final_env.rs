@@ -531,7 +531,7 @@ impl<'a> Changes<'a> {
 /// `exit 1` after it, because in ksh it only ends the `eval`.
 #[cfg(unix)]
 macro_rules! final_script {
-    ($arm:literal,$on_failure:literal,$after_exec:literal) => {
+    ($arm:expr,$on_failure:literal,$after_exec:literal) => {
         concat!(
             "{ POSIXLY_CORRECT=${POSIXLY_CORRECT-y}; set +x; } >/dev/null 2>&1; ",
             "case $- in *a*) set +a; unset -v POSIXLY_CORRECT; POSIXLY_CORRECT=y; set -a;; esac; ",
@@ -587,13 +587,20 @@ macro_rules! final_script {
 }
 #[cfg(unix)]
 const SCRIPT: &str = final_script!("", "exit 127", "");
-// dash runs its EXIT trap on exec failure. Bash can skip it, but execfail returns
-// control to the next command. Successful exec discards the trap, even for exit 127.
+// A successful exec discards the trap, even when the program later exits 127.
+// Bash needs execfail to return control here. Test for its builtin in a subshell
+// so an inherited function remains available to the CLI. Shells that neither
+// return nor run EXIT on a failed exec (notably zsh and ksh) stay inconclusive.
 #[cfg(unix)]
 const PROBE_SCRIPT: &str = final_script!(
-    "command -p shopt -s execfail 2>/dev/null || :; trap 'command echo AGENT_LINK_EXEC_MARKER >&2' 0; ",
-    "command echo AGENT_LINK_EXEC_MARKER >&2; exit 127",
-    "; command echo AGENT_LINK_EXEC_MARKER >&2; exit 127"
+    concat!(
+        "case $(unset -f type; PATH=/dev/null; type -t shopt 2>/dev/null) in ",
+        "builtin) shopt -s execfail;; ",
+        "*) case $(unset -f type; PATH=/dev/null; type -t trap 2>/dev/null) in ",
+        "function) :;; *) trap '/bin/echo AGENT_LINK_EXEC_MARKER >&2' 0;; esac;; esac; "
+    ),
+    "/bin/echo AGENT_LINK_EXEC_MARKER >&2; exit 127",
+    "; /bin/echo AGENT_LINK_EXEC_MARKER >&2; exit 127"
 );
 
 /// What the script evaluates to get the program and its arguments from `names`, and to stop

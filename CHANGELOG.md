@@ -10,7 +10,9 @@ format. Versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 - `agent-link-config::StatusCoordinator` shares three synchronous workers between status
   checks and model lookups, refreshes launch-blocking evidence and fences results across
-  settings changes and sign-in exits. Targeted probes expose `ProbeObservation::start_failed`
+  settings changes and sign-in exits. Manual and sign-in lookups survive replacement and
+  can update a competing cache row. Shell PATH churn and inconclusive version checks
+  preserve matching cached models. Targeted probes expose `ProbeObservation::start_failed`
   for a confirmed start failure. [Coordinator integration](docs/workspace-crates.md#status-and-model-checks)
 
 - Profiles expose `managed_launch_env` and `excluded_model_env` for inherited launch settings.

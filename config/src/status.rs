@@ -46,7 +46,7 @@ pub struct CheckEvidence {
     pub cli_version: Option<String>,
     /// Current separation evidence, including unreadable versions.
     pub blocked: Option<AccountBlock>,
-    /// Opaque digest of the resolved executable, PATH and process context.
+    /// Opaque digest of the canonical executable and stable launch context.
     pub program_key: Option<String>,
 }
 
@@ -116,11 +116,11 @@ pub struct CheckedStatus {
     pub launch_block: Option<CheckFailure>,
 }
 impl CheckedStatus {
-    fn needs_refresh(&self, now: Instant) -> bool {
+    fn needs_refresh(&self, now: Instant, checks_login: bool) -> bool {
         self.launch_block.is_some()
             || now.saturating_duration_since(self.checked_at) > Duration::from_secs(30)
             || self.result.as_ref().map_or(true, |e| {
-                e.program != ProgramState::Available || e.signed_in.is_none()
+                e.program != ProgramState::Available || (checks_login && e.signed_in.is_none())
             })
     }
 }
@@ -211,9 +211,21 @@ impl StatusCoordinator {
     }
     /// Schedule every enabled instance once when the host starts background work.
     pub fn start(&self) -> Result<(), CheckFailure> {
-        self.shared.sync()?;
+        let _gate = self.shared.publish.lock().unwrap();
+        let synced = self.shared.sync_under_gate();
         let mut state = self.shared.state();
         state.live()?;
+        if synced.is_err() {
+            if !state.started {
+                for slot in state.slots.values_mut() {
+                    slot.pending
+                        .get_or_insert(Intent::StatusOnly)
+                        .merge(Intent::Auto);
+                }
+            }
+            state.started = true;
+            return synced;
+        }
         if !state.started {
             state.started = true;
             for id in state.slots.keys().cloned().collect::<Vec<_>>() {
@@ -233,6 +245,9 @@ impl StatusCoordinator {
         let mut state = self.shared.state();
         let slot = state.slot(id)?;
         let intent = Intent::Manual(slot.models.as_ref().map(|m| m.serial));
+        if let Some(lookup) = state.slots.get_mut(id).and_then(|s| s.models.as_mut()) {
+            lookup.intent = intent.clone();
+        }
         state.active = true;
         state.request(id, intent);
         self.shared.changed.notify_all();
@@ -255,7 +270,7 @@ impl StatusCoordinator {
         let slot = state.slot(id)?;
         if slot.check.is_none() {
             if let Some(status) = &slot.status {
-                if !status.needs_refresh(now) {
+                if !status.needs_refresh(now, slot.checks_login) {
                     return Ok(status.clone());
                 }
             }
@@ -297,7 +312,8 @@ impl StatusCoordinator {
             id: id.clone(),
         })
     }
-    /// Every exit starts a newer check. A cancelled or failed sign-in only checks status.
+    /// Every exit requests newer status. A failed exit preserves outstanding lookup triggers.
+    /// A settings read error suspends the recorded request until the next successful sync.
     pub fn sign_in_exited(
         &self,
         ticket: SignInTicket,
@@ -306,15 +322,25 @@ impl StatusCoordinator {
         if !ticket.owner.ptr_eq(&Arc::downgrade(&self.shared)) {
             return Err(CheckFailure::Unavailable);
         }
-        self.shared.sync()?;
         let _gate = self.shared.publish.lock().unwrap();
-        let mut state = self.shared.state();
-        state.slot(&ticket.id)?;
-        state.active = true;
-        state.cancel(&ticket.id);
-        state.request(&ticket.id, Intent::SignIn(exit == Some(0)));
+        {
+            let mut state = self.shared.state();
+            state.live()?;
+            if !state.slots.contains_key(&ticket.id) {
+                return Err(CheckFailure::Unavailable);
+            }
+            state.active = true;
+            let intent = if exit == Some(0) {
+                Intent::SignIn
+            } else {
+                Intent::StatusOnly
+            };
+            state.replace(&ticket.id, intent);
+        }
+        let synced = self.shared.sync_under_gate();
         self.shared.changed.notify_all();
-        Ok(())
+        synced?;
+        self.shared.state().slot(&ticket.id).map(|_| ())
     }
     /// Wait for queued actions, running actions and their notifications, with a real deadline.
     pub fn wait_idle(&self, timeout: Duration) -> Result<(), CheckFailure> {

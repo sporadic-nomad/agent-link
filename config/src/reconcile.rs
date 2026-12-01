@@ -1,5 +1,5 @@
 //! Pure comparison used by both conversation retirement and background checks.
-use crate::{AgentInstanceConfig, AgentSettings, InstanceId};
+use crate::{AgentInstanceConfig, AgentSettings, DriverRegistry, InstanceId};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
@@ -22,19 +22,12 @@ pub(crate) fn digest(value: impl Serialize) -> String {
 }
 
 /// This projection is also part of the durable cache key. Keep secret references opaque.
-/// Extra-account checks consult the folders of disabled peers and the default account.
-pub(crate) fn input_key(settings: &AgentSettings, id: &InstanceId) -> Option<String> {
+pub(crate) fn input_key(
+    settings: &AgentSettings,
+    id: &InstanceId,
+    drivers: &DriverRegistry,
+) -> Option<String> {
     let instance = settings.instances.get(id)?;
-    let peers: Vec<_> = if id.as_str() != instance.driver_id {
-        settings
-            .instances
-            .iter()
-            .filter(|(other, it)| *other != id && it.driver_id == instance.driver_id)
-            .map(|(_, it)| &it.config_dir)
-            .collect()
-    } else {
-        Vec::new()
-    };
     let AgentInstanceConfig {
         display_name: _,
         accent_color: _,
@@ -51,10 +44,14 @@ pub(crate) fn input_key(settings: &AgentSettings, id: &InstanceId) -> Option<Str
         driver_fields,
         disabled_mcp_servers,
     } = instance;
+    let supports_mcp = instance
+        .driver(drivers)
+        .is_some_and(|d| d.transports.values().any(|t| t.mcp));
     let servers: Vec<_> = settings
         .mcp_servers
         .iter()
-        .filter(|(id, _)| !disabled_mcp_servers.contains(id))
+        .filter(|(id, s)| supports_mcp && s.enabled && !disabled_mcp_servers.contains(id))
+        .map(|(id, s)| (id, &s.transport))
         .collect();
     Some(digest((
         "instance-v1",
@@ -69,24 +66,59 @@ pub(crate) fn input_key(settings: &AgentSettings, id: &InstanceId) -> Option<Str
         inherit_credentials,
         environment,
         driver_fields,
-        disabled_mcp_servers,
-        peers,
         servers,
     )))
 }
 
+/// Only extra accounts consult peer folders. Adding another reference to the same
+/// folder leaves the set of paths to check unchanged.
+fn peer_folders<'a>(settings: &'a AgentSettings, id: &InstanceId) -> BTreeSet<&'a Option<String>> {
+    let Some(instance) = settings.instances.get(id) else {
+        return BTreeSet::new();
+    };
+    settings
+        .instances
+        .iter()
+        .filter(|(other, it)| {
+            id.as_str() != instance.driver_id && *other != id && it.driver_id == instance.driver_id
+        })
+        .map(|(_, it)| &it.config_dir)
+        .collect()
+}
+
 /// Compare saved inputs, including peer folder changes that affect an extra account.
 pub fn reconcile(old: &AgentSettings, new: &AgentSettings) -> InstanceChanges {
+    reconcile_with_drivers(old, new, &DriverRegistry::builtin())
+}
+
+/// Compare settings with the host's registered transport capabilities.
+pub fn reconcile_with_drivers(
+    old: &AgentSettings,
+    new: &AgentSettings,
+    drivers: &DriverRegistry,
+) -> InstanceChanges {
     let mut changes = InstanceChanges::default();
     let ids: BTreeSet<_> = old.instances.keys().chain(new.instances.keys()).collect();
     for id in ids {
-        if input_key(old, id) != input_key(new, id) {
+        if input_key(old, id, drivers) != input_key(new, id, drivers) {
             changes.launches.insert(id.clone());
             if new.instances.get(id).is_some_and(|it| it.enabled) {
                 changes.checks.insert(id.clone());
             }
-        } else if old.instances.get(id) != new.instances.get(id) {
-            changes.presentation.insert(id.clone());
+        } else {
+            if new.instances.get(id).is_some_and(|it| it.enabled)
+                && peer_folders(old, id) != peer_folders(new, id)
+            {
+                changes.checks.insert(id.clone());
+            }
+            if let (Some(a), Some(b)) = (old.instances.get(id), new.instances.get(id)) {
+                if a.display_name != b.display_name
+                    || a.accent_color != b.accent_color
+                    || a.custom_models != b.custom_models
+                {
+                    changes.presentation.insert(id.clone());
+                }
+            }
         }
     }
     changes

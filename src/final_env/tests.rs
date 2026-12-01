@@ -496,10 +496,20 @@ mod unix {
             set: &[(&str, &[u8])],
             program: &[String],
         ) -> Command {
+            self.under_script(SCRIPT, remove, set, program)
+        }
+
+        fn under_script(
+            &self,
+            script: &str,
+            remove: &[&str],
+            set: &[(&str, &[u8])],
+            program: &[String],
+        ) -> Command {
             let mut command = self.command();
             // With nothing else left, "no variables" would look like "didn't start".
             command.env("STARTED", "yes");
-            command.args(["-c", SCRIPT, "agent-link"]).args(remove);
+            command.args(["-c", script, "agent-link"]).args(remove);
             command.arg("--");
             for (i, (name, value)) in set.iter().enumerate() {
                 let temporary = format!("TEMPORARY_{i}");
@@ -1336,6 +1346,36 @@ mod unix {
             let got = run(&mut command).expect(sh.path);
             for name in names {
                 assert!(got.contains_key(name), "{} {name}", sh.path);
+            }
+        }
+    }
+
+    #[test]
+    fn probe_marker_distinguishes_confirmed_exec_failure_from_a_program_exit() {
+        let marker = "AGENT_LINK_EXEC_MARKER";
+        for sh in shells() {
+            let run_probe = |words: &[&str]| {
+                let args = words.iter().map(|s| (*s).to_string()).collect::<Vec<_>>();
+                let mut cmd = sh.under_script(PROBE_SCRIPT, &[], &[], &args);
+                cmd.env("BASH_FUNC_command%%", "() { :; }");
+                output(&mut cmd)
+            };
+            let missing = run_probe(&["/no-such-agent-link-fixture/program"]);
+            assert_ne!(missing.code, Some(0), "{}", sh.path);
+            if matches!(sh.kind, "bash" | "dash") {
+                assert!(
+                    stderr(&missing).lines().any(|line| line == marker),
+                    "{}",
+                    sh.path
+                );
+            }
+            let real = run_probe(&["/bin/sh", "-c", "exit 127"]);
+            assert_eq!(real.code, Some(127), "{}", sh.path);
+            assert!(!stderr(&real).contains(marker), "{}", sh.path);
+            let env = run_probe(&["/usr/bin/env", "-0"]);
+            let vars = vars(&env).unwrap();
+            if sh.kind == "bash" {
+                assert!(vars.contains_key("BASH_FUNC_command%%"), "{}", sh.path);
             }
         }
     }

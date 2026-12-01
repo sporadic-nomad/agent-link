@@ -14,6 +14,7 @@ struct Programs {
     repo: Arc<MemoryRepository>,
     settings: AgentSettings,
     coordinator: StatusCoordinator,
+    store: SettingsStore,
 }
 impl Programs {
     fn new() -> Self {
@@ -69,19 +70,16 @@ impl Programs {
             .set("PATH", "/usr/bin:/bin")
             .set("CALLS", path.join("calls"))
             .set("FIXTURE", path);
-        let coordinator = StatusCoordinator::new(
-            SettingsStore::new(host, repo.clone()),
-            context,
-            Instant::now,
-            |_| {},
-        )
-        .unwrap();
+        let store = SettingsStore::new(host, repo.clone());
+        let coordinator =
+            StatusCoordinator::new(store.clone(), context, Instant::now, |_| {}).unwrap();
         fs::write(path.join("calls"), "").unwrap();
         Self {
             root,
             repo,
             settings,
             coordinator,
+            store,
         }
     }
     fn save(&self, revision: u64) {
@@ -139,7 +137,7 @@ esac
     fs::write(version, "opencode v2.4.2\nopencode v3.0.0\n").unwrap();
     assert!(p.refresh(&which).result.unwrap().cli_version.is_none());
     let latest = p.repo.load_model_cache(&which).unwrap().unwrap();
-    assert_ne!(row.fingerprint, latest.fingerprint);
+    assert_eq!(row.fingerprint, latest.fingerprint);
     assert_eq!(
         p.calls(),
         [
@@ -152,23 +150,42 @@ esac
 }
 
 #[test]
-fn a_program_exiting_127_is_inconclusive_but_a_missing_interpreter_blocks() {
+fn a_real_exit_127_is_inconclusive_and_only_a_confirmed_start_failure_blocks() {
     let mut p = Programs::new();
     let which = id("opencode");
     p.program("opencode", "#!/bin/sh\nexit 127\n");
     p.save(1);
     assert_eq!(p.refresh(&which).launch_block, None);
     p.program("opencode", "#!/no-such-fixture-interpreter\n");
-    assert_eq!(
-        p.refresh(&which).launch_block,
-        Some(CheckFailure::CannotStart)
-    );
+    let status = p.refresh(&which);
+    // zsh and ksh can leave exec without returning or running the EXIT trap.
+    let may_omit_marker = std::process::Command::new("/bin/sh")
+        .env_clear()
+        .args([
+            "-c",
+            r#"case ${ZSH_VERSION-}${KSH_VERSION-} in '') exit 1;; esac"#,
+        ])
+        .status()
+        .unwrap()
+        .success();
+    if may_omit_marker && status.launch_block.is_none() {
+        assert_eq!(status.result.unwrap().program, ProgramState::Unknown);
+    } else {
+        assert_eq!(status.launch_block, Some(CheckFailure::CannotStart));
+    }
     fs::remove_file(p.root.path().join("stub-agent")).unwrap();
     assert_eq!(
         p.coordinator.before_launch(&which).unwrap_err(),
         CheckFailure::MissingProgram
     );
-    assert!(p.repo.load_model_cache(&which).unwrap().is_none());
+    assert!(
+        p.repo
+            .load_model_cache(&which)
+            .unwrap()
+            .unwrap()
+            .result
+            .is_err()
+    );
 }
 
 #[test]
@@ -274,4 +291,50 @@ fi
     p.coordinator.wait_idle(WAIT).unwrap();
     assert_eq!(p.calls(), ["--version"]);
     assert!(p.repo.load_model_cache(&robot).unwrap().is_none());
+}
+
+#[test]
+fn shell_specific_path_and_session_id_reuse_the_same_canonical_executable() {
+    let mut p = Programs::new();
+    let path = p.root.path().to_owned();
+    p.program("opencode", "#!/bin/sh\necho \"$1\" >> \"$CALLS\"\ncase $1 in --version) echo 'opencode v2.4.2';; models) echo fixture/model;; esac\n");
+    p.settings
+        .instances
+        .get_mut(&id("opencode"))
+        .unwrap()
+        .program = Some("fixture-agent".into());
+    p.save(1);
+    // Each login resolves through a different symlink to the same executable.
+    let shell = path.join("fixture-sh");
+    executable(
+        &shell,
+        r#"#!/bin/sh
+dir="$HOME/$$"
+/bin/mkdir "$dir" && /bin/ln -s "$HOME/stub-agent" "$dir/fixture-agent" || exit 1
+export PATH="$dir:/usr/bin:/bin"
+for line do :; done
+exec /bin/sh -c "$line"
+"#,
+    );
+    for session in ["first", "second"] {
+        let mut ctx = LaunchContext::new(&path);
+        ctx.shell = Some(shell.to_str().unwrap().into());
+        ctx.env.inherit = false;
+        ctx.env
+            .set("HOME", &path)
+            .set("CALLS", path.join("calls"))
+            .set("TERM_SESSION_ID", session);
+        let c = StatusCoordinator::new(p.store.clone(), ctx, Instant::now, |_| {}).unwrap();
+        c.start().unwrap();
+        c.wait_idle(WAIT).unwrap();
+        assert!(
+            p.repo
+                .load_model_cache(&id("opencode"))
+                .unwrap()
+                .unwrap()
+                .result
+                .is_ok()
+        );
+    }
+    assert_eq!(p.calls(), ["--version", "models", "--version"]);
 }
