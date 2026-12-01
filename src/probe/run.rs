@@ -3,6 +3,7 @@ use std::ffi::{OsStr, OsString};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+#[cfg(any(all(test, unix), feature = "probe-models"))]
 use std::time::Duration;
 
 use super::login::{classify_login, describe_login, has_signed_out_marker};
@@ -249,10 +250,19 @@ impl Probe {
         if self.cwd.is_none() {
             return report;
         }
+        #[allow(unused_mut)]
+        let mut final_env = target.final_env(found);
+        #[cfg(unix)]
+        if self.shell.is_some() {
+            final_env.exec_failure_marker = Some(format!(
+                "agent-link-exec-{}",
+                crate::agent::launch::random_word()
+            ));
+        }
         let launch = TargetLaunch {
             program: &found.program,
             env: self.profile_env(profile),
-            final_env: target.final_env(found),
+            final_env,
         };
         let args = &["--version"];
         let (observation, version) = self.observe_target(&launch, args, ProbeOperation::Version);
@@ -303,6 +313,7 @@ impl Probe {
             launcher: launch.program.to_string_lossy().into_owned(),
             executable: Some(launch.program.to_path_buf()),
             outcome: ProbeOutcome::InvalidCommand,
+            start_failed: false,
             output_truncated: false,
             output_lossy: false,
             output_cut_short: false,
@@ -326,8 +337,20 @@ impl Probe {
         if let Some(cwd) = &self.cwd {
             command.current_dir(cwd);
         }
-        let captured = capture_target(command, self.options.timeout, STREAM_LIMIT);
-        self.record(observation, &launch.shown(args), captured)
+        let (started, captured) =
+            crate::proc::capture::observe_spawn(command, self.options.timeout, STREAM_LIMIT);
+        let (mut observation, output) = self.record(observation, &launch.shown(args), captured);
+        observation.start_failed = self.shell.is_none() && !started;
+        #[cfg(unix)]
+        if let Some(marker) = &launch.final_env.exec_failure_marker {
+            observation.start_failed = matches!(
+                observation.outcome,
+                ProbeOutcome::Exited { success: false, .. }
+            ) && output
+                .as_ref()
+                .is_some_and(|o| o.stderr.lines().any(|line| line == marker));
+        }
+        (observation, output)
     }
 
     /// Nothing for a version-only check, which never calls the profile for it either.
@@ -422,6 +445,7 @@ impl Probe {
             launcher: bin.into(),
             executable: executable.map(Path::to_path_buf),
             outcome: ProbeOutcome::NotFound,
+            start_failed: false,
             output_truncated: false,
             output_lossy: false,
             output_cut_short: false,
@@ -518,6 +542,7 @@ pub(super) fn with_no_update_env(env: &EnvPolicy, profile: &dyn AgentProfile) ->
 /// left running. Otherwise, a program that the lookup found could never be checked. The
 /// capture says if it stopped reading early. [`Output::new`] then drops a last line that
 /// has no ending, and a model lookup refuses one. Windows has only [`capture`].
+#[cfg(feature = "probe-models")]
 pub(super) fn capture_target(
     command: Command,
     timeout: Duration,

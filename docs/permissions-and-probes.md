@@ -540,6 +540,8 @@ for (id, report) in &reports {
 
 ### Checking One Instance (`probe_profile_detailed`)
 
+A targeted observation sets `start_failed` when a direct spawn fails or the login shell's final exec reports a failure. The shell uses a per-check marker. A CLI that starts and exits with code 126 or 127 keeps its ordinary exit outcome. If its stderr cap hides the marker, the result stays inconclusive.
+
 Use `probe_profile_guarded` when the observed version or a live account-folder check
 must authorize the login-status subprocess. The callback receives the version observation
 and can skip that subprocess. Guarded version output preserves line boundaries for exact

@@ -94,6 +94,8 @@ const PATH_KEY: &str = "PATH";
 pub struct FinalEnv {
     path: OsString,
     remove: Vec<OsString>,
+    #[cfg(unix)]
+    pub(crate) exec_failure_marker: Option<String>,
 }
 
 /// Hides `path`: it's an environment value, and this can reach a log.
@@ -292,6 +294,8 @@ impl FinalEnv {
         Self {
             path: path.into(),
             remove: Vec::new(),
+            #[cfg(unix)]
+            exec_failure_marker: None,
         }
     }
 
@@ -435,7 +439,11 @@ impl FinalEnv {
         let command_text = command_words_text(&command_names);
         let command_names_text = command_names.join(" ");
         words.extend(["--", &locale, &command_text, &command_names_text]);
-        let line = login_shell_script(shell, SCRIPT, words)?;
+        let marked = self
+            .exec_failure_marker
+            .as_ref()
+            .map(|marker| PROBE_SCRIPT.replace("AGENT_LINK_EXEC_MARKER", marker));
+        let line = login_shell_script(shell, marked.as_deref().unwrap_or(SCRIPT), words)?;
         let (shell, shell_args) = crate::shell::login_shell_argv(shell, &line);
 
         let mut command = Command::new(shell);
@@ -522,48 +530,70 @@ impl<'a> Changes<'a> {
 /// expand `$1` inside it, so `eval` adds the checked name. It runs in a subshell, with
 /// `exit 1` after it, because in ksh it only ends the `eval`.
 #[cfg(unix)]
-const SCRIPT: &str = concat!(
-    "{ POSIXLY_CORRECT=${POSIXLY_CORRECT-y}; set +x; } >/dev/null 2>&1; ",
-    "case $- in *a*) set +a; unset -v POSIXLY_CORRECT; POSIXLY_CORRECT=y; set -a;; esac; ",
-    "while :; do case $1 in --) shift; break;; ",
-    "POSIXLY_CORRECT) case $- in *a*) ;; ",
-    "*) unset -v POSIXLY_CORRECT; POSIXLY_CORRECT=y;; esac;; ",
-    r#"*) unset -v "$1" || "#,
-    r#"{ (set -- "$1"; eval ": \"\${2?agent-link: /bin/sh cannot remove $1}\""); "#,
-    "exit 1; };; ",
-    "esac; shift; done; ",
-    "while :; do case $1 in --) shift; break;; esac; ",
-    r#"eval "case \${$2+x} in x) ;; *) (exit 1);; esac" || "#,
-    r#"{ (set -- "$1"; eval ": \"\${2?agent-link: the value of $1 was lost}\""); "#,
-    "exit 1; }; ",
-    r#"{ eval "$1=\$$2"; export "$1"; } 2>/dev/null; "#,
-    "(case $1 in LC_ALL) ;; *) LC_ALL=C;; esac; ",
-    r#"eval "case \$$1 in \"\$$2\") ;; *) exit 1;; esac") || "#,
-    r#"{ (set -- "$1"; eval ": \"\${2?agent-link: /bin/sh cannot keep $1}\""); "#,
-    "exit 1; }; ",
-    r#"unset -v "$2"; shift 2; done; "#,
-    "case ${SHELLOPTS-} in *posix*) case $(export -p) in *POSIXLY_CORRECT=*) ;; ",
-    "*SHELLOPTS=*) unset -f eval exec exit set shift unset; ",
-    "(set +o posix) 2>/dev/null && set +o posix;; esac;; esac; ",
-    r#"case $- in *a*) set +a; eval "$1=\${LC_ALL:-\${LC_CTYPE:-\${LANG-}}}"; set -a;; "#,
-    r#"*) eval "$1=\${LC_ALL:-\${LC_CTYPE:-\${LANG-}}}";; esac; "#,
-    "case ${LC_ALL:+a}${LC_CTYPE:+c}${LANG:+l} in ",
-    r#"a*) case $({ LC_ALL=$LC_ALL; } 2>&1) in "") LC_ALL=C;; "#,
-    r#"*) eval "LC_ALL=C; { LC_ALL=\$$1; } 2>/dev/null";; esac;; "#,
-    r#"c*) case $({ LC_CTYPE=$LC_CTYPE; } 2>&1) in "") LC_CTYPE=C;; "#,
-    r#"*) eval "LC_CTYPE=C; { LC_CTYPE=\$$1; } 2>/dev/null";; esac;; "#,
-    r#"l) case $({ LANG=$LANG; } 2>&1) in "") LANG=C;; "#,
-    r#"*) eval "LANG=C; { LANG=\$$1; } 2>/dev/null";; esac;; "#,
-    "esac; ",
-    r#"eval "set -- $1 $2; unset -v $3" || exit 1; "#,
-    "case ${LC_ALL:+a}${LC_CTYPE:+c}${LANG:+l} in ",
-    r#"a*) case $LC_ALL in C) "#,
-    r#"eval "shift; LC_ALL=\$$1 exec \"\$@\"; exit 127";; esac;; "#,
-    r#"c*) case $LC_CTYPE in C) "#,
-    r#"eval "shift; LC_CTYPE=\$$1 exec \"\$@\"; exit 127";; esac;; "#,
-    r#"l) case $LANG in C) "#,
-    r#"eval "shift; LANG=\$$1 exec \"\$@\"; exit 127";; esac;; "#,
-    r#"esac; shift; exec "$@""#,
+macro_rules! final_script {
+    ($arm:literal,$on_failure:literal,$after_exec:literal) => {
+        concat!(
+            "{ POSIXLY_CORRECT=${POSIXLY_CORRECT-y}; set +x; } >/dev/null 2>&1; ",
+            "case $- in *a*) set +a; unset -v POSIXLY_CORRECT; POSIXLY_CORRECT=y; set -a;; esac; ",
+            "while :; do case $1 in --) shift; break;; ",
+            "POSIXLY_CORRECT) case $- in *a*) ;; ",
+            "*) unset -v POSIXLY_CORRECT; POSIXLY_CORRECT=y;; esac;; ",
+            r#"*) unset -v "$1" || "#,
+            r#"{ (set -- "$1"; eval ": \"\${2?agent-link: /bin/sh cannot remove $1}\""); "#,
+            "exit 1; };; ",
+            "esac; shift; done; ",
+            "while :; do case $1 in --) shift; break;; esac; ",
+            r#"eval "case \${$2+x} in x) ;; *) (exit 1);; esac" || "#,
+            r#"{ (set -- "$1"; eval ": \"\${2?agent-link: the value of $1 was lost}\""); "#,
+            "exit 1; }; ",
+            r#"{ eval "$1=\$$2"; export "$1"; } 2>/dev/null; "#,
+            "(case $1 in LC_ALL) ;; *) LC_ALL=C;; esac; ",
+            r#"eval "case \$$1 in \"\$$2\") ;; *) exit 1;; esac") || "#,
+            r#"{ (set -- "$1"; eval ": \"\${2?agent-link: /bin/sh cannot keep $1}\""); "#,
+            "exit 1; }; ",
+            r#"unset -v "$2"; shift 2; done; "#,
+            "case ${SHELLOPTS-} in *posix*) case $(export -p) in *POSIXLY_CORRECT=*) ;; ",
+            "*SHELLOPTS=*) unset -f eval exec exit set shift unset; ",
+            "(set +o posix) 2>/dev/null && set +o posix;; esac;; esac; ",
+            r#"case $- in *a*) set +a; eval "$1=\${LC_ALL:-\${LC_CTYPE:-\${LANG-}}}"; set -a;; "#,
+            r#"*) eval "$1=\${LC_ALL:-\${LC_CTYPE:-\${LANG-}}}";; esac; "#,
+            "case ${LC_ALL:+a}${LC_CTYPE:+c}${LANG:+l} in ",
+            r#"a*) case $({ LC_ALL=$LC_ALL; } 2>&1) in "") LC_ALL=C;; "#,
+            r#"*) eval "LC_ALL=C; { LC_ALL=\$$1; } 2>/dev/null";; esac;; "#,
+            r#"c*) case $({ LC_CTYPE=$LC_CTYPE; } 2>&1) in "") LC_CTYPE=C;; "#,
+            r#"*) eval "LC_CTYPE=C; { LC_CTYPE=\$$1; } 2>/dev/null";; esac;; "#,
+            r#"l) case $({ LANG=$LANG; } 2>&1) in "") LANG=C;; "#,
+            r#"*) eval "LANG=C; { LANG=\$$1; } 2>/dev/null";; esac;; "#,
+            "esac; ",
+            r#"eval "set -- $1 $2; unset -v $3" || exit 1; "#,
+            $arm,
+            "case ${LC_ALL:+a}${LC_CTYPE:+c}${LANG:+l} in ",
+            r#"a*) case $LC_ALL in C) "#,
+            r#"eval "shift; LC_ALL=\$$1 exec \"\$@\"; "#,
+            $on_failure,
+            r#"";; esac;; "#,
+            r#"c*) case $LC_CTYPE in C) "#,
+            r#"eval "shift; LC_CTYPE=\$$1 exec \"\$@\"; "#,
+            $on_failure,
+            r#"";; esac;; "#,
+            r#"l) case $LANG in C) "#,
+            r#"eval "shift; LANG=\$$1 exec \"\$@\"; "#,
+            $on_failure,
+            r#"";; esac;; "#,
+            r#"esac; shift; exec "$@""#,
+            $after_exec
+        )
+    };
+}
+#[cfg(unix)]
+const SCRIPT: &str = final_script!("", "exit 127", "");
+// dash runs its EXIT trap on exec failure. Bash can skip it, but execfail returns
+// control to the next command. Successful exec discards the trap, even for exit 127.
+#[cfg(unix)]
+const PROBE_SCRIPT: &str = final_script!(
+    "command -p shopt -s execfail 2>/dev/null || :; trap 'command echo AGENT_LINK_EXEC_MARKER >&2' 0; ",
+    "command echo AGENT_LINK_EXEC_MARKER >&2; exit 127",
+    "; command echo AGENT_LINK_EXEC_MARKER >&2; exit 127"
 );
 
 /// What the script evaluates to get the program and its arguments from `names`, and to stop

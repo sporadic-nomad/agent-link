@@ -1,0 +1,277 @@
+//! End-to-end subprocess tests. All programs and homes are private fixtures.
+use super::*;
+use agent_link::agent::{LoginCheck, SeparationEvidence};
+use agent_link::env::EnvPolicy;
+use common::TestProfile;
+use std::{
+    fs,
+    os::unix::fs::{PermissionsExt, symlink},
+    path::Path,
+};
+
+struct Programs {
+    root: tempfile::TempDir,
+    repo: Arc<MemoryRepository>,
+    settings: AgentSettings,
+    coordinator: StatusCoordinator,
+}
+impl Programs {
+    fn new() -> Self {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path();
+        let mut drivers = DriverRegistry::builtin_on(Platform::new("fixture", "cpu"));
+        const EVIDENCE: &[SeparationEvidence] = &[SeparationEvidence::passed(
+            "2.0.0",
+            "fixture",
+            "cpu",
+            "2026-01-01",
+        )];
+        let robot = TestProfile {
+            evidence: EVIDENCE,
+            login_check: Some(LoginCheck {
+                args: &["status"],
+                signed_out_marker: "signed out",
+            }),
+            keys: &["FIXTURE_KEY"],
+            routing: &["FIXTURE_PROVIDER"],
+            config_dir: Some("ROBOT_HOME"),
+            default_config_dir: Some(".robot"),
+            ..TestProfile::full("robot")
+        };
+        drivers
+            .register(robot.driver().with_version_line("robot ", ""))
+            .unwrap();
+        let host = Host::new(
+            HostConfig::new(
+                vec![],
+                path.join("accounts"),
+                SecretBackendConfig::OsKeychain {
+                    service: "fixture".into(),
+                },
+            ),
+            drivers,
+        )
+        .unwrap();
+        let mut settings = AgentSettings::new(host.drivers());
+        for it in settings.instances.values_mut() {
+            it.enabled = false;
+        }
+        let repo = MemoryRepository::empty();
+        let mut context = LaunchContext::new(path);
+        context.shell = Some("/bin/sh".into());
+        context.env = EnvPolicy {
+            inherit: false,
+            ..Default::default()
+        };
+        context
+            .env
+            .set("HOME", path)
+            .set("PATH", "/usr/bin:/bin")
+            .set("CALLS", path.join("calls"))
+            .set("FIXTURE", path);
+        let coordinator = StatusCoordinator::new(
+            SettingsStore::new(host, repo.clone()),
+            context,
+            Instant::now,
+            |_| {},
+        )
+        .unwrap();
+        fs::write(path.join("calls"), "").unwrap();
+        Self {
+            root,
+            repo,
+            settings,
+            coordinator,
+        }
+    }
+    fn save(&self, revision: u64) {
+        self.repo
+            .put(revision, serde_json::to_string(&self.settings).unwrap());
+    }
+    fn program(&mut self, which: &str, body: &str) {
+        let path = self.root.path().join("stub-agent");
+        executable(&path, body);
+        let it = self.settings.instances.get_mut(&id(which)).unwrap();
+        it.enabled = true;
+        it.program = Some(path.to_str().unwrap().into());
+    }
+    fn calls(&self) -> Vec<String> {
+        fs::read_to_string(self.root.path().join("calls"))
+            .unwrap()
+            .lines()
+            .map(String::from)
+            .collect()
+    }
+    fn refresh(&self, which: &InstanceId) -> CheckedStatus {
+        self.coordinator.refresh(which).unwrap();
+        self.coordinator.wait_idle(WAIT).unwrap();
+        self.coordinator.status(which).unwrap().unwrap()
+    }
+}
+fn executable(path: &Path, body: &str) {
+    fs::write(path, body).unwrap();
+    fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+}
+
+#[test]
+fn materializes_both_programs_and_replaces_the_version_with_an_unreadable_observation() {
+    let mut p = Programs::new();
+    p.program(
+        "opencode",
+        r#"#!/bin/sh
+echo "$*" >> "$CALLS"
+case "$1" in
+--version) echo "unrelated banner v9.9.9"; cat "$FIXTURE/version";;
+models) echo "fixture/model";;
+*) exit 4;;
+esac
+"#,
+    );
+    let version = p.root.path().join("version");
+    fs::write(&version, "opencode v2.4.2\n").unwrap();
+    p.save(1);
+    let which = id("opencode");
+    let e = p.refresh(&which).result.unwrap();
+    assert_eq!(e.cli_version.as_deref(), Some("2.4.2"));
+    assert_eq!(p.calls(), ["--version", "models --standalone"]);
+    let row = p.repo.load_model_cache(&which).unwrap().unwrap();
+    assert_eq!(row.result.unwrap().models[0].id, "fixture/model");
+    fs::write(version, "opencode v2.4.2\nopencode v3.0.0\n").unwrap();
+    assert!(p.refresh(&which).result.unwrap().cli_version.is_none());
+    let latest = p.repo.load_model_cache(&which).unwrap().unwrap();
+    assert_ne!(row.fingerprint, latest.fingerprint);
+    assert_eq!(
+        p.calls(),
+        [
+            "--version",
+            "models --standalone",
+            "--version",
+            "models --standalone"
+        ]
+    );
+}
+
+#[test]
+fn a_program_exiting_127_is_inconclusive_but_a_missing_interpreter_blocks() {
+    let mut p = Programs::new();
+    let which = id("opencode");
+    p.program("opencode", "#!/bin/sh\nexit 127\n");
+    p.save(1);
+    assert_eq!(p.refresh(&which).launch_block, None);
+    p.program("opencode", "#!/no-such-fixture-interpreter\n");
+    assert_eq!(
+        p.refresh(&which).launch_block,
+        Some(CheckFailure::CannotStart)
+    );
+    fs::remove_file(p.root.path().join("stub-agent")).unwrap();
+    assert_eq!(
+        p.coordinator.before_launch(&which).unwrap_err(),
+        CheckFailure::MissingProgram
+    );
+    assert!(p.repo.load_model_cache(&which).unwrap().is_none());
+}
+
+#[test]
+fn version_only_until_corrected_and_shared_linked_or_missing_folders_run_nothing() {
+    let mut p = Programs::new();
+    let extra = id("robot_0123456789abcdef");
+    let path = p.root.path().to_owned();
+    let folder = path.join("account");
+    fs::create_dir(&folder).unwrap();
+    p.program(
+        "robot",
+        r#"#!/bin/sh
+echo "$1" >> "$CALLS"
+case "$1" in
+--version) echo "banner 9.9.9"; cat "$FIXTURE/version";;
+status) echo "signed out"; exit 1;;
+esac
+"#,
+    );
+    let mut it = p.settings.instances[&id("robot")].clone();
+    it.config_dir = Some(folder.to_str().unwrap().into());
+    p.settings.instances.insert(extra.clone(), it);
+    p.save(1);
+    fs::write(path.join("version"), "robot 1.0.0\n").unwrap();
+    assert_eq!(
+        p.refresh(&extra).launch_block,
+        Some(CheckFailure::Account(AccountBlock::TooOld))
+    );
+    fs::write(path.join("version"), "other 9.9.9\n").unwrap();
+    let status = p.coordinator.check_before_launch(&extra).unwrap();
+    assert_eq!(
+        status.launch_block,
+        Some(CheckFailure::Account(AccountBlock::UnreadableVersion))
+    );
+    assert!(status.result.unwrap().cli_version.is_none());
+    fs::write(path.join("version"), "robot 2.0.0\n").unwrap();
+    assert_eq!(
+        p.coordinator.before_launch(&extra).unwrap_err(),
+        CheckFailure::SignedOut
+    );
+    assert_eq!(
+        p.calls(),
+        ["--version", "--version", "--version", "--version", "status"]
+    );
+    assert!(p.repo.load_model_cache(&extra).unwrap().is_none());
+    let it = p.settings.instances.get_mut(&extra).unwrap();
+    it.environment.push(NamedValue::new(
+        "FIXTURE_PROVIDER",
+        StoredValue::plain("configured"),
+    ));
+    p.save(2);
+    assert!(p.coordinator.before_launch(&extra).is_ok());
+    p.coordinator.wait_idle(WAIT).unwrap();
+    assert!(p.repo.load_model_cache(&extra).unwrap().is_some());
+    let count = p.calls().len();
+    // Main default and the extra account now refer to one directory.
+    symlink(&folder, path.join(".robot")).unwrap();
+    assert_eq!(
+        p.refresh(&extra).launch_block,
+        Some(CheckFailure::MissingFolder)
+    );
+    fs::remove_file(path.join(".robot")).unwrap();
+    fs::rename(&folder, path.join("elsewhere")).unwrap();
+    assert_eq!(
+        p.refresh(&extra).launch_block,
+        Some(CheckFailure::MissingFolder)
+    );
+    symlink(path.join("elsewhere"), &folder).unwrap();
+    assert_eq!(
+        p.refresh(&extra).launch_block,
+        Some(CheckFailure::MissingFolder)
+    );
+    assert_eq!(p.calls().len(), count);
+    assert_eq!(p.refresh(&id("robot")).launch_block, None);
+    assert_eq!(&p.calls()[count..], ["--version", "status"]);
+}
+
+#[test]
+fn a_revision_change_between_version_and_login_stops_the_second_command() {
+    let mut p = Programs::new();
+    p.program(
+        "robot",
+        r#"#!/bin/sh
+echo "$1" >> "$CALLS"
+if test "$1" = --version; then
+    touch "$FIXTURE/started"
+    while ! test -f "$FIXTURE/release"; do sleep 0.02; done
+    echo "robot 2.0.0"
+fi
+"#,
+    );
+    p.save(1);
+    let robot = id("robot");
+    p.coordinator.start().unwrap();
+    let deadline = Instant::now() + WAIT;
+    while !p.root.path().join("started").exists() {
+        assert!(Instant::now() < deadline, "version command did not start");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    p.settings.instances.get_mut(&robot).unwrap().enabled = false;
+    p.save(2);
+    fs::write(p.root.path().join("release"), "").unwrap();
+    p.coordinator.wait_idle(WAIT).unwrap();
+    assert_eq!(p.calls(), ["--version"]);
+    assert!(p.repo.load_model_cache(&robot).unwrap().is_none());
+}

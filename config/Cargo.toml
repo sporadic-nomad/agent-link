@@ -17,7 +17,7 @@ include = ["/src/**", "/tests/**", "/Cargo.toml", "/README.md", "/LICENSE", "!**
 
 [dependencies]
 # Profile launch builders, owned RPC launches, version checks and model lookups.
-agent-link = { version = "0.3.1", path = "..", default-features = false, features = ["probe-models"] }
+agent-link = { version = "0.3.1", path = "..", default-features = false, features = ["probe-models", "serde"] }
 # Random IDs for new accounts. `agent-link` uses the same version; MSRV 1.85.
 getrandom = "0.4"
 serde = { version = "1", features = ["derive"] }

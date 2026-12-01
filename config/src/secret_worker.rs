@@ -113,9 +113,23 @@ impl Worker {
         ticket: Arc<Ticket>,
         op: impl FnOnce(&dyn SecretStore) -> Result<T, SecretError> + Send + 'static,
     ) -> Result<T, SecretError> {
+        self.call_until(ticket, None, op)
+    }
+    fn call_until<T: Send + 'static>(
+        &self,
+        ticket: Arc<Ticket>,
+        deadline: Option<Instant>,
+        op: impl FnOnce(&dyn SecretStore) -> Result<T, SecretError> + Send + 'static,
+    ) -> Result<T, SecretError> {
         let (tx, rx) = mpsc::sync_channel(1);
-        let limit = self.clock.wait_limit();
         let start = Instant::now();
+        let limit = self
+            .clock
+            .wait_limit()
+            .min(deadline.map_or(Duration::MAX, |d| d.saturating_duration_since(start)));
+        if limit.is_zero() {
+            return Err(SecretError::Unavailable);
+        }
         let backend = self.backend.clone();
         self.enqueue(Box::new(move || {
             let _ticket = ticket;
@@ -147,12 +161,21 @@ impl SettingsStore {
     }
     /// Read one version on the worker, only if its recorded store is currently selected.
     pub fn read_secret(&self, reference: &SecretRef) -> Result<SecretValue, SecretError> {
+        self.read_secret_until(reference, None)
+    }
+    pub(crate) fn read_secret_until(
+        &self,
+        reference: &SecretRef,
+        deadline: Option<Instant>,
+    ) -> Result<SecretValue, SecretError> {
         if self.host().config().secret_backend.kind() != reference.backend {
             return Err(SecretError::WrongBackend(reference.backend));
         }
         let id = reference.id.clone();
         self.worker
-            .call(self.worker.admit()?, move |backend| backend.get(&id))
+            .call_until(self.worker.admit()?, deadline, move |backend| {
+                backend.get(&id)
+            })
     }
 
     /// Run startup recovery once and enable recovery after subsequent successful saves.

@@ -29,6 +29,26 @@ pub trait SettingsRepository: Send + Sync {
     /// revision, or there's no row, this changes nothing and returns
     /// [`Conflict`](CommitOutcome::Conflict).
     fn commit(&self, commit: SettingsCommit<'_>) -> Result<CommitOutcome, RepositoryError>;
+    /// Last completed model lookup, including failures. The row is independent of settings saves.
+    fn load_model_cache(
+        &self,
+        _id: &crate::InstanceId,
+    ) -> Result<Option<crate::StoredModelCache>, RepositoryError> {
+        Err(RepositoryError::Unavailable)
+    }
+
+    /// Atomically replace one cache row only if the settings revision and previously observed row both match.
+    /// This does not increment the settings revision. Return Conflict on a stale revision.
+    fn save_model_cache(
+        &self,
+        _revision: u64,
+        _id: &crate::InstanceId,
+        _previous: Option<&crate::StoredModelCache>,
+        _entry: &crate::StoredModelCache,
+    ) -> Result<CommitOutcome, RepositoryError> {
+        Err(RepositoryError::Unavailable)
+    }
+
     /// Atomically inserts a fresh pending row for this ID. Report a lost insertion result as [`ReserveError::Unknown`].
     /// The guard excludes cleanup by *all* engines until the backend write has stopped.
     /// Process exit releases it. Never return an open database transaction or settings lock.

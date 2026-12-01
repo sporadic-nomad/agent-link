@@ -137,6 +137,18 @@ Claude inherits provider-specific model aliases, subagent defaults and thinking 
 
 For `Version`, `Status` and `Models`, call the prepared check's `run()`. A status check rechecks the live account folder and observed version before it starts a second command. Replace cached version evidence with `StatusResult::cli_version` and `blocked`, even when the version is unreadable or login was skipped. For independent version checks, pass the report from `probe_profile_guarded` to `DriverDescriptor::cli_version` and discard the raw output. Register a custom driver's whole-line format with `Driver::with_version_line(prefix, suffix)` around its three numeric components. A missing format or ambiguous output gives an unknown version. The host refreshes stale or blocking observations before resolving an ordinary action.
 
+### Status and model checks
+
+Construct one `StatusCoordinator::new` per engine with its settings store, launch context, monotonic clock and change callback. Construction starts three idle workers. Call `start` at startup, `settings_changed` after discovering a save, and `refresh` on manual refresh. `reconcile(old, new)` reports presentation edits, affected launches and enabled instances that need checks. A peer folder change can affect an extra account.
+
+Ordinary launches call `before_launch` on a blocking thread. Unknown, potentially blocking and over-30-second-old observations trigger a status check. The caller waits only for status and queue time. A nonzero version exit alone leaves availability unknown. A missing executable or confirmed start failure blocks, as do an invalid account folder and a current separation block. Being signed out blocks only an extra account with inheritance off and no configured key or provider setting. Use `check_before_launch` for actions such as sign-in that can remedy a block.
+
+Give each sign-in PTY a `SignInTicket` from `sign_in`. Pass it once to `sign_in_exited` with the exit code or `None` on cancellation. Every exit supersedes older work for that instance. Exit zero requests models after a signed-in or inconclusive sign-in check. A failed exit only checks status.
+
+Implement both `SettingsRepository` model-cache operations. In one transaction, compare the settings revision and the previously read cache row before replacing the row, including when that row was absent. Return `Conflict` if either changed. Store the complete `StoredModelCache` including typed failures. A snapshot can match its fingerprint to `CheckedStatus::model_fingerprint`. Manual refresh requests a new lookup and shares one already in progress. Lookups have a 30-second budget from the start of work, independent of queue time. OS teardown may take additional time.
+
+Callbacks receive an instance ID and the kind of completed change. They run outside coordinator locks. Keep callbacks short so workers can accept the next action. Shutdown wakes launch waiters and drops queued work. Running actions discard obsolete completions. No model timer or async runtime is required.
+
 ### Changing Settings
 
 `SettingsStore::mutate` takes a `MutationRequest` and a `MutationContext`. It loads the settings, makes one change to a copy, checks the whole copy, and saves it once. Repository calls and folder checks can block.

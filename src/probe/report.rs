@@ -134,6 +134,9 @@ pub struct ProbeObservation {
     pub executable: Option<PathBuf>,
     /// Exit/error outcome.
     pub outcome: ProbeOutcome,
+    /// The OS or final exec step positively identified a failure to start this executable.
+    /// A nonzero exit from the executable itself never sets this.
+    pub start_failed: bool,
     /// At least one captured stream exceeded 8 KiB.
     pub output_truncated: bool,
     /// At least one stream was invalid UTF-8; replacement was used for display only.

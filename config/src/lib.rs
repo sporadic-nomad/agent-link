@@ -35,6 +35,9 @@
 //! - [`SettingsStore::materialize`] uses that resolution immediately before a launch.
 //!   It checks the account, reads its versioned secrets and finds the exact executable and
 //!   PATH. [`MaterializedLaunch`] owns the inputs for the selected action.
+//! - [`StatusCoordinator`] checks enabled instances on explicit triggers and shares three
+//!   workers between status and model actions. The repository caches successes and typed
+//!   lookup failures. [`reconcile`] identifies which settings changes affect launches.
 //! - [`account_decision`] decides which CLI versions allow extra accounts. **Use it for
 //!   every later action too**, because a new version can have a known problem. It never
 //!   blocks main accounts, finding the program or checking its version.
@@ -92,11 +95,13 @@ mod id;
 mod instance;
 mod materialize;
 mod mutation;
+mod reconcile;
 mod repository;
 mod resolve;
 mod secret_worker;
 mod secrets;
 mod settings;
+mod status;
 mod store;
 mod version;
 
@@ -142,3 +147,6 @@ pub use store::{
 
 pub use secret_worker::{SecretClock, SystemSecretClock};
 pub use secrets::{SecretError, SecretStore, SecretValue};
+
+pub use reconcile::{InstanceChanges, reconcile};
+pub use status::*;

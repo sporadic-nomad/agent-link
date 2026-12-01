@@ -51,10 +51,13 @@ struct JournalRow {
 struct State {
     row: Option<StoredSettings>,
     loads: usize,
+    models: BTreeMap<agent_link_config::InstanceId, agent_link_config::StoredModelCache>,
     journal: BTreeMap<SecretRef, JournalRow>,
     journal_faults: VecDeque<JournalFault>,
     sweeps: usize,
     before_claim: Option<Hook>,
+    before_cache_read: Option<Hook>,
+    before_cache_write: Option<Hook>,
     deferred: Option<DeferredWrite>,
     /// Every write tried, as the revision it expects (`None` for the first) and its JSON.
     writes: Vec<(Option<u64>, String)>,
@@ -120,6 +123,14 @@ impl MemoryRepository {
             &write.introduced,
             &write.retired,
         )
+    }
+
+    /// One-shot interleavings at the two shared model-cache boundaries.
+    pub fn before_cache_read(&self, hook: impl FnOnce() + Send + 'static) {
+        self.state().before_cache_read = Some(Box::new(hook));
+    }
+    pub fn before_cache_write(&self, hook: impl FnOnce() + Send + 'static) {
+        self.state().before_cache_write = Some(Box::new(hook));
     }
 
     pub fn sweeps(&self) -> usize {
@@ -264,6 +275,36 @@ impl SettingsRepository for MemoryRepository {
         let shown = format!("{commit:?}");
         assert!(shown.contains("expected_revision") && !shown.contains("schema_version"));
         self.write(Some(commit.expected_revision), commit.json, &[], &[])
+    }
+    fn load_model_cache(
+        &self,
+        id: &agent_link_config::InstanceId,
+    ) -> Result<Option<agent_link_config::StoredModelCache>, RepositoryError> {
+        let hook = self.state().before_cache_read.take();
+        if let Some(hook) = hook {
+            hook();
+        }
+        Ok(self.state().models.get(id).cloned())
+    }
+    fn save_model_cache(
+        &self,
+        revision: u64,
+        id: &agent_link_config::InstanceId,
+        previous: Option<&agent_link_config::StoredModelCache>,
+        entry: &agent_link_config::StoredModelCache,
+    ) -> Result<CommitOutcome, RepositoryError> {
+        let hook = self.state().before_cache_write.take();
+        if let Some(hook) = hook {
+            hook();
+        }
+        let mut state = self.state();
+        if state.row.as_ref().map(|r| r.revision) != Some(revision)
+            || state.models.get(id) != previous
+        {
+            return Ok(CommitOutcome::Conflict);
+        }
+        state.models.insert(id.clone(), entry.clone());
+        Ok(CommitOutcome::Saved)
     }
     fn reserve_secret(
         &self,

@@ -22,7 +22,7 @@ use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Working directory, lookup shell and environment before instance settings are applied.
 pub struct LaunchContext {
@@ -206,9 +206,21 @@ pub struct PreparedStatus {
     account: Option<AccountFolder>,
 }
 impl PreparedStatus {
+    pub(crate) fn program(&self) -> &ResolvedProgram {
+        self.target
+            .program
+            .as_ref()
+            .expect("materialized checks have a resolved program")
+    }
     /// Recheck the account before each subprocess. The version just observed decides
     /// whether a login-status command may follow. Never expose raw startup text.
     pub fn run(self) -> Result<StatusResult, MaterializeError> {
+        self.run_while(&|| true)
+    }
+    pub(crate) fn run_while(
+        self,
+        current: &dyn Fn() -> bool,
+    ) -> Result<StatusResult, MaterializeError> {
         let version = |r: &ProbeReport| {
             self.format
                 .and_then(|f| f.parse_report(r).map(String::from))
@@ -233,7 +245,7 @@ impl PreparedStatus {
                 if let Some(account) = &self.account {
                     folder_check = account.check();
                 }
-                folder_check.is_ok() && block(version(r).as_deref()).is_none()
+                current() && folder_check.is_ok() && block(version(r).as_deref()).is_none()
             });
         folder_check?;
         let cli_version = version(&report);
@@ -254,6 +266,15 @@ pub struct PreparedModels {
     account: Option<AccountFolder>,
 }
 impl PreparedModels {
+    pub(crate) fn set_timeout(&mut self, timeout: Duration) {
+        self.options.timeout = timeout;
+    }
+    pub(crate) fn program(&self) -> &ResolvedProgram {
+        self.target
+            .program
+            .as_ref()
+            .expect("materialized checks have a resolved program")
+    }
     /// Run the driver's bounded model lookup. Check the folder again before starting it.
     pub fn run(self) -> Result<ModelList, MaterializeError> {
         if let Some(account) = &self.account {
@@ -280,6 +301,17 @@ impl SettingsStore {
         action: LaunchAction<'_>,
         context: &LaunchContext,
     ) -> Result<MaterializedLaunch, MaterializeError> {
+        self.materialize_until(resolved, action, context, None)
+    }
+
+    /// The coordinator's lookup budget includes secret reads and program discovery.
+    pub(crate) fn materialize_until(
+        &self,
+        resolved: &ResolvedLaunch,
+        action: LaunchAction<'_>,
+        context: &LaunchContext,
+        deadline: Option<Instant>,
+    ) -> Result<MaterializedLaunch, MaterializeError> {
         let account = if matches!(action, LaunchAction::FindProgram) {
             None
         } else {
@@ -293,11 +325,17 @@ impl SettingsStore {
         }
         let profile = resolved.profile();
         let command = CommandPlan::new(resolved, action, &context.cwd)?;
-        let (mut env, without_inherited) = self.launch_env(resolved, context, &command)?;
+        let (mut env, without_inherited) =
+            self.launch_env(resolved, context, &command, deadline)?;
         let mut options = ProgramOptions::default();
         options.cwd = Some(context.cwd.clone());
         options.shell.clone_from(&context.shell);
-        options.timeout = context.timeout;
+        options.timeout = context.timeout.min(deadline.map_or(Duration::MAX, |d| {
+            d.saturating_duration_since(Instant::now())
+        }));
+        if deadline.is_some() && options.timeout.is_zero() {
+            return Err(ModelProbeError::TimedOut.into());
+        }
         let programs: Vec<_> = resolved.launchers().iter().map(String::as_str).collect();
         // Lookup and direct children need the same inherited-key removals as the
         // post-startup step. A configured value always wins over those removals.
@@ -418,6 +456,7 @@ impl SettingsStore {
         resolved: &ResolvedLaunch,
         context: &LaunchContext,
         command: &CommandPlan<'_>,
+        deadline: Option<Instant>,
     ) -> Result<(EnvPolicy, Vec<OsString>), MaterializeError> {
         let profile = resolved.profile();
         let mut env = context.env.clone();
@@ -461,7 +500,7 @@ impl SettingsStore {
                     continue;
                 }
                 StoredValue::Secret { reference } => {
-                    let secret = self.read_secret(reference)?;
+                    let secret = self.read_secret_until(reference, deadline)?;
                     if secret.expose().is_empty() {
                         return Err(SecretError::Missing.into());
                     }

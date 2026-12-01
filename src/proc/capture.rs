@@ -247,11 +247,37 @@ const LEFTOVER: Leftover = Leftover {
     after_kill: Duration::from_millis(500),
 };
 
+/// A targeted probe must distinguish a spawn failure from a later pipe/wait error.
+#[cfg(feature = "probe")]
+pub(crate) fn observe_spawn(
+    cmd: Command,
+    timeout: Duration,
+    limit: usize,
+) -> (bool, io::Result<Option<Captured>>) {
+    #[cfg(unix)]
+    let leftover = Some(LEFTOVER);
+    #[cfg(not(unix))]
+    let leftover = None;
+    let mut started = false;
+    let output = run_observed(cmd, timeout, limit, leftover, &mut started);
+    (started, output)
+}
+
 fn run(
+    cmd: Command,
+    timeout: Duration,
+    limit: usize,
+    leftover: Option<Leftover>,
+) -> io::Result<Option<Captured>> {
+    run_observed(cmd, timeout, limit, leftover, &mut false)
+}
+
+fn run_observed(
     mut cmd: Command,
     timeout: Duration,
     limit: usize,
     leftover: Option<Leftover>,
+    started: &mut bool,
 ) -> io::Result<Option<Captured>> {
     #[cfg(unix)]
     {
@@ -272,6 +298,7 @@ fn run(
     let mut owner = Owner(Some(
         cmd.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?,
     ));
+    *started = true;
     // Piped handles are guaranteed by the command construction above.
     let mut out = Reader::new(owner.child().stdout.take().expect("piped stdout"), limit)?;
     let mut err = Reader::new(owner.child().stderr.take().expect("piped stderr"), limit)?;
