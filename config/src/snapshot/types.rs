@@ -436,7 +436,8 @@ pub struct InstanceSnapshot {
     pub environment: Vec<NamedValueSnapshot>,
     /// The fields that have a value, and every secret one that the driver has. **Ones that
     /// this version doesn't know are shown too, and a plain value there could be a
-    /// secret**, so never log them. They can't be edited.
+    /// secret**, so never log them. They can't be edited. Showing them is a deliberate
+    /// decision for v1.
     pub driver_fields: BTreeMap<String, ValueSnapshot>,
     /// The MCP servers that are off for it.
     pub disabled_mcp_servers: BTreeSet<McpServerId>,

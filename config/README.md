@@ -12,7 +12,8 @@ settings and versioned secrets, resolves launch choices and prepares the selecte
 - **`SnapshotPublisher`** builds the versioned JSON snapshot that a settings UI shows. Pass
   it `StatusCoordinator::observe`, which reads the settings and their current checks
   together. It never includes the value of a secret that it knows about. **A plain value
-  in a field that this version doesn't know is shown, so never log a snapshot.**
+  in a field that this version doesn't know is shown, so never log a snapshot.** That's a
+  deliberate decision for v1.
   `tests/fixtures/contract/` has an exact example of every variant of each request,
   response and error.
 - **`Host`** checks the application's roles, accounts folder and secret store at startup.

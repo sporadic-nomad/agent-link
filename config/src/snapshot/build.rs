@@ -274,9 +274,10 @@ fn named_values(values: &[NamedValue]) -> Vec<NamedValueSnapshot> {
 /// Fields with a value, and every secret one that the driver has. **A known secret's value
 /// is never shown**, even if it was saved as a plain one.
 ///
-/// Nothing says whether a field that the driver doesn't have is a secret, so its plain
-/// value is shown. That's a deliberate exception, which doesn't cover previews, errors,
-/// `Debug` or logs.
+/// **Deliberate decision for v1:** plain values in fields that the driver doesn't have are
+/// shown, including all of an unknown driver's. Nothing says whether they're secrets, so
+/// one could be. **This isn't a bug, so don't hide them without a new decision.** It
+/// doesn't cover previews, errors, `Debug` or logs.
 fn driver_fields(
     driver: Option<&DriverDescriptor>,
     instance: &AgentInstanceConfig,

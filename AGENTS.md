@@ -118,6 +118,7 @@ does not share the daemon mutation IPC. Supervisor builds require a C compiler f
   in a snapshot. Only `value` and `driver_fields` in `snapshot/build.rs` may turn a saved
   value into one that's shown, and text from checks must be fixed. Plain values in fields
   that the driver doesn't have are shown, which is the only exception to hiding secrets.
+  **That's a deliberate decision for v1, not a bug, so don't change it without a new one.**
   Never log a snapshot. `config/tests/contract/`
   matches every variant without a wildcard, and each one needs an example in
   `config/tests/fixtures/contract/`. Update those files only with `UPDATE_CONTRACT=1`,

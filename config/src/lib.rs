@@ -42,7 +42,7 @@
 //!   [`AgentSettingsSnapshot`]. [`StatusCoordinator::observe`] reads its settings and checks
 //!   together. They never have the value of a known secret, and locked ones have no
 //!   settings. **A plain value in a field that this version doesn't know is shown, so
-//!   never log a snapshot.**
+//!   never log a snapshot.** That's a deliberate decision for v1.
 //!   [`MutationResponse`] and [`AgentSettingsError`] are the other responses.
 //! - [`account_decision`] decides which CLI versions allow extra accounts. **Use it for
 //!   every later action too**, because a new version can have a known problem. It never

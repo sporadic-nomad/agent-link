@@ -265,7 +265,8 @@ fn a_disabled_instance_has_no_check_but_keeps_its_preview() {
     }
 }
 
-/// The host's operator sees these plain values, although nothing says which are secrets.
+/// Deliberate decision for v1: these plain values are shown, although nothing says which
+/// are secrets.
 #[test]
 fn an_unknown_driver_keeps_its_row_and_shows_its_plain_fields() {
     let host = builtin_host();
@@ -299,8 +300,8 @@ fn an_unknown_driver_keeps_its_row_and_shows_its_plain_fields() {
     }
 }
 
-/// The plain value is only with the fields. A field that's known to be a secret is still
-/// hidden, even if it was saved as a plain value.
+/// Deliberate decision for v1: the plain value is shown, but only with the fields. A field
+/// that's known to be a secret is still hidden, even if it was saved as a plain value.
 #[test]
 fn an_unknown_field_of_a_known_driver_is_only_shown_with_the_fields() {
     let row = robot_row(
@@ -649,7 +650,8 @@ fn a_cache_failure_keeps_a_current_list() {
 // Secrets and private text
 
 /// Every input that can hold private text has the marker in it, except for values that
-/// editors show, and plain values in fields that this version doesn't know.
+/// editors show, and plain values in fields that this version doesn't know (a
+/// deliberate decision for v1).
 #[test]
 fn private_text_never_leaves() {
     let host = robot_host();

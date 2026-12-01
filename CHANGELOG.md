@@ -17,7 +17,7 @@ format. Versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   account's folder is blocked, including when it's shared. Changes to MCP servers have
   their final form, but fail with `McpUnavailable` for now. If a change's error has a
   code, nothing was saved. **Plain values in fields that this version doesn't know are
-  shown, and could be secrets.**
+  shown, and could be secrets.** That's a deliberate decision for v1.
   [Settings snapshots](docs/workspace-crates.md#settings-snapshots)
 
 - `AgentProfile::default_model_alias` gives the entry in an agent's model list that only

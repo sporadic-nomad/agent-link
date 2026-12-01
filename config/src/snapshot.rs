@@ -100,7 +100,8 @@ pub struct EpochUnavailable;
 /// snapshot with it**, including the ones in responses to changes.
 ///
 /// The last snapshot stays in memory. It never has the value of a known secret, but plain
-/// values in fields that this version doesn't know could be secrets.
+/// values in fields that this version doesn't know could be secrets. Showing those is a
+/// deliberate decision for v1.
 pub struct SnapshotPublisher {
     epoch: String,
     last: Mutex<Option<AgentSettingsSnapshot>>,
