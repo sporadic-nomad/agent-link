@@ -95,7 +95,6 @@ impl ProductionRunner {
                 add(&value);
             }
         }
-        add(self.context.cwd.as_os_str());
         add(OsStr::new(self.context.shell.as_deref().unwrap_or("")));
         format!("{:x}", hash.finalize())
     }

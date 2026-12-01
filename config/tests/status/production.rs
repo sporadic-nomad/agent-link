@@ -294,7 +294,7 @@ fi
 }
 
 #[test]
-fn shell_specific_path_and_session_id_reuse_the_same_canonical_executable() {
+fn shell_specific_path_session_id_and_host_cwd_reuse_the_same_executable() {
     let mut p = Programs::new();
     let path = p.root.path().to_owned();
     p.program("opencode", "#!/bin/sh\necho \"$1\" >> \"$CALLS\"\ncase $1 in --version) echo 'opencode v2.4.2';; models) echo fixture/model;; esac\n");
@@ -317,7 +317,9 @@ exec /bin/sh -c "$line"
 "#,
     );
     for session in ["first", "second"] {
-        let mut ctx = LaunchContext::new(&path);
+        let cwd = path.join(session);
+        fs::create_dir(&cwd).unwrap();
+        let mut ctx = LaunchContext::new(&cwd);
         ctx.shell = Some(shell.to_str().unwrap().into());
         ctx.env.inherit = false;
         ctx.env
@@ -337,4 +339,70 @@ exec /bin/sh -c "$line"
         );
     }
     assert_eq!(p.calls(), ["--version", "models", "--version"]);
+}
+
+#[test]
+fn queued_extra_account_lookup_keeps_its_admitting_version_after_discovery_fails() {
+    let mut p = Programs::new();
+    let extra = id("robot_0123456789abcdef");
+    let folder = p.root.path().join("account");
+    fs::create_dir(&folder).unwrap();
+    let mut it = p.settings.instances[&id("robot")].clone();
+    it.enabled = true;
+    it.config_dir = Some(folder.to_str().unwrap().into());
+    p.settings.instances.insert(extra.clone(), it);
+    p.save(1);
+    let (tx, calls) = mpsc::channel();
+    let (notify, notices) = mpsc::channel();
+    let c = StatusCoordinator::with_runner(
+        p.store.clone(),
+        Arc::new(Runner(tx)),
+        Instant::now,
+        move |n| {
+            notify.send(n).unwrap();
+        },
+    )
+    .unwrap();
+    let check = |version_only, evidence| {
+        let Call::Status(which, only_version, reply) = calls.recv_timeout(WAIT).unwrap() else {
+            panic!("expected status")
+        };
+        assert_eq!((&which, only_version), (&extra, version_only));
+        reply.send(evidence).unwrap();
+    };
+    let status_notice = || {
+        assert_eq!(
+            notices.recv_timeout(WAIT).unwrap(),
+            CheckChange::Status(extra.clone())
+        )
+    };
+    c.start().unwrap();
+    check(true, available());
+    check(false, available());
+    status_notice();
+    let old = other_models(&calls);
+    p.settings.instances.get_mut(&extra).unwrap().display_name = Some("new name".into());
+    p.save(2);
+    c.settings_changed().unwrap();
+    check(false, available());
+    status_notice();
+    c.refresh(&extra).unwrap();
+    check(
+        false,
+        CheckEvidence {
+            program: ProgramState::LookupFailed,
+            ..Default::default()
+        },
+    );
+    status_notice();
+    old.send(Err(ModelProbeError::Failed)).unwrap();
+    other_models(&calls)
+        .send(Err(ModelProbeError::NoModels))
+        .unwrap();
+    c.wait_idle(WAIT).unwrap();
+    let row = p.repo.load_model_cache(&extra).unwrap().unwrap();
+    assert_eq!(
+        (row.revision, row.result),
+        (2, Err(ModelProbeError::NoModels))
+    );
 }

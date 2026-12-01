@@ -15,12 +15,6 @@ fn answer_status(calls: &mpsc::Receiver<Call>, evidence: CheckEvidence) {
     };
     answer.send(evidence).unwrap();
 }
-fn other_models(calls: &mpsc::Receiver<Call>) -> mpsc::Sender<Result<ModelList, ModelProbeError>> {
-    let Call::Models(_, _, answer) = calls.recv_timeout(WAIT).unwrap() else {
-        panic!("expected lookup")
-    };
-    answer
-}
 
 #[test]
 fn explicit_lookup_saves_its_result_after_an_older_engine_writes() {
@@ -387,4 +381,250 @@ fn peer_folders_only_change_checks_and_unsupported_servers_have_no_effect() {
         },
     );
     assert_eq!(reconcile(&before, &new), InstanceChanges::default());
+}
+
+#[test]
+fn finishing_a_shared_refresh_does_not_fulfill_a_later_sign_in() {
+    let f = Fixture::new(&["pi"]);
+    let pi = id("pi");
+    f.coordinator.start().unwrap();
+    f.status().send(available()).unwrap();
+    f.notice(CheckChange::Status(pi.clone()));
+    let old = f.models();
+    f.coordinator.refresh(&pi).unwrap();
+    let paused = f.status();
+    old.send(Err(ModelProbeError::Failed)).unwrap();
+    f.notice(CheckChange::Models(pi.clone()));
+    let ticket = f.coordinator.sign_in(&pi).unwrap();
+    f.coordinator.sign_in_exited(ticket, Some(0)).unwrap();
+    paused.send(available()).unwrap();
+    f.status().send(available()).unwrap();
+    f.models().send(Err(ModelProbeError::NoModels)).unwrap();
+    f.coordinator.wait_idle(WAIT).unwrap();
+    assert_eq!(
+        f.repo.load_model_cache(&pi).unwrap().unwrap().result,
+        Err(ModelProbeError::NoModels)
+    );
+}
+
+#[test]
+fn a_signed_out_main_account_still_finishes_the_initial_lookup() {
+    let f = Fixture::new(&["pi"]);
+    let pi = id("pi");
+    f.coordinator.start().unwrap();
+    f.status().send(available()).unwrap();
+    let old = f.models();
+    let ticket = f.coordinator.sign_in(&pi).unwrap();
+    f.coordinator.sign_in_exited(ticket, Some(0)).unwrap();
+    f.status()
+        .send(CheckEvidence {
+            signed_in: Some(false),
+            ..available()
+        })
+        .unwrap();
+    old.send(Err(ModelProbeError::Failed)).unwrap();
+    f.models().send(Err(ModelProbeError::NoModels)).unwrap();
+    f.coordinator.wait_idle(WAIT).unwrap();
+    assert_eq!(
+        f.repo.load_model_cache(&pi).unwrap().unwrap().result,
+        Err(ModelProbeError::NoModels)
+    );
+}
+
+#[test]
+fn a_transient_secret_error_during_refresh_preserves_the_sign_in_lookup() {
+    let f = Fixture::new(&["pi"]);
+    let pi = id("pi");
+    let ticket = f.coordinator.sign_in(&pi).unwrap();
+    f.coordinator.sign_in_exited(ticket, Some(0)).unwrap();
+    f.status().send(available()).unwrap();
+    f.notice(CheckChange::Status(pi.clone()));
+    let running = f.models();
+    f.coordinator.refresh(&pi).unwrap();
+    f.status()
+        .0
+        .send(Err(CheckFailure::Secret(SecretError::Unavailable)))
+        .unwrap();
+    f.notice(CheckChange::Status(pi.clone()));
+    running.send(Err(ModelProbeError::NoModels)).unwrap();
+    f.coordinator.wait_idle(WAIT).unwrap();
+    f.notice(CheckChange::Models(pi.clone()));
+    assert_eq!(
+        f.repo.load_model_cache(&pi).unwrap().unwrap().result,
+        Err(ModelProbeError::NoModels)
+    );
+    assert!(f.calls.try_recv().is_err());
+}
+
+#[test]
+fn an_inconclusive_sign_in_check_defers_models_until_the_next_launch_check() {
+    for fault in [
+        Some(Ok(CheckEvidence {
+            program: ProgramState::LookupFailed,
+            ..Default::default()
+        })),
+        Some(Err(CheckFailure::Secret(SecretError::Unavailable))),
+        Some(Err(CheckFailure::Settings)),
+        None, // Dropping the runner response panics this status action.
+    ] {
+        let mut f = Fixture::new(&["pi"]);
+        let pi = id("pi");
+        f.coordinator.start().unwrap();
+        f.status().send(available()).unwrap();
+        f.models().send(Err(ModelProbeError::Failed)).unwrap();
+        f.coordinator.wait_idle(WAIT).unwrap();
+        let ticket = f.coordinator.sign_in(&pi).unwrap();
+        f.coordinator.sign_in_exited(ticket, Some(0)).unwrap();
+        let status = f.status();
+        if let Some(result) = fault {
+            status.0.send(result).unwrap();
+        } else {
+            drop(status);
+        }
+        f.coordinator.wait_idle(WAIT).unwrap();
+        assert!(f.calls.try_recv().is_err());
+        f.settings.instances.get_mut(&pi).unwrap().display_name = Some("new name".into());
+        f.save(2);
+        f.coordinator.settings_changed().unwrap();
+        f.coordinator.wait_idle(WAIT).unwrap();
+        assert!(f.calls.try_recv().is_err());
+        let launch = launch_async(&f.coordinator, pi.clone());
+        f.status().send(available()).unwrap();
+        launch.recv_timeout(WAIT).unwrap().unwrap();
+        f.models().send(Err(ModelProbeError::NoModels)).unwrap();
+        f.coordinator.wait_idle(WAIT).unwrap();
+        assert_eq!(
+            f.repo.load_model_cache(&pi).unwrap().unwrap().result,
+            Err(ModelProbeError::NoModels)
+        );
+    }
+}
+
+#[test]
+fn unchanged_cache_conflicts_publish_one_error_and_stop() {
+    for version in ["2.0.0", "3.0.0"] {
+        let f = Fixture::new(&["pi"]);
+        let pi = id("pi");
+        f.coordinator.start().unwrap();
+        f.status().send(available()).unwrap();
+        f.models().send(Err(ModelProbeError::Failed)).unwrap();
+        f.coordinator.wait_idle(WAIT).unwrap();
+        f.notice(CheckChange::Status(pi.clone()));
+        f.notice(CheckChange::Models(pi.clone()));
+        let original = f.repo.load_model_cache(&pi).unwrap();
+        f.repo.reject_cache_writes();
+        f.coordinator.refresh(&pi).unwrap();
+        f.status()
+            .send(CheckEvidence {
+                cli_version: Some(version.into()),
+                ..available()
+            })
+            .unwrap();
+        f.models().send(Err(ModelProbeError::NoModels)).unwrap();
+        f.coordinator.wait_idle(WAIT).unwrap();
+        assert_eq!(f.coordinator.model_error(&pi), Some(CheckFailure::Cache));
+        assert_eq!(f.repo.load_model_cache(&pi).unwrap(), original);
+        assert_eq!(
+            f.notices.try_iter().collect::<Vec<_>>(),
+            [CheckChange::Status(pi.clone()), CheckChange::Models(pi)]
+        );
+        assert!(f.calls.try_recv().is_err());
+    }
+}
+
+#[test]
+fn an_unreadable_check_adopts_a_newer_shared_version_after_local_work_finished() {
+    let f = Fixture::new(&["pi"]);
+    let pi = id("pi");
+    f.coordinator.start().unwrap();
+    f.status().send(available()).unwrap();
+    f.models().send(Err(ModelProbeError::Failed)).unwrap();
+    f.coordinator.wait_idle(WAIT).unwrap();
+    f.notice(CheckChange::Status(pi.clone()));
+    f.notice(CheckChange::Models(pi.clone()));
+
+    let (other, calls) = second(&f);
+    other.start().unwrap();
+    answer_status(
+        &calls,
+        CheckEvidence {
+            cli_version: Some("3.0.0".into()),
+            ..available()
+        },
+    );
+    other_models(&calls)
+        .send(Err(ModelProbeError::NoModels))
+        .unwrap();
+    other.wait_idle(WAIT).unwrap();
+    let newer = f.repo.load_model_cache(&pi).unwrap().unwrap();
+
+    *f.clock.lock().unwrap() += Duration::from_secs(31);
+    let launch = launch_async(&f.coordinator, pi.clone());
+    f.status()
+        .send(CheckEvidence {
+            program: ProgramState::Unknown,
+            cli_version: None,
+            ..available()
+        })
+        .unwrap();
+    launch.recv_timeout(WAIT).unwrap().unwrap();
+    f.coordinator.wait_idle(WAIT).unwrap();
+    assert_eq!(
+        f.coordinator
+            .status(&pi)
+            .unwrap()
+            .unwrap()
+            .model_fingerprint,
+        Some(newer.fingerprint)
+    );
+    assert_eq!(
+        f.notices.try_iter().collect::<Vec<_>>(),
+        [CheckChange::Status(pi.clone()), CheckChange::Models(pi)]
+    );
+    assert!(f.calls.try_recv().is_err());
+}
+
+#[test]
+fn unreadable_check_after_a_rename_preserves_the_unpublished_version() {
+    let mut f = Fixture::new(&["pi"]);
+    let pi = id("pi");
+    f.coordinator.start().unwrap();
+    f.status().send(available()).unwrap();
+    f.models().send(Err(ModelProbeError::Failed)).unwrap();
+    f.coordinator.wait_idle(WAIT).unwrap();
+    let old_key = f.repo.load_model_cache(&pi).unwrap().unwrap().fingerprint;
+    *f.clock.lock().unwrap() += Duration::from_secs(31);
+    let launch = launch_async(&f.coordinator, pi.clone());
+    f.status()
+        .send(CheckEvidence {
+            cli_version: Some("3.0.0".into()),
+            ..available()
+        })
+        .unwrap();
+    let observed = launch
+        .recv_timeout(WAIT)
+        .unwrap()
+        .unwrap()
+        .model_fingerprint
+        .unwrap();
+    assert_ne!(observed, old_key);
+    let stale = f.models();
+    f.settings.instances.get_mut(&pi).unwrap().display_name = Some("renamed".into());
+    f.save(2);
+    f.coordinator.settings_changed().unwrap();
+    f.status()
+        .send(CheckEvidence {
+            program: ProgramState::Unknown,
+            cli_version: None,
+            ..available()
+        })
+        .unwrap();
+    stale.send(Err(ModelProbeError::TimedOut)).unwrap();
+    f.models().send(Err(ModelProbeError::NoModels)).unwrap();
+    f.coordinator.wait_idle(WAIT).unwrap();
+    let row = f.repo.load_model_cache(&pi).unwrap().unwrap();
+    assert_eq!(
+        (row.fingerprint, row.revision, row.result),
+        (observed, 2, Err(ModelProbeError::NoModels))
+    );
 }

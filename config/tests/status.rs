@@ -22,14 +22,27 @@ fn available() -> CheckEvidence {
         ..Default::default()
     }
 }
+struct StatusReply(mpsc::Sender<Result<CheckEvidence, CheckFailure>>);
+impl StatusReply {
+    fn send(self, evidence: CheckEvidence) -> Result<(), ()> {
+        self.0.send(Ok(evidence)).map_err(|_| ())
+    }
+}
 enum Call {
-    Status(InstanceId, bool, mpsc::Sender<CheckEvidence>),
+    Status(InstanceId, bool, StatusReply),
     Models(
         InstanceId,
         Duration,
         mpsc::Sender<Result<ModelList, ModelProbeError>>,
     ),
 }
+fn other_models(calls: &mpsc::Receiver<Call>) -> mpsc::Sender<Result<ModelList, ModelProbeError>> {
+    let Call::Models(_, _, answer) = calls.recv_timeout(WAIT).unwrap() else {
+        panic!("expected lookup")
+    };
+    answer
+}
+
 struct Runner(mpsc::Sender<Call>);
 impl CheckRunner for Runner {
     fn status(
@@ -43,10 +56,10 @@ impl CheckRunner for Runner {
             .send(Call::Status(
                 launch.record().instance_id.clone(),
                 version_only,
-                tx,
+                StatusReply(tx),
             ))
             .unwrap();
-        Ok(rx.recv_timeout(WAIT).unwrap())
+        rx.recv_timeout(WAIT).unwrap()
     }
     fn models(
         &self,
@@ -56,6 +69,10 @@ impl CheckRunner for Runner {
         _: &dyn Fn() -> bool,
     ) -> Result<ModelList, LookupFailure> {
         let (tx, rx) = mpsc::channel();
+        assert!(
+            !matches!(launch.account_decision(), Some(AccountDecision::Blocked(_))),
+            "model action was given a blocked account"
+        );
         self.0
             .send(Call::Models(
                 launch.record().instance_id.clone(),
@@ -120,7 +137,7 @@ impl Fixture {
             coordinator,
         }
     }
-    fn status(&self) -> mpsc::Sender<CheckEvidence> {
+    fn status(&self) -> StatusReply {
         match self.calls.recv_timeout(WAIT).unwrap() {
             Call::Status(which, false, tx) => {
                 assert_eq!(which, id("pi"));

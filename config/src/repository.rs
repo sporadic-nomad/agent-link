@@ -38,7 +38,9 @@ pub trait SettingsRepository: Send + Sync {
     }
 
     /// Atomically replace one cache row only if the settings revision and previously observed row both match.
-    /// This does not increment the settings revision. Return Conflict on a stale revision.
+    /// Compare the decoded row, including absence. An unchanged row returned by
+    /// `load_model_cache` must match even if its stored JSON has additional fields.
+    /// A mismatch returns Conflict. Cache writes leave the settings revision unchanged.
     fn save_model_cache(
         &self,
         _revision: u64,

@@ -50,17 +50,19 @@ impl Shared {
                     let slot = state.slots.get_mut(&job.id).unwrap();
                     let change = match job.kind {
                         Kind::Status => {
-                            slot.check = None;
+                            let intent = slot.check.take().unwrap().intent;
+                            slot.defer_lookup(intent);
                             slot.status = Some(CheckedStatus {
                                 checked_at: Instant::now(),
                                 result: Err(CheckFailure::Worker),
-                                model_fingerprint: None,
+                                model_fingerprint: slot.last_key.clone(),
                                 launch_block: None,
                             });
                             CheckChange::Status(job.id.clone())
                         }
                         Kind::Models => {
                             slot.models = None;
+                            slot.owed_readable_key = None;
                             slot.model_error = Some(CheckFailure::Worker);
                             CheckChange::Models(job.id.clone())
                         }
@@ -87,21 +89,19 @@ impl Shared {
         if self.sync().is_err() {
             return;
         }
-        let (settings, version) = {
-            let state = self.state();
-            if !state.current(job) {
-                return;
-            }
-            let slot = &state.slots[&job.id];
-            let version = slot
-                .status
-                .as_ref()
-                .and_then(|s| s.result.as_ref().ok())
-                .and_then(|e| e.cli_version.clone());
-            (state.settings.clone().unwrap(), version)
-        };
+        let state = self.state();
+        if !state.current(job) {
+            return;
+        }
+        let settings = state.settings.clone().unwrap();
         match job.kind {
             Kind::Status => {
+                let version = state.slots[&job.id]
+                    .status
+                    .as_ref()
+                    .and_then(|s| s.result.as_ref().ok())
+                    .and_then(|e| e.cli_version.clone());
+                drop(state);
                 let result = self.status_action(job, &settings, version);
                 let block = match &result {
                     Err(e @ (CheckFailure::MissingFolder | CheckFailure::Account(_))) => Some(*e),
@@ -118,7 +118,10 @@ impl Shared {
                     .is_some_and(|p| p.login_check().is_some());
                 self.finish_status(job, result, block, checks_login);
             }
-            Kind::Models => self.model_action(job, &settings, version),
+            Kind::Models => {
+                drop(state);
+                self.model_action(job, &settings);
+            }
         }
     }
     fn resolve(
@@ -195,17 +198,20 @@ impl Shared {
             }
             let slot = state.slots.get_mut(&job.id).unwrap();
             slot.checks_login = checks_login;
-            let intent = slot.check.take().unwrap().intent;
+            let mut intent = slot.check.take().unwrap().intent;
             let evidence = result.as_ref().ok();
-            let version_unknown = evidence.is_some_and(|e| e.cli_version.is_none());
+            let version = evidence.and_then(|e| e.cli_version.clone());
             let program = evidence.and_then(|e| e.program_key.clone());
             let inconclusive = block.is_none()
-                && evidence.is_some_and(|e| {
+                && (matches!(
+                    result,
+                    Err(CheckFailure::Secret(_) | CheckFailure::Settings | CheckFailure::Worker)
+                ) || evidence.is_some_and(|e| {
                     matches!(
                         e.program,
                         ProgramState::Unknown | ProgramState::LookupFailed
                     )
-                });
+                }));
             let key = evidence.zip(program.as_ref()).and_then(|(e, program)| {
                 if block.is_some()
                     || !matches!(e.program, ProgramState::Available | ProgramState::Unknown)
@@ -228,9 +234,9 @@ impl Shared {
                         .unwrap_or(base),
                 })
             });
-            let eligible = !matches!(intent, Intent::StatusOnly)
-                && !(matches!(intent, Intent::SignIn)
-                    && evidence.is_some_and(|e| e.signed_in == Some(false)));
+            if evidence.is_some_and(|e| e.signed_in == Some(false)) {
+                intent.sign_in = false;
+            }
             if key.is_some() {
                 slot.last_key.clone_from(&key);
             }
@@ -246,14 +252,13 @@ impl Shared {
             });
             slot.announcing_status = Some(job.serial);
             match (key, program) {
-                (Some(key), Some(program)) if eligible => {
-                    state.lookup(&job.id, key, program, version_unknown, intent)
+                (Some(key), Some(program)) if intent.wants_lookup() => {
+                    state.lookup(&job.id, key, program, version, intent)
                 }
-                _ if inconclusive && slot.models.is_some() => {
-                    slot.models.as_mut().unwrap().intent.merge(intent);
-                }
+                _ if inconclusive => slot.defer_lookup(intent),
                 _ => {
                     slot.retried_program = false;
+                    slot.owed_readable_key = None;
                     state.cancel_models(&job.id);
                 }
             }
@@ -268,7 +273,7 @@ impl Shared {
             }
         }
     }
-    fn model_action(&self, job: &Job, settings: &AgentSettings, version: Option<String>) {
+    fn model_action(&self, job: &Job, settings: &AgentSettings) {
         let (mut lookup, revision) = {
             let state = self.state();
             if !state.current(job) {
@@ -301,7 +306,7 @@ impl Shared {
             let current = slot.models.as_mut().unwrap();
             let mut status_key_changed = false;
             if let Some(row) = previous.as_ref().filter(|row| {
-                current.version_unknown
+                slot.owed_readable_key.as_ref() != Some(&lookup.key)
                     && lookup
                         .key
                         .split_once(':')
@@ -317,14 +322,9 @@ impl Shared {
                 }
             }
             let intent = &slot.models.as_ref().unwrap().intent;
-            let reusable = previous.as_ref().filter(|r| {
-                r.fingerprint == lookup.key
-                    && match intent {
-                        Intent::Auto | Intent::StatusOnly => true,
-                        Intent::Changed(old) => r.revision > *old,
-                        Intent::Manual(_) | Intent::SignIn => false,
-                    }
-            });
+            let reusable = previous
+                .as_ref()
+                .filter(|r| r.fingerprint == lookup.key && intent.accepts_row(r.revision));
             reusable.map(|row| Self::complete_row(slot, row, status_key_changed))
         };
         if let Some(announce) = reused {
@@ -336,7 +336,7 @@ impl Shared {
         let budget = Duration::from_secs(30);
         let start = (self.now)();
         let outcome = self
-            .resolve(&job.id, settings, version)
+            .resolve(&job.id, settings, lookup.version)
             .map_err(|_| LookupFailure::Probe(ModelProbeError::InvalidCommand))
             .and_then(|launch| {
                 self.runner
@@ -351,7 +351,7 @@ impl Shared {
                 let slot = state.slots.get_mut(&job.id).unwrap();
                 if !slot.retried_program {
                     slot.retried_program = true;
-                    state.replace(&job.id, Intent::Auto);
+                    state.replace(&job.id, Intent::auto());
                     self.changed.notify_all();
                     return;
                 }
@@ -399,6 +399,8 @@ impl Shared {
                         return;
                     }
                     match self.store.repository.load_model_cache(&job.id) {
+                        // An unchanged observation gives a retry nothing to compare against.
+                        Ok(observed) if observed == previous => break self.fail_cache(job),
                         Ok(Some(winner)) if winner.fingerprint == row.fingerprint => {
                             let mut state = self.state();
                             let slot = state.slots.get_mut(&job.id).unwrap();
@@ -409,7 +411,7 @@ impl Shared {
                             break Self::complete_row(slot, &winner, true);
                         }
                         Ok(_) => {
-                            self.state().replace(&job.id, Intent::Auto);
+                            self.state().replace(&job.id, Intent::auto());
                             self.changed.notify_all();
                             return;
                         }
@@ -429,6 +431,7 @@ impl Shared {
         let lookup = slot.models.take().unwrap();
         slot.last_completed = Some((lookup.serial, row.fingerprint.clone()));
         slot.retried_program = false;
+        slot.owed_readable_key = None;
         let recovered = slot.model_error.take().is_some();
         let changed = slot.announced.as_ref() != Some(row);
         if changed {
@@ -453,6 +456,7 @@ impl Shared {
         let slot = state.slots.get_mut(&job.id).unwrap();
         slot.models = None;
         slot.retried_program = false;
+        slot.owed_readable_key = None;
         slot.model_error = Some(CheckFailure::Cache);
         true
     }

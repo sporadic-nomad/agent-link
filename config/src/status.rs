@@ -218,9 +218,7 @@ impl StatusCoordinator {
         if synced.is_err() {
             if !state.started {
                 for slot in state.slots.values_mut() {
-                    slot.pending
-                        .get_or_insert(Intent::StatusOnly)
-                        .merge(Intent::Auto);
+                    slot.pending.get_or_insert_default().merge(Intent::auto());
                 }
             }
             state.started = true;
@@ -229,7 +227,7 @@ impl StatusCoordinator {
         if !state.started {
             state.started = true;
             for id in state.slots.keys().cloned().collect::<Vec<_>>() {
-                state.request(&id, Intent::Auto);
+                state.request(&id, Intent::auto());
             }
             self.shared.changed.notify_all();
         }
@@ -244,9 +242,9 @@ impl StatusCoordinator {
         self.shared.sync()?;
         let mut state = self.shared.state();
         let slot = state.slot(id)?;
-        let intent = Intent::Manual(slot.models.as_ref().map(|m| m.serial));
+        let intent = Intent::manual(slot.models.as_ref().map(|m| m.serial));
         if let Some(lookup) = state.slots.get_mut(id).and_then(|s| s.models.as_mut()) {
-            lookup.intent = intent.clone();
+            lookup.intent.merge(intent);
         }
         state.active = true;
         state.request(id, intent);
@@ -276,7 +274,7 @@ impl StatusCoordinator {
             }
         }
         state.active = true;
-        state.request(id, Intent::Auto);
+        state.request(id, Intent::auto());
         self.shared.changed.notify_all();
         loop {
             let slot = state.slot(id)?;
@@ -331,9 +329,9 @@ impl StatusCoordinator {
             }
             state.active = true;
             let intent = if exit == Some(0) {
-                Intent::SignIn
+                Intent::sign_in()
             } else {
-                Intent::StatusOnly
+                Intent::default()
             };
             state.replace(&ticket.id, intent);
         }

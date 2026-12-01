@@ -68,7 +68,7 @@ The workspace also contains four separate crates. None has been published, and a
 leave core dependencies, default features and Drop behavior unchanged.
 `agent-link-config` holds [agent settings and versioned secrets](docs/workspace-crates.md#agent-link-config-config).
 It resolves roles and layered overrides into launch records and redacted previews. Follow-ups can replay the same choices against their bound instance. Its settings store prepares account-checked [launches and probes](docs/workspace-crates.md#starting-an-instance) and reports newly blocked versions during status checks. Standalone program discovery skips configured secrets. The store can retire a credential while the secret backend is busy.
-Its [status coordinator](docs/workspace-crates.md#status-and-model-checks) refreshes launch evidence and shares model results across engines using the canonical executable and the last readable CLI version.
+Its [status coordinator](docs/workspace-crates.md#status-and-model-checks) refreshes launch evidence and shares model results across engines using the canonical executable and the last readable CLI version. A temporary status failure preserves outstanding model refresh requests.
 For `agent-link-supervisor`, `agent-link-daemon` and `agent-link-http`, see *Optional
 presentation and supervision layers* below. Default Cargo commands select `agent-link`;
 shared static/full and MSRV gates include all five workspace packages.

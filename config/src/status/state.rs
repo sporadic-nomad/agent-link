@@ -3,30 +3,59 @@
 use super::*;
 use std::collections::{BTreeSet, VecDeque};
 
-#[derive(Clone)]
-pub(super) enum Intent {
-    StatusOnly,
-    Auto,
-    // Last observed revision with the old inputs.
-    Changed(u64),
-    SignIn,
-    // A shared lookup can finish while the manual status is still running.
-    Manual(Option<u64>),
+/// Independent reasons for work. A completed shared refresh or a signed-out check
+/// can discharge one reason while another still requires a lookup.
+#[derive(Clone, Copy, Default)]
+pub(super) struct Intent {
+    auto: bool,
+    changed_since: Option<u64>,
+    pub sign_in: bool,
+    manual: Option<Manual>,
+}
+#[derive(Clone, Copy)]
+enum Manual {
+    Fresh,
+    Shared(u64),
 }
 impl Intent {
-    pub fn merge(&mut self, new: Self) {
-        use Intent::*;
-        match (&*self, new) {
-            (Changed(old), Changed(new)) => *self = Changed((*old).max(new)),
-            (_, StatusOnly)
-            | (Changed(_) | Manual(_) | SignIn, Auto)
-            | (Manual(_) | SignIn, Changed(_))
-            | (Manual(_), SignIn) => {}
-            (_, new) => *self = new,
+    pub fn auto() -> Self {
+        Self {
+            auto: true,
+            ..Self::default()
         }
     }
+    pub fn changed(old: u64) -> Self {
+        Self {
+            changed_since: Some(old),
+            ..Self::default()
+        }
+    }
+    pub fn manual(serial: Option<u64>) -> Self {
+        Self {
+            manual: Some(serial.map_or(Manual::Fresh, Manual::Shared)),
+            ..Self::default()
+        }
+    }
+    pub fn sign_in() -> Self {
+        Self {
+            sign_in: true,
+            ..Self::default()
+        }
+    }
+    pub fn merge(&mut self, new: Self) {
+        self.auto |= new.auto;
+        self.sign_in |= new.sign_in;
+        self.changed_since = self.changed_since.max(new.changed_since);
+        self.manual = new.manual.or(self.manual);
+    }
     pub fn forced(&self) -> bool {
-        matches!(self, Self::Manual(_) | Self::SignIn)
+        self.sign_in || self.manual.is_some()
+    }
+    pub fn wants_lookup(&self) -> bool {
+        self.forced() || self.auto || self.changed_since.is_some()
+    }
+    pub fn accepts_row(&self, revision: u64) -> bool {
+        !self.forced() && self.changed_since.is_none_or(|old| revision > old)
     }
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -49,7 +78,8 @@ pub(super) struct Lookup {
     pub serial: u64,
     pub key: String,
     pub program: String,
-    pub version_unknown: bool,
+    // Admission evidence belongs to this job even when a later status is inconclusive.
+    pub version: Option<String>,
     pub intent: Intent,
 }
 #[derive(Default)]
@@ -61,6 +91,8 @@ pub(super) struct Slot {
     pub pending: Option<Intent>,
     pub retried_program: bool,
     pub last_key: Option<String>,
+    // Keep an observed version authoritative until its owed lookup is settled.
+    pub owed_readable_key: Option<String>,
     pub announced: Option<StoredModelCache>,
     pub announcing_status: Option<u64>,
     pub last_completed: Option<(u64, String)>,
@@ -68,6 +100,15 @@ pub(super) struct Slot {
     pub input: String,
 }
 impl Slot {
+    /// Keep actionable triggers until discovery or a dependency is available again.
+    pub fn defer_lookup(&mut self, intent: Intent) {
+        if let Some(lookup) = &mut self.models {
+            lookup.intent.merge(intent);
+        } else if intent.wants_lookup() {
+            self.pending.get_or_insert_default().merge(intent);
+        }
+    }
+
     /// Transfer all unfulfilled triggers before withdrawing their generations.
     fn withdraw(&mut self) -> Option<Intent> {
         let mut pending = self.pending.take();
@@ -133,8 +174,11 @@ impl State {
         });
         self.next
     }
-    pub fn request(&mut self, id: &InstanceId, intent: Intent) {
-        if let Some(check) = self.slots.get_mut(id).and_then(|s| s.check.as_mut()) {
+    pub fn request(&mut self, id: &InstanceId, reason: Intent) {
+        let slot = self.slots.get_mut(id).unwrap();
+        let mut intent = slot.pending.take().unwrap_or_default();
+        intent.merge(reason);
+        if let Some(check) = &mut slot.check {
             check.intent.merge(intent);
             return;
         }
@@ -144,7 +188,7 @@ impl State {
     pub fn replace(&mut self, id: &InstanceId, reason: Intent) {
         self.queue.retain(|j| &j.id != id);
         let slot = self.slots.get_mut(id).unwrap();
-        let mut intent = slot.withdraw().unwrap_or(Intent::StatusOnly);
+        let mut intent = slot.withdraw().unwrap_or_default();
         intent.merge(reason);
         if self.suspended {
             slot.pending = Some(intent);
@@ -162,7 +206,7 @@ impl State {
         for slot in self.slots.values_mut() {
             slot.pending = slot.withdraw();
             if slot.status.take().is_some() || self.started {
-                slot.pending.get_or_insert(Intent::Auto);
+                slot.pending.get_or_insert(Intent::auto());
             }
         }
         self.suspended = true;
@@ -176,29 +220,36 @@ impl State {
         id: &InstanceId,
         key: String,
         program: String,
-        version_unknown: bool,
+        version: Option<String>,
         mut intent: Intent,
     ) {
         let slot = self.slots.get_mut(id).unwrap();
-        if let Some(lookup) = slot.models.as_mut() {
-            if lookup.key == key {
-                lookup.version_unknown = version_unknown;
-                lookup.intent.merge(intent);
-                return;
-            }
-            let mut pending = lookup.intent.clone();
-            pending.merge(intent);
-            intent = pending;
-        }
-        // The shared process may have finished while the manual status was running.
-        if let Intent::Manual(Some(serial)) = &intent {
+        if let Some(Manual::Shared(serial)) = intent.manual {
             if slot
                 .last_completed
                 .as_ref()
-                .is_some_and(|(started, seen)| started == serial && seen == &key)
+                .is_some_and(|(done, seen)| *done == serial && seen == &key)
             {
+                intent.manual = None;
+            }
+        }
+        if !intent.wants_lookup() {
+            return;
+        }
+        if version.is_some() {
+            slot.owed_readable_key = Some(key.clone());
+        }
+        if let Some(lookup) = slot.models.as_mut() {
+            if lookup.key == key {
+                if version.is_some() {
+                    lookup.version = version;
+                }
+                lookup.intent.merge(intent);
                 return;
             }
+            let mut pending = lookup.intent;
+            pending.merge(intent);
+            intent = pending;
         }
         self.cancel_models(id);
         let serial = self.job(id, Kind::Models);
@@ -206,7 +257,7 @@ impl State {
             serial,
             key,
             program,
-            version_unknown,
+            version,
             intent,
         });
     }
@@ -226,7 +277,13 @@ impl State {
             }
             let mut slot = old.remove(id).unwrap_or_default();
             let changed = changes.as_ref().is_some_and(|d| d.checks.contains(id));
-            let mut intent = slot.withdraw();
+            // A deferred trigger waits for the next requested check. A presentation
+            // edit by itself only replaces work that was already queued or running.
+            let mut intent = if self.suspended || slot.check.is_some() || slot.models.is_some() {
+                slot.withdraw()
+            } else {
+                None
+            };
             if changed || (changes.is_none() && self.started) {
                 slot.status = None;
                 slot.model_error = None;
@@ -234,11 +291,12 @@ impl State {
                     let reason = match &changes {
                         Some(d) if d.launches.contains(id) => {
                             slot.last_key = None;
-                            Intent::Changed(self.revision.unwrap())
+                            slot.owed_readable_key = None;
+                            Intent::changed(self.revision.unwrap())
                         }
-                        _ => Intent::Auto,
+                        _ => Intent::auto(),
                     };
-                    intent.get_or_insert(Intent::StatusOnly).merge(reason);
+                    intent.get_or_insert_default().merge(reason);
                 }
             }
             slot.input = crate::reconcile::input_key(&settings, id, host.drivers()).unwrap();

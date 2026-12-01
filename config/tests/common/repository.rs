@@ -56,6 +56,7 @@ struct State {
     journal_faults: VecDeque<JournalFault>,
     sweeps: usize,
     before_claim: Option<Hook>,
+    reject_cache_writes: bool,
     before_cache_read: Option<Hook>,
     before_cache_write: Option<Hook>,
     deferred: Option<DeferredWrite>,
@@ -123,6 +124,11 @@ impl MemoryRepository {
             &write.introduced,
             &write.retired,
         )
+    }
+
+    /// Simulate a host that reports a conflict without changing the observed row.
+    pub fn reject_cache_writes(&self) {
+        self.state().reject_cache_writes = true;
     }
 
     /// One-shot interleavings at the two shared model-cache boundaries.
@@ -298,7 +304,8 @@ impl SettingsRepository for MemoryRepository {
             hook();
         }
         let mut state = self.state();
-        if state.row.as_ref().map(|r| r.revision) != Some(revision)
+        if state.reject_cache_writes
+            || state.row.as_ref().map(|r| r.revision) != Some(revision)
             || state.models.get(id) != previous
         {
             return Ok(CommitOutcome::Conflict);
