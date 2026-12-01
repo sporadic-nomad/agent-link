@@ -338,6 +338,21 @@ fn kept_folders_are_only_returned_after_a_removal() {
         keys("responses/removed.json"),
         ["snapshot", "kept_folders"].into()
     );
+    // A UI opens the new item, so its own snapshot must have it.
+    for (name, created, items) in [
+        ("created", "created_instance_id", "/instances"),
+        (
+            "created_mcp_server",
+            "created_mcp_server_id",
+            "/mcp_servers/servers",
+        ),
+    ] {
+        let response = &responses[&format!("responses/{name}.json")];
+        let items = response["snapshot"].pointer(items).unwrap();
+        let mut items = items.as_array().unwrap().iter();
+        let found = items.any(|item| item["id"] == response[created]);
+        assert!(found, "{name}");
+    }
     // The folder that the account used comes first.
     assert_eq!(
         responses["responses/removed.json"]["kept_folders"],
@@ -451,11 +466,15 @@ fn every_change_error_has_its_agreed_code() {
         MutationError::RandomUnavailable,
         MutationError::Repository(RepositoryError::Unavailable),
         MutationError::Load(LoadError::Contended),
-        MutationError::Load(LoadError::UnknownResult),
     ] {
         let expected = AgentSettingsError::new(Code::Internal, error.to_string());
         assert_eq!(code(error), Some(expected));
     }
-    // Only an unknown result has no code, so a code always means that nothing was saved.
+    // Loading may have saved the first or upgraded document, but not this change. So its
+    // own message would be wrong here.
+    let load = code(MutationError::Load(LoadError::UnknownResult));
+    let message = "the settings couldn't be loaded, so this change wasn't saved";
+    assert_eq!(load, Some(AgentSettingsError::new(Code::Internal, message)));
+    // Only an unknown result has no code, so a code always means that it wasn't saved.
     assert_eq!(code(MutationError::UnknownResult), None);
 }

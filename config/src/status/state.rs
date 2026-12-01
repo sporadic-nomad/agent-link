@@ -94,8 +94,13 @@ pub(super) struct Slot {
     // Keep an observed version authoritative until its owed lookup is settled.
     pub owed_readable_key: Option<String>,
     pub announced: Option<StoredModelCache>,
-    // Whether the last observation showed a lookup. If so, its end needs a notice even if
-    // nothing else changes.
+    // The newest row that was read or saved, or that there was none. It's only for when a
+    // read fails, so unlike `announced`, it never decides whether to send a notice.
+    pub row: Option<StoredModelCache>,
+    pub row_order: u64,
+    // Whether an observation showed a check or lookup, and no notice has ended it since.
+    // If so, its end needs a notice, even if it's withdrawn or nothing else changes.
+    pub shown_check: bool,
     pub shown_lookup: bool,
     pub announcing_status: Option<u64>,
     pub last_completed: Option<(u64, String)>,
@@ -109,6 +114,20 @@ impl Slot {
             lookup.intent.merge(intent);
         } else if intent.wants_lookup() {
             self.pending.get_or_insert_default().merge(intent);
+        }
+    }
+
+    /// For when a status notice is about to be sent. It also ends a lookup that was cancelled.
+    pub fn announce_status(&mut self) {
+        self.shown_check = false;
+        self.shown_lookup &= self.models.is_some();
+    }
+
+    /// Keep a row, unless a newer one is already kept.
+    pub fn keep_row(&mut self, order: u64, row: Option<&StoredModelCache>) {
+        if order > self.row_order {
+            self.row_order = order;
+            self.row = row.cloned();
         }
     }
 
@@ -142,6 +161,9 @@ pub(super) struct State {
     pub settings: Option<Arc<AgentSettings>>,
     pub slots: BTreeMap<InstanceId, Slot>,
     pub queue: VecDeque<Job>,
+    // Instances whose shown work was suspended. A worker sends each one's notice, because
+    // whoever suspends the work can hold the publication gate.
+    pub suspended_shown: BTreeSet<InstanceId>,
     pub running: usize,
     // Even when invalidated, let a running lookup exit before starting its replacement.
     pub model_workers: BTreeSet<InstanceId>,
@@ -154,6 +176,10 @@ impl State {
         } else {
             Ok(())
         }
+    }
+    /// Whether any work or notice is queued or running.
+    pub fn busy(&self) -> bool {
+        !self.queue.is_empty() || !self.suspended_shown.is_empty() || self.running != 0
     }
     pub fn slot(&self, id: &InstanceId) -> Result<&Slot, CheckFailure> {
         self.live()?;
@@ -168,14 +194,19 @@ impl State {
             Kind::Models => s.models.as_ref().is_some_and(|c| c.serial == job.serial),
         })
     }
-    fn job(&mut self, id: &InstanceId, kind: Kind) -> u64 {
+    /// A number that's higher than any earlier one, for jobs and model rows.
+    pub fn next(&mut self) -> u64 {
         self.next += 1;
+        self.next
+    }
+    fn job(&mut self, id: &InstanceId, kind: Kind) -> u64 {
+        let serial = self.next();
         self.queue.push_back(Job {
             id: id.clone(),
-            serial: self.next,
+            serial,
             kind,
         });
-        self.next
+        serial
     }
     pub fn request(&mut self, id: &InstanceId, reason: Intent) {
         let slot = self.slots.get_mut(id).unwrap();
@@ -206,7 +237,11 @@ impl State {
             return;
         }
         self.queue.clear();
-        for slot in self.slots.values_mut() {
+        for (id, slot) in &mut self.slots {
+            let shown_check = std::mem::take(&mut slot.shown_check);
+            if std::mem::take(&mut slot.shown_lookup) || shown_check {
+                self.suspended_shown.insert(id.clone());
+            }
             slot.pending = slot.withdraw();
             if slot.status.take().is_some() || self.started {
                 slot.pending.get_or_insert(Intent::auto());
@@ -278,7 +313,11 @@ impl State {
             if !it.enabled || it.driver(host.drivers()).is_none() {
                 continue;
             }
-            let mut slot = old.remove(id).unwrap_or_default();
+            // A read for an earlier instance with this ID is older than the new slot.
+            let mut slot = old.remove(id).unwrap_or_else(|| Slot {
+                row_order: self.next,
+                ..Slot::default()
+            });
             let changed = changes.as_ref().is_some_and(|d| d.checks.contains(id));
             // A deferred trigger waits for the next requested check. A presentation
             // edit by itself only replaces work that was already queued or running.

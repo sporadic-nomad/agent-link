@@ -671,8 +671,22 @@ fn responses() -> Vec<(&'static str, MutationResponse)> {
         settings.instances.insert(id(ACCOUNT), account());
     };
     // Nothing returns this one until MCP is added.
-    let mut server = response(|_| {}, None, &[]);
-    server.created_mcp_server_id = Some(McpServerId::new("mcp_0123456789abcdef").unwrap());
+    fn new_server() -> McpServerId {
+        McpServerId::new("mcp_0123456789abcdef").unwrap()
+    }
+    let add_server = |settings: &mut AgentSettings| {
+        let server = McpServerConfig {
+            display_name: "Files".into(),
+            enabled: true,
+            transport: McpTransport::Http {
+                url: "https://files.example/mcp".into(),
+                headers: vec![NamedValue::new("X-Region", StoredValue::plain("eu"))],
+            },
+        };
+        settings.mcp_servers.insert(new_server(), server);
+    };
+    let mut server = response(add_server, None, &[]);
+    server.created_mcp_server_id = Some(new_server());
     vec![
         ("created_mcp_server", server),
         ("changed", response(|_| {}, None, &[])),

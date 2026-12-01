@@ -142,7 +142,10 @@ pub struct StoredModelCache {
 /// A callback tells the host which snapshot to reload. It contains no settings or output.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CheckChange {
-    /// A current status check finished, including a failure.
+    /// A current status check finished, including a failure. Or the settings couldn't be
+    /// read or were locked, which withdrew a check or lookup that
+    /// [`observe`](StatusCoordinator::observe) had shown. Nothing restarts it until the
+    /// settings are read again.
     Status(InstanceId),
     /// A current model result or cache failure became available.
     Models(InstanceId),
@@ -358,12 +361,10 @@ impl StatusCoordinator {
         let (state, _) = self
             .shared
             .changed
-            .wait_timeout_while(self.shared.state(), timeout, |s| {
-                !s.stopped && (!s.queue.is_empty() || s.running != 0)
-            })
+            .wait_timeout_while(self.shared.state(), timeout, |s| !s.stopped && s.busy())
             .unwrap();
         state.live()?;
-        if !state.queue.is_empty() || state.running != 0 {
+        if state.busy() {
             Err(CheckFailure::Timeout)
         } else {
             Ok(())
@@ -375,6 +376,7 @@ impl StatusCoordinator {
         let mut state = self.shared.state();
         state.stopped = true;
         state.queue.clear();
+        state.suspended_shown.clear();
         state.slots.clear();
         self.shared.changed.notify_all();
     }

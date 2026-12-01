@@ -3,6 +3,7 @@
 
 use std::collections::BTreeSet;
 use std::convert::Infallible;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak, mpsc};
 use std::time::{Duration, Instant};
 
@@ -167,9 +168,83 @@ impl CheckRunner for Runner {
     }
 }
 
+/// Like `Runner`, but waits for the test during each check or each lookup. Each lookup's
+/// list has one more model.
+struct Paused {
+    pauses_lookups: bool,
+    started: mpsc::Sender<()>,
+    released: Mutex<mpsc::Receiver<()>>,
+    lookups: AtomicUsize,
+    /// Whether checks find no program.
+    is_missing: AtomicBool,
+}
+
+impl Paused {
+    /// Also says when an action has started. Send once to release each one. They're all
+    /// released if the sender is dropped.
+    fn new(pauses_lookups: bool) -> (Arc<Self>, mpsc::Receiver<()>, mpsc::Sender<()>) {
+        let (started, has_started) = mpsc::channel();
+        let (release, released) = mpsc::channel();
+        let runner = Self {
+            pauses_lookups,
+            started,
+            released: Mutex::new(released),
+            lookups: AtomicUsize::new(0),
+            is_missing: AtomicBool::new(false),
+        };
+        (Arc::new(runner), has_started, release)
+    }
+
+    fn pause(&self) {
+        let _ = self.started.send(());
+        let _ = self.released.lock().unwrap().recv_timeout(WAIT);
+    }
+}
+
+impl CheckRunner for Paused {
+    fn status(
+        &self,
+        launch: &ResolvedLaunch,
+        version_only: bool,
+        valid: &dyn Fn() -> bool,
+    ) -> Result<CheckEvidence, CheckFailure> {
+        if !self.pauses_lookups {
+            self.pause();
+        }
+        let mut found = Runner.status(launch, version_only, valid)?;
+        if self.is_missing.load(Ordering::SeqCst) {
+            found.program = ProgramState::Missing;
+        }
+        Ok(found)
+    }
+
+    fn models(
+        &self,
+        _: &ResolvedLaunch,
+        _: &str,
+        _: Duration,
+        _: &dyn Fn() -> bool,
+    ) -> Result<ModelList, LookupFailure> {
+        if self.pauses_lookups {
+            self.pause();
+        }
+        Ok(list(self.lookups.fetch_add(1, Ordering::SeqCst)))
+    }
+}
+
+/// The usual list, and this many more models.
+fn list(more: usize) -> ModelList {
+    let mut list = listed();
+    let models = list["models"].as_array_mut().unwrap();
+    models.extend((0..more).map(|number| json!({ "id": format!("more-{number}") })));
+    serde_json::from_value(list).unwrap()
+}
+
 struct Live {
     repository: Arc<MemoryRepository>,
     coordinator: StatusCoordinator,
+    notices: Mutex<mpsc::Receiver<CheckChange>>,
+    clock: Arc<Mutex<Instant>>,
     host: Host,
     settings: AgentSettings,
     publisher: SnapshotPublisher,
@@ -195,11 +270,20 @@ impl Live {
         let text = serde_json::to_string(&settings).unwrap();
         let repository = MemoryRepository::with_row(1, text);
         let store = SettingsStore::new(host.clone(), repository.clone());
-        let coordinator =
-            StatusCoordinator::with_runner(store, runner, Instant::now, |_| {}).unwrap();
+        let (send, notices) = mpsc::channel();
+        let clock = Arc::new(Mutex::new(Instant::now()));
+        let now = clock.clone();
+        let coordinator = StatusCoordinator::with_runner(
+            store,
+            runner,
+            move || *now.lock().unwrap(),
+            move |change| drop(send.send(change)),
+        );
         Self {
             repository,
-            coordinator,
+            coordinator: coordinator.unwrap(),
+            notices: Mutex::new(notices),
+            clock,
             host,
             settings,
             publisher: SnapshotPublisher::new().unwrap(),
@@ -214,6 +298,27 @@ impl Live {
     fn snapshot(&self) -> AgentSettingsSnapshot {
         let read = || self.coordinator.observe();
         self.publisher.publish(&self.host, read).unwrap()
+    }
+
+    fn notice(&self) -> CheckChange {
+        self.notices.lock().unwrap().recv_timeout(WAIT).unwrap()
+    }
+
+    /// Waits until nothing is left to do, and returns the notices that weren't read.
+    fn last_notices(&self) -> Vec<CheckChange> {
+        self.coordinator.wait_idle(WAIT).unwrap();
+        self.notices.lock().unwrap().try_iter().collect()
+    }
+
+    /// The model list in a new snapshot.
+    fn models(&self) -> ModelsSnapshot {
+        row(self.snapshot(), "robot").models
+    }
+
+    /// The row that's saved now.
+    fn saved_models(&self) -> StoredModelCache {
+        let saved = self.repository.load_model_cache(&id("robot"));
+        saved.unwrap().unwrap()
     }
 }
 
@@ -400,6 +505,303 @@ fn a_failed_cache_read_keeps_the_last_current_list() {
     live.repository.fail_next_cache_read();
     assert_eq!(live.snapshot(), before);
     assert_eq!(live.snapshot(), before);
+}
+
+fn cache_unavailable(models: &ModelsSnapshot) -> bool {
+    let code = models.error.as_ref().map(|error| error.code);
+    models.status == ModelsStatus::Failed
+        && models.models.is_empty()
+        && code == Some(ModelErrorCode::CacheUnavailable)
+}
+
+/// The last list can be another engine's, and it can also have been removed since.
+#[test]
+fn a_failed_cache_read_uses_the_last_row_that_was_read() {
+    let live = Live::new();
+    let robot = id("robot");
+    live.coordinator.refresh(&robot).unwrap();
+    live.coordinator.wait_idle(WAIT).unwrap();
+    let first = live.models();
+    let mut newer = live.saved_models();
+    newer.result = Ok(list(1));
+    live.repository.put_models(&robot, Some(newer));
+    let second = live.models();
+    assert_eq!(second.models.len(), first.models.len() + 1);
+    live.repository.fail_next_cache_read();
+    assert_eq!(live.models(), second);
+
+    live.repository.put_models(&robot, None);
+    assert_eq!(live.models().status, ModelsStatus::Unknown);
+    live.repository.fail_next_cache_read();
+    assert!(cache_unavailable(&live.models()));
+    assert_eq!(live.models().error, None);
+}
+
+/// An older read can finish last. It must not replace what a newer read or lookup found.
+#[test]
+fn an_older_cache_read_does_not_replace_a_newer_row() {
+    for is_lookup in [false, true] {
+        let (runner, _started, release) = Paused::new(true);
+        drop(release);
+        let live = Live::with(robot_host(), "robot", runner, |_| {});
+        let robot = id("robot");
+        live.coordinator.refresh(&robot).unwrap();
+        live.coordinator.wait_idle(WAIT).unwrap();
+        let first = live.models();
+        let (has_read, was_read) = mpsc::channel();
+        let (release, released) = mpsc::channel::<()>();
+        live.repository.after_cache_read(move || {
+            has_read.send(()).unwrap();
+            let _ = released.recv_timeout(WAIT);
+        });
+        let second = std::thread::scope(|scope| {
+            let older = scope.spawn(|| live.coordinator.observe().unwrap());
+            was_read.recv_timeout(WAIT).unwrap();
+            if is_lookup {
+                live.coordinator.refresh(&robot).unwrap();
+                live.coordinator.wait_idle(WAIT).unwrap();
+            } else {
+                let mut newer = live.saved_models();
+                newer.result = Ok(list(1));
+                live.repository.put_models(&robot, Some(newer));
+                live.models();
+            }
+            release.send(()).unwrap();
+            older.join().unwrap();
+            live.repository.fail_next_cache_read();
+            live.models()
+        });
+        assert_eq!(second.models.len(), first.models.len() + 1);
+    }
+}
+
+/// A row for other settings doesn't count.
+#[test]
+fn a_failed_cache_read_without_a_current_row_is_an_error() {
+    let (runner, started, release) = Paused::new(true);
+    let mut live = Live::with(robot_host(), "robot", runner, |_| {});
+    live.coordinator.refresh(&id("robot")).unwrap();
+    started.recv_timeout(WAIT).unwrap();
+    live.repository.fail_next_cache_read();
+    assert!(cache_unavailable(&live.models()));
+    release.send(()).unwrap();
+    live.coordinator.wait_idle(WAIT).unwrap();
+    assert_eq!(live.models().status, ModelsStatus::Listed);
+
+    let robot = live.settings.instances.get_mut(&id("robot")).unwrap();
+    robot.program = Some("other".into());
+    live.save(2);
+    live.coordinator.settings_changed().unwrap();
+    started.recv_timeout(WAIT).unwrap();
+    live.repository.fail_next_cache_read();
+    assert!(cache_unavailable(&live.models()));
+    release.send(()).unwrap();
+    live.coordinator.wait_idle(WAIT).unwrap();
+    assert_eq!(live.models().status, ModelsStatus::Listed);
+}
+
+fn is_shown(live: &Live) -> (bool, bool) {
+    let shown = row(live.snapshot(), "robot");
+    (shown.checking, shown.models.checking)
+}
+
+/// A failed load stops all work. If a snapshot showed some of it, nothing else would say
+/// that the snapshot is out of date.
+#[test]
+fn a_workers_failed_load_ends_the_work_that_was_shown() {
+    let robot = || id("robot");
+    let status = || CheckChange::Status(robot());
+    for is_lookup in [false, true] {
+        let (runner, started, release) = Paused::new(is_lookup);
+        let live = Live::with(robot_host(), "robot", runner, |_| {});
+        live.coordinator.refresh(&robot()).unwrap();
+        started.recv_timeout(WAIT).unwrap();
+        if is_lookup {
+            assert_eq!(live.notice(), status());
+        }
+        assert_eq!(is_shown(&live), (!is_lookup, is_lookup));
+        live.repository.next_load(Some(RepositoryError::Unreadable));
+        release.send(()).unwrap();
+        assert_eq!(live.last_notices(), [status()]);
+
+        // Nothing is running until the next snapshot, which restarts it.
+        assert!(is_shown(&live).0);
+        release.send(()).unwrap();
+        let restarted = [status(), CheckChange::Models(robot())];
+        assert_eq!(live.last_notices(), restarted);
+
+        // That work has ended, so another failed load has nothing to say.
+        live.repository.next_load(Some(RepositoryError::Unreadable));
+        assert!(live.coordinator.status(&robot()).is_err());
+        assert!(live.last_notices().is_empty());
+    }
+}
+
+/// Other calls can also stop work. The notice doesn't wait for an action that's running.
+#[test]
+fn a_callers_failed_load_ends_the_work_that_was_shown() {
+    let robot = || id("robot");
+    let status = || CheckChange::Status(robot());
+    for is_lookup in [false, true] {
+        let (runner, started, release) = Paused::new(is_lookup);
+        let live = Live::with(robot_host(), "robot", runner, |_| {});
+        live.coordinator.refresh(&robot()).unwrap();
+        started.recv_timeout(WAIT).unwrap();
+        if is_lookup {
+            assert_eq!(live.notice(), status());
+        }
+        assert_eq!(is_shown(&live), (!is_lookup, is_lookup));
+        live.repository.next_load(Some(RepositoryError::Unreadable));
+        let failed = live.coordinator.status(&robot());
+        assert_eq!(failed.unwrap_err(), CheckFailure::Settings);
+        assert_eq!(live.notice(), status());
+
+        // The action that was running then loads the settings, which restarts the work.
+        drop(release);
+        let restarted = [status(), CheckChange::Models(robot())];
+        assert_eq!(live.last_notices(), restarted);
+        assert_eq!(is_shown(&live), (false, false));
+    }
+}
+
+/// Without a snapshot, nobody needs to know.
+#[test]
+fn a_failed_load_sends_nothing_for_work_that_was_not_shown() {
+    let (runner, started, release) = Paused::new(false);
+    let live = Live::with(robot_host(), "robot", runner, |_| {});
+    live.coordinator.refresh(&id("robot")).unwrap();
+    started.recv_timeout(WAIT).unwrap();
+    live.repository.next_load(Some(RepositoryError::Unreadable));
+    release.send(()).unwrap();
+    assert!(live.last_notices().is_empty());
+}
+
+/// A check can replace a lookup that was shown. A failed load then stops that check, but
+/// the snapshot still shows the lookup.
+#[test]
+fn a_failed_load_ends_shown_work_that_was_replaced() {
+    let (runner, started, release) = Paused::new(true);
+    let live = Live::with(robot_host(), "robot", runner, |_| {});
+    let robot = id("robot");
+    live.coordinator.refresh(&robot).unwrap();
+    started.recv_timeout(WAIT).unwrap();
+    assert_eq!(live.notice(), CheckChange::Status(robot.clone()));
+    assert!(live.models().checking);
+    let ticket = live.coordinator.sign_in(&robot).unwrap();
+    live.repository.next_load(Some(RepositoryError::Unreadable));
+    let exited = live.coordinator.sign_in_exited(ticket, None);
+    assert_eq!(exited, Err(CheckFailure::Settings));
+    assert_eq!(live.notice(), CheckChange::Status(robot.clone()));
+    drop(release);
+    let restarted = [
+        CheckChange::Status(robot.clone()),
+        CheckChange::Models(robot),
+    ];
+    assert_eq!(live.last_notices(), restarted);
+    assert_eq!(is_shown(&live), (false, false));
+}
+
+/// A shown lookup's end is announced once. After that, reusing its result sends nothing.
+#[test]
+fn a_shown_lookup_ends_with_only_one_notice() {
+    let (runner, started, release) = Paused::new(true);
+    let live = Live::with(robot_host(), "robot", runner, |_| {});
+    let robot = id("robot");
+    live.coordinator.before_launch(&robot).unwrap();
+    started.recv_timeout(WAIT).unwrap();
+    assert_eq!(live.notice(), CheckChange::Status(robot.clone()));
+    assert!(live.models().checking);
+    release.send(()).unwrap();
+    assert_eq!(live.notice(), CheckChange::Models(robot.clone()));
+    assert!(live.last_notices().is_empty());
+
+    *live.clock.lock().unwrap() += Duration::from_secs(31);
+    live.coordinator.before_launch(&robot).unwrap();
+    assert_eq!(live.last_notices(), [CheckChange::Status(robot)]);
+}
+
+/// The check's own notice also ends a shown lookup that it cancels.
+#[test]
+fn a_cancelled_lookup_that_was_shown_needs_no_later_notice() {
+    let (runner, started, release) = Paused::new(true);
+    let live = Live::with(robot_host(), "robot", runner.clone(), |_| {});
+    let robot = id("robot");
+    let status = || CheckChange::Status(id("robot"));
+    release.send(()).unwrap();
+    live.coordinator.refresh(&robot).unwrap();
+    live.last_notices();
+    started.recv_timeout(WAIT).unwrap();
+    live.coordinator.refresh(&robot).unwrap();
+    started.recv_timeout(WAIT).unwrap();
+    assert_eq!(live.notice(), status());
+    assert!(live.models().checking);
+
+    runner.is_missing.store(true, Ordering::SeqCst);
+    *live.clock.lock().unwrap() += Duration::from_secs(31);
+    let blocked = live.coordinator.before_launch(&robot).unwrap_err();
+    assert_eq!(blocked, CheckFailure::MissingProgram);
+    release.send(()).unwrap();
+    assert_eq!(live.last_notices(), [status()]);
+
+    // This reuses the first lookup's row.
+    runner.is_missing.store(false, Ordering::SeqCst);
+    live.coordinator.before_launch(&robot).unwrap();
+    assert_eq!(live.last_notices(), [status()]);
+    assert_eq!(live.models().status, ModelsStatus::Listed);
+}
+
+/// So does a failed save.
+#[test]
+fn a_shown_lookup_that_cannot_be_saved_needs_no_later_notice() {
+    let (runner, started, release) = Paused::new(true);
+    let live = Live::with(robot_host(), "robot", runner, |_| {});
+    let robot = id("robot");
+    live.coordinator.refresh(&robot).unwrap();
+    started.recv_timeout(WAIT).unwrap();
+    assert_eq!(live.notice(), CheckChange::Status(robot.clone()));
+    assert!(live.models().checking);
+    live.repository.reject_cache_writes();
+    release.send(()).unwrap();
+    assert_eq!(live.last_notices(), [CheckChange::Models(robot.clone())]);
+    live.repository.next_load(Some(RepositoryError::Unreadable));
+    assert!(live.coordinator.status(&robot).is_err());
+    assert!(live.last_notices().is_empty());
+}
+
+/// A read that started before an instance was turned off doesn't count after it's on again.
+#[test]
+fn a_read_from_before_an_instance_was_off_is_not_kept() {
+    let mut live = Live::new();
+    let robot = id("robot");
+    live.coordinator.refresh(&robot).unwrap();
+    live.coordinator.wait_idle(WAIT).unwrap();
+    let (has_read, was_read) = mpsc::channel();
+    let (release, released) = mpsc::channel::<()>();
+    live.repository.after_cache_read(move || {
+        has_read.send(()).unwrap();
+        let _ = released.recv_timeout(WAIT);
+    });
+    let coordinator = &live.coordinator;
+    let repository = &live.repository;
+    let settings = &mut live.settings;
+    std::thread::scope(|scope| {
+        let older = scope.spawn(|| coordinator.observe().unwrap());
+        was_read.recv_timeout(WAIT).unwrap();
+        // Turning it on again looks up its models, but that read fails.
+        repository.put_models(&robot, None);
+        repository.fail_next_cache_read();
+        for (revision, enabled) in [(2, false), (3, true)] {
+            let edited = settings.instances.get_mut(&robot).unwrap();
+            edited.enabled = enabled;
+            repository.put(revision, serde_json::to_string(&*settings).unwrap());
+            coordinator.settings_changed().unwrap();
+        }
+        coordinator.wait_idle(WAIT).unwrap();
+        release.send(()).unwrap();
+        older.join().unwrap();
+    });
+    live.repository.fail_next_cache_read();
+    assert!(cache_unavailable(&live.models()));
 }
 
 /// A status check whose folder failed, and whose display hook panics.

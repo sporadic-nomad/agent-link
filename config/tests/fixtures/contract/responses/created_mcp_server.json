@@ -903,7 +903,26 @@
     ],
     "mcp_servers": {
       "available": false,
-      "servers": []
+      "servers": [
+        {
+          "id": "mcp_0123456789abcdef",
+          "display_name": "Files",
+          "enabled": true,
+          "transport": {
+            "type": "http",
+            "url": "https://files.example/mcp",
+            "headers": [
+              {
+                "name": "X-Region",
+                "value": {
+                  "kind": "plain",
+                  "value": "eu"
+                }
+              }
+            ]
+          }
+        }
+      ]
     },
     "secret_backend": {
       "kind": "os_keychain",

@@ -59,6 +59,7 @@ struct State {
     reject_cache_writes: bool,
     before_cache_read: Option<Hook>,
     fail_cache_read: bool,
+    after_cache_read: Option<Hook>,
     after_load: Option<Hook>,
     before_cache_write: Option<Hook>,
     deferred: Option<DeferredWrite>,
@@ -140,6 +141,22 @@ impl MemoryRepository {
     /// Makes one more model cache read fail.
     pub fn fail_next_cache_read(&self) {
         self.state().fail_cache_read = true;
+    }
+    /// Runs after one more model cache read has read the row, but before it returns it.
+    pub fn after_cache_read(&self, hook: impl FnOnce() + Send + 'static) {
+        self.state().after_cache_read = Some(Box::new(hook));
+    }
+    /// Replaces or removes a model row without checks, like another engine.
+    pub fn put_models(
+        &self,
+        id: &agent_link_config::InstanceId,
+        row: Option<agent_link_config::StoredModelCache>,
+    ) {
+        let models = &mut self.state().models;
+        match row {
+            Some(row) => models.insert(id.clone(), row),
+            None => models.remove(id),
+        };
     }
     /// Runs after one more load has read the row, but before it returns it.
     pub fn after_load(&self, hook: impl FnOnce() + Send + 'static) {
@@ -307,11 +324,17 @@ impl SettingsRepository for MemoryRepository {
         if let Some(hook) = hook {
             hook();
         }
-        let mut state = self.state();
-        if std::mem::take(&mut state.fail_cache_read) {
-            return Err(RepositoryError::Unavailable);
+        let (row, hook) = {
+            let mut state = self.state();
+            if std::mem::take(&mut state.fail_cache_read) {
+                return Err(RepositoryError::Unavailable);
+            }
+            (state.models.get(id).cloned(), state.after_cache_read.take())
+        };
+        if let Some(hook) = hook {
+            hook();
         }
-        Ok(state.models.get(id).cloned())
+        Ok(row)
     }
     fn save_model_cache(
         &self,

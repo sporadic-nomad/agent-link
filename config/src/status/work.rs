@@ -49,13 +49,14 @@ impl Shared {
             let mut state = self.state();
             state.live().map_err(|_| ObserveError::Stopped)?;
             for (id, slot) in state.slots.iter_mut().filter(|_| is_ready) {
+                slot.shown_check = slot.check.is_some();
                 slot.shown_lookup = slot.models.is_some();
                 let instance = ObservedInstance {
                     status: slot.status.clone(),
                     checking: slot.check.is_some(),
                     looking_up: slot.models.is_some(),
                     model_error: slot.model_error,
-                    models: slot.announced.clone(),
+                    models: slot.row.clone(),
                 };
                 observed.instances.insert(id.clone(), instance);
             }
@@ -68,10 +69,11 @@ impl Shared {
             let Some(current) = status.and_then(|status| status.model_fingerprint.as_ref()) else {
                 continue;
             };
-            match self.store.repository.load_model_cache(id) {
+            match self.read_row(id) {
                 Ok(row) => instance.models = row,
-                // Nothing announces that reads work again. So if this engine's last row
-                // still matches, use it, and don't show an error that could stay.
+                // Nothing announces that reads work again. So if the last row that this
+                // engine read or saved still matches, use it, and don't show an error
+                // that could stay.
                 Err(_) => {
                     let last = instance.models.as_ref();
                     if last.is_none_or(|row| row.fingerprint != *current) {
@@ -82,18 +84,41 @@ impl Shared {
         }
         Ok(observed)
     }
+    /// Also keeps the row. Reads overlap, so each is ordered by when it started. A save is
+    /// ordered by when it finished, because an earlier read may not have seen it.
+    fn read_row(&self, id: &InstanceId) -> Result<Option<StoredModelCache>, RepositoryError> {
+        let order = self.state().next();
+        let row = self.store.repository.load_model_cache(id)?;
+        if let Some(slot) = self.state().slots.get_mut(id) {
+            slot.keep_row(order, row.as_ref());
+        }
+        Ok(row)
+    }
     pub(super) fn worker(&self) {
         loop {
-            let job = {
+            let next = {
                 let mut state = self.state();
                 loop {
                     if state.stopped {
                         return;
                     }
+                    if let Some(id) = state.suspended_shown.pop_first() {
+                        state.running += 1;
+                        break Err(id);
+                    }
                     if let Some(job) = state.take() {
-                        break job;
+                        break Ok(job);
                     }
                     state = self.changed.wait(state).unwrap();
+                }
+            };
+            let job = match next {
+                Ok(job) => job,
+                Err(id) => {
+                    self.announce(CheckChange::Status(id));
+                    self.state().running -= 1;
+                    self.changed.notify_all();
+                    continue;
                 }
             };
             // A host-supplied profile, runner or notification must not strand waiters.
@@ -104,6 +129,7 @@ impl Shared {
                     let change = match job.kind {
                         Kind::Status => {
                             let intent = slot.check.take().unwrap().intent;
+                            slot.announce_status();
                             slot.defer_lookup(intent);
                             slot.status = Some(CheckedStatus {
                                 checked_at: Instant::now(),
@@ -116,6 +142,7 @@ impl Shared {
                         }
                         Kind::Models => {
                             slot.models = None;
+                            slot.shown_lookup = false;
                             slot.owed_readable_key = None;
                             slot.model_error = Some(CheckFailure::Worker);
                             CheckChange::Models(job.id.clone())
@@ -324,6 +351,7 @@ impl Shared {
                     state.cancel_models(&job.id);
                 }
             }
+            state.slots.get_mut(&job.id).unwrap().announce_status();
             self.changed.notify_all();
         }
         self.announce(CheckChange::Status(job.id.clone()));
@@ -346,7 +374,7 @@ impl Shared {
                 state.revision.unwrap(),
             )
         };
-        let previous = match self.store.repository.load_model_cache(&job.id) {
+        let previous = match self.read_row(&job.id) {
             Ok(row) => row,
             Err(_) => {
                 self.cache_error(job);
@@ -454,13 +482,16 @@ impl Shared {
             ) {
                 Ok(CommitOutcome::Saved) => {
                     let mut state = self.state();
-                    break Self::complete_row(state.slots.get_mut(&job.id).unwrap(), row, true);
+                    let order = state.next();
+                    let slot = state.slots.get_mut(&job.id).unwrap();
+                    slot.keep_row(order, Some(row));
+                    break Self::complete_row(slot, row, true);
                 }
                 Ok(CommitOutcome::Conflict) => {
                     if self.sync_under_gate().is_err() || !self.state().current(job) {
                         return;
                     }
-                    match self.store.repository.load_model_cache(&job.id) {
+                    match self.read_row(&job.id) {
                         // An unchanged observation gives a retry nothing to compare against.
                         Ok(observed) if observed == previous => break self.fail_cache(job),
                         Ok(Some(winner)) if winner.fingerprint == row.fingerprint => {
@@ -518,6 +549,7 @@ impl Shared {
         }
         let slot = state.slots.get_mut(&job.id).unwrap();
         slot.models = None;
+        slot.shown_lookup = false;
         slot.retried_program = false;
         slot.owed_readable_key = None;
         slot.model_error = Some(CheckFailure::Cache);

@@ -8,6 +8,7 @@ use super::AgentSettingsSnapshot;
 use crate::check::{InvalidSettings, SettingsPlace};
 use crate::id::{InstanceId, McpServerId};
 use crate::mutation::MutationError;
+use crate::store::LoadError;
 
 /// The response to a saved change. In JSON, all but the first field are there only if they
 /// have a value. `Debug` hides the folders' paths.
@@ -99,8 +100,8 @@ pub enum ErrorCode {
     RateLimited,
     /// The chosen secret store isn't available.
     SecretStoreUnavailable,
-    /// The app failed before anything was saved, such as its storage. **Never use this if
-    /// a change was saved, or could have been.** That includes when only building the
+    /// The app failed, such as its storage, and the change wasn't saved. **Never use this
+    /// if a change was saved, or could have been.** That includes when only building the
     /// response failed.
     Internal,
 }
@@ -116,7 +117,10 @@ impl AgentSettingsError {
         }
     }
 
-    /// The error for a failed change. **If a change's error has a code, nothing was saved.**
+    /// The error for a failed change. **If a change's error has a code, the change wasn't
+    /// saved.** Loading the settings may still have saved their first or upgraded document,
+    /// and a failed new account can leave its folder.
+    ///
     /// `None` is only for [`UnknownResult`](MutationError::UnknownResult). Return the host's
     /// generic server error then, without a code. A UI must treat any error without one as
     /// an unknown result, so it reloads before it saves anything else.
@@ -139,7 +143,14 @@ impl AgentSettingsError {
             E::RandomUnavailable | E::Load(_) | E::Repository(_) => (Code::Internal, None),
             E::UnknownResult => return None,
         };
-        let mut shown = Self::new(code, error.to_string());
+        let message = match error {
+            // Its own message is about the first or upgraded document, not this change.
+            E::Load(LoadError::UnknownResult) => {
+                "the settings couldn't be loaded, so this change wasn't saved".to_owned()
+            }
+            error => error.to_string(),
+        };
+        let mut shown = Self::new(code, message);
         shown.field = place.and_then(|place| match place {
             SettingsPlace::Instance { field, .. } | SettingsPlace::McpServer { field, .. } => {
                 Some((*field).to_owned())
