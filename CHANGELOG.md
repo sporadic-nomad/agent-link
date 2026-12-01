@@ -8,6 +8,16 @@ format. Versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### Added
 
+- `agent-link-config::SnapshotPublisher` builds the JSON snapshot that a settings UI shows,
+  and gives it a version that changes only when its content does. The new
+  `StatusCoordinator::observe` reads the settings and their checks at the same revision.
+  Snapshots never have a secret's value, and locked ones have no settings.
+  `MutationResponse`, `AgentSettingsError` and `RefreshRequest` complete the contract. Its
+  JSON examples cover every variant. `CheckedStatus::folder_problem` says why an
+  account's folder is blocked, including when it's shared. Changes to MCP servers have
+  their final form, but fail with `McpUnavailable` for now.
+  [Settings snapshots](docs/workspace-crates.md#settings-snapshots)
+
 - `agent-link-config::StatusCoordinator` shares three synchronous workers between status
   checks and model lookups, refreshes launch-blocking evidence and fences results across
   settings changes and sign-in exits. Manual and sign-in requests survive replacement

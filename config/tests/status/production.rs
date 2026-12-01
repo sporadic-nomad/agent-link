@@ -263,6 +263,54 @@ esac
     assert_eq!(&p.calls()[count..], ["--version", "status"]);
 }
 
+/// `MissingFolder` covers every folder problem, so a snapshot also needs the reason.
+#[test]
+fn a_blocked_account_keeps_the_reason_its_folder_failed() {
+    let mut p = Programs::new();
+    let extra = id("robot_0123456789abcdef");
+    let path = p.root.path().to_owned();
+    let folder = path.join("account");
+    fs::create_dir(&folder).unwrap();
+    p.program(
+        "robot",
+        "#!/bin/sh\necho \"$1\" >> \"$CALLS\"\necho \"robot 2.0.0\"\n",
+    );
+    let mut it = p.settings.instances[&id("robot")].clone();
+    it.config_dir = Some(folder.to_str().unwrap().into());
+    p.settings.instances.insert(extra.clone(), it);
+    p.save(1);
+    let problem = |p: &Programs| {
+        let status = p.refresh(&extra);
+        let is_blocked = status.launch_block == Some(CheckFailure::MissingFolder);
+        assert_eq!(is_blocked, status.folder_problem.is_some());
+        status.folder_problem
+    };
+    assert_eq!(problem(&p), None);
+    let count = p.calls().len();
+
+    symlink(&folder, path.join(".robot")).unwrap();
+    assert_eq!(problem(&p), Some(FolderProblem::Shared));
+    // Sharing never blocks the main account.
+    let main = p.refresh(&id("robot"));
+    assert_eq!((main.launch_block, main.folder_problem), (None, None));
+    let main_calls = p.calls().len();
+    fs::remove_file(path.join(".robot")).unwrap();
+
+    fs::rename(&folder, path.join("elsewhere")).unwrap();
+    assert_eq!(problem(&p), Some(FolderProblem::Missing));
+    symlink(path.join("elsewhere"), &folder).unwrap();
+    assert_eq!(problem(&p), Some(FolderProblem::Link));
+    fs::remove_file(&folder).unwrap();
+    fs::write(&folder, "").unwrap();
+    assert_eq!(problem(&p), Some(FolderProblem::NotFolder));
+    assert!(main_calls > count);
+    assert_eq!(p.calls().len(), main_calls);
+
+    fs::remove_file(&folder).unwrap();
+    fs::rename(path.join("elsewhere"), &folder).unwrap();
+    assert_eq!(problem(&p), None);
+}
+
 #[test]
 fn a_revision_change_between_version_and_login_stops_the_second_command() {
     let mut p = Programs::new();

@@ -1,0 +1,912 @@
+{
+  "version": {
+    "epoch": "00112233445566778899aabbccddeeff",
+    "seq": 1
+  },
+  "revision": 3,
+  "lock": null,
+  "roles": [
+    {
+      "id": "writer",
+      "label": "Writer",
+      "description": "Writes drafts",
+      "default": {
+        "type": "instance",
+        "instance_id": "claude"
+      },
+      "assigned_instance_id": null,
+      "default_instance_id": "claude",
+      "instance_id": "claude",
+      "can_run_app_sessions": true,
+      "problem": null
+    },
+    {
+      "id": "reviewer",
+      "label": "Reviewer",
+      "description": "",
+      "default": {
+        "type": "follow_role",
+        "role_id": "writer"
+      },
+      "assigned_instance_id": null,
+      "default_instance_id": "claude",
+      "instance_id": "claude",
+      "can_run_app_sessions": true,
+      "problem": null
+    }
+  ],
+  "drivers": [
+    {
+      "id": "claude",
+      "display_name": "Claude",
+      "homepage": "https://claude.com/product/claude-code",
+      "launchers": [
+        "claude"
+      ],
+      "config_dir_env": "CLAUDE_CONFIG_DIR",
+      "transports": {
+        "app_session": {
+          "model": true,
+          "efforts": [
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max"
+          ],
+          "extra_args": true,
+          "mcp": false
+        },
+        "terminal": {
+          "model": true,
+          "efforts": [
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max"
+          ],
+          "extra_args": true,
+          "mcp": false
+        }
+      },
+      "sign_in": "command",
+      "new_accounts": {
+        "status": "blocked",
+        "reason": "no_evidence",
+        "message": "this agent's accounts haven't been shown to stay separate on this platform"
+      },
+      "untested": false,
+      "fields": [
+        {
+          "key": "auto_compact_window",
+          "label": "Auto-compact after",
+          "description": "Compact after 100,000 to 1,000,000 tokens. Leave blank to use Claude's default.",
+          "control": {
+            "type": "text",
+            "format": {
+              "type": "integer",
+              "min": 100000,
+              "max": 1000000
+            },
+            "placeholder": "e.g. 300000"
+          },
+          "target": {
+            "type": "argument",
+            "option": "--autocompact"
+          },
+          "default": null,
+          "visible_when": null,
+          "secret": false,
+          "routing": false,
+          "reserved_env": [
+            "CLAUDE_CODE_AUTO_COMPACT_WINDOW"
+          ],
+          "transports": [
+            "app_session",
+            "terminal"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "opencode",
+      "display_name": "OpenCode",
+      "homepage": "https://opencode.ai",
+      "launchers": [
+        "opencode"
+      ],
+      "config_dir_env": "OPENCODE_CONFIG_DIR",
+      "transports": {
+        "app_session": {
+          "model": false,
+          "efforts": [],
+          "extra_args": true,
+          "mcp": false
+        },
+        "terminal": {
+          "model": false,
+          "efforts": [],
+          "extra_args": true,
+          "mcp": false
+        }
+      },
+      "sign_in": "command",
+      "new_accounts": {
+        "status": "blocked",
+        "reason": "no_evidence",
+        "message": "this agent's accounts haven't been shown to stay separate on this platform"
+      },
+      "untested": false,
+      "fields": []
+    },
+    {
+      "id": "pi",
+      "display_name": "Pi",
+      "homepage": "https://pi.dev",
+      "launchers": [
+        "pi"
+      ],
+      "config_dir_env": "PI_CODING_AGENT_DIR",
+      "transports": {
+        "app_session": {
+          "model": true,
+          "efforts": [
+            "off",
+            "minimal",
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max"
+          ],
+          "extra_args": true,
+          "mcp": false
+        },
+        "terminal": {
+          "model": true,
+          "efforts": [
+            "off",
+            "minimal",
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max"
+          ],
+          "extra_args": true,
+          "mcp": false
+        }
+      },
+      "sign_in": "needs_provider",
+      "new_accounts": {
+        "status": "blocked",
+        "reason": "no_evidence",
+        "message": "this agent's accounts haven't been shown to stay separate on this platform"
+      },
+      "untested": false,
+      "fields": []
+    },
+    {
+      "id": "codex",
+      "display_name": "Codex",
+      "homepage": "https://developers.openai.com/codex",
+      "launchers": [
+        "codex"
+      ],
+      "config_dir_env": "CODEX_HOME",
+      "transports": {
+        "app_session": {
+          "model": true,
+          "efforts": [
+            "none",
+            "minimal",
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max",
+            "ultra",
+            "persistent"
+          ],
+          "extra_args": true,
+          "mcp": false
+        },
+        "terminal": {
+          "model": true,
+          "efforts": [
+            "none",
+            "minimal",
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max",
+            "ultra",
+            "persistent"
+          ],
+          "extra_args": true,
+          "mcp": false
+        }
+      },
+      "sign_in": "command",
+      "new_accounts": {
+        "status": "blocked",
+        "reason": "no_evidence",
+        "message": "this agent's accounts haven't been shown to stay separate on this platform"
+      },
+      "untested": false,
+      "fields": []
+    },
+    {
+      "id": "cursor",
+      "display_name": "Cursor",
+      "homepage": "https://cursor.com/cli",
+      "launchers": [
+        "cursor-agent",
+        "agent"
+      ],
+      "config_dir_env": "CURSOR_CONFIG_DIR",
+      "transports": {
+        "terminal": {
+          "model": false,
+          "efforts": [],
+          "extra_args": true,
+          "mcp": false
+        }
+      },
+      "sign_in": "command",
+      "new_accounts": {
+        "status": "blocked",
+        "reason": "no_evidence",
+        "message": "this agent's accounts haven't been shown to stay separate on this platform"
+      },
+      "untested": true,
+      "fields": [
+        {
+          "key": "api_key",
+          "label": "API key",
+          "description": "Leave blank to use Cursor's own sign-in.",
+          "control": {
+            "type": "password"
+          },
+          "target": {
+            "type": "environment",
+            "name": "CURSOR_API_KEY"
+          },
+          "default": null,
+          "visible_when": null,
+          "secret": true,
+          "routing": false,
+          "reserved_env": [],
+          "transports": [
+            "terminal"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "antigravity",
+      "display_name": "Antigravity",
+      "homepage": "https://antigravity.google/product/antigravity-cli",
+      "launchers": [
+        "agy"
+      ],
+      "config_dir_env": null,
+      "transports": {
+        "app_session": {
+          "model": false,
+          "efforts": [],
+          "extra_args": true,
+          "mcp": false
+        },
+        "terminal": {
+          "model": false,
+          "efforts": [],
+          "extra_args": true,
+          "mcp": false
+        }
+      },
+      "sign_in": "command",
+      "new_accounts": {
+        "status": "blocked",
+        "reason": "no_evidence",
+        "message": "this agent's accounts haven't been shown to stay separate on this platform"
+      },
+      "untested": false,
+      "fields": []
+    },
+    {
+      "id": "robot",
+      "display_name": "robot",
+      "homepage": null,
+      "launchers": [
+        "robot"
+      ],
+      "config_dir_env": "ROBOT_HOME",
+      "transports": {
+        "app_session": {
+          "model": true,
+          "efforts": [
+            "brisk",
+            "deep"
+          ],
+          "extra_args": true,
+          "mcp": false
+        },
+        "terminal": {
+          "model": true,
+          "efforts": [
+            "brisk",
+            "deep"
+          ],
+          "extra_args": true,
+          "mcp": false
+        }
+      },
+      "sign_in": "none",
+      "new_accounts": {
+        "status": "unknown"
+      },
+      "untested": true,
+      "fields": [
+        {
+          "key": "note",
+          "label": "Note",
+          "description": null,
+          "control": {
+            "type": "text",
+            "format": {
+              "type": "any"
+            },
+            "placeholder": null
+          },
+          "target": {
+            "type": "environment",
+            "name": "ROBOT_NOTE"
+          },
+          "default": null,
+          "visible_when": null,
+          "secret": false,
+          "routing": false,
+          "reserved_env": [],
+          "transports": [
+            "app_session",
+            "terminal"
+          ]
+        },
+        {
+          "key": "limit",
+          "label": "Limit",
+          "description": "From 1 to 9",
+          "control": {
+            "type": "text",
+            "format": {
+              "type": "integer",
+              "min": 1,
+              "max": 9
+            },
+            "placeholder": "e.g. 5"
+          },
+          "target": {
+            "type": "argument",
+            "option": "--limit"
+          },
+          "default": null,
+          "visible_when": null,
+          "secret": false,
+          "routing": false,
+          "reserved_env": [
+            "ROBOT_LIMIT"
+          ],
+          "transports": [
+            "app_session",
+            "terminal"
+          ]
+        },
+        {
+          "key": "token",
+          "label": "Token",
+          "description": null,
+          "control": {
+            "type": "password"
+          },
+          "target": {
+            "type": "environment",
+            "name": "ROBOT_TOKEN"
+          },
+          "default": null,
+          "visible_when": null,
+          "secret": true,
+          "routing": false,
+          "reserved_env": [],
+          "transports": [
+            "app_session",
+            "terminal"
+          ]
+        },
+        {
+          "key": "region",
+          "label": "Region",
+          "description": null,
+          "control": {
+            "type": "select",
+            "options": [
+              {
+                "value": "eu",
+                "label": "Europe"
+              },
+              {
+                "value": "us",
+                "label": "United States"
+              }
+            ]
+          },
+          "target": {
+            "type": "argument",
+            "option": "--region"
+          },
+          "default": "eu",
+          "visible_when": {
+            "field": "fast",
+            "values": [
+              true
+            ]
+          },
+          "secret": false,
+          "routing": true,
+          "reserved_env": [],
+          "transports": [
+            "app_session",
+            "terminal"
+          ]
+        },
+        {
+          "key": "fast",
+          "label": "Fast",
+          "description": null,
+          "control": {
+            "type": "switch"
+          },
+          "target": {
+            "type": "argument",
+            "option": "--fast"
+          },
+          "default": false,
+          "visible_when": null,
+          "secret": false,
+          "routing": false,
+          "reserved_env": [],
+          "transports": [
+            "app_session",
+            "terminal"
+          ]
+        }
+      ]
+    }
+  ],
+  "instances": [
+    {
+      "id": "antigravity",
+      "driver_id": "antigravity",
+      "label": "Antigravity",
+      "display_name": null,
+      "accent_color": null,
+      "enabled": true,
+      "customized": false,
+      "program": null,
+      "config_dir": null,
+      "model": null,
+      "model_options": {},
+      "custom_models": [],
+      "extra_args": null,
+      "inherit_credentials": null,
+      "inherits_credentials": true,
+      "environment": [],
+      "driver_fields": {},
+      "disabled_mcp_servers": [],
+      "state": "checking",
+      "checking": false,
+      "installed": null,
+      "signed_in": null,
+      "sign_in_method": null,
+      "cli_version": null,
+      "executable": null,
+      "account": null,
+      "driver_problems": [],
+      "errors": [],
+      "previews": {
+        "app_session": {
+          "status": "ready",
+          "program": "agy",
+          "args": [
+            "acp",
+            "--dangerously-skip-permissions"
+          ],
+          "env_keys": [
+            "AGY_CLI_DISABLE_AUTO_UPDATE"
+          ],
+          "chips": []
+        },
+        "terminal": {
+          "status": "ready",
+          "program": "agy",
+          "args": [
+            "--dangerously-skip-permissions"
+          ],
+          "env_keys": [
+            "AGY_CLI_DISABLE_AUTO_UPDATE"
+          ],
+          "chips": []
+        }
+      },
+      "models": {
+        "status": "unknown",
+        "checking": false,
+        "models": [],
+        "error": null
+      }
+    },
+    {
+      "id": "claude",
+      "driver_id": "claude",
+      "label": "Claude",
+      "display_name": null,
+      "accent_color": null,
+      "enabled": true,
+      "customized": false,
+      "program": null,
+      "config_dir": null,
+      "model": null,
+      "model_options": {},
+      "custom_models": [],
+      "extra_args": null,
+      "inherit_credentials": null,
+      "inherits_credentials": true,
+      "environment": [],
+      "driver_fields": {},
+      "disabled_mcp_servers": [],
+      "state": "checking",
+      "checking": false,
+      "installed": null,
+      "signed_in": null,
+      "sign_in_method": null,
+      "cli_version": null,
+      "executable": null,
+      "account": null,
+      "driver_problems": [],
+      "errors": [],
+      "previews": {
+        "app_session": {
+          "status": "ready",
+          "program": "claude",
+          "args": [
+            "--print",
+            "--input-format",
+            "stream-json",
+            "--output-format",
+            "stream-json",
+            "--verbose",
+            "--include-partial-messages",
+            "--replay-user-messages",
+            "--permission-mode",
+            "bypassPermissions"
+          ],
+          "env_keys": [],
+          "chips": []
+        },
+        "terminal": {
+          "status": "ready",
+          "program": "claude",
+          "args": [
+            "--permission-mode",
+            "bypassPermissions"
+          ],
+          "env_keys": [],
+          "chips": []
+        }
+      },
+      "models": {
+        "status": "unknown",
+        "checking": false,
+        "models": [],
+        "error": null
+      }
+    },
+    {
+      "id": "codex",
+      "driver_id": "codex",
+      "label": "Codex",
+      "display_name": null,
+      "accent_color": null,
+      "enabled": true,
+      "customized": false,
+      "program": null,
+      "config_dir": null,
+      "model": null,
+      "model_options": {},
+      "custom_models": [],
+      "extra_args": null,
+      "inherit_credentials": null,
+      "inherits_credentials": true,
+      "environment": [],
+      "driver_fields": {},
+      "disabled_mcp_servers": [],
+      "state": "checking",
+      "checking": false,
+      "installed": null,
+      "signed_in": null,
+      "sign_in_method": null,
+      "cli_version": null,
+      "executable": null,
+      "account": null,
+      "driver_problems": [],
+      "errors": [],
+      "previews": {
+        "app_session": {
+          "status": "ready",
+          "program": "codex",
+          "args": [
+            "app-server",
+            "-c",
+            "approval_policy=\"never\"",
+            "-c",
+            "sandbox_mode=\"danger-full-access\""
+          ],
+          "env_keys": [],
+          "chips": []
+        },
+        "terminal": {
+          "status": "ready",
+          "program": "codex",
+          "args": [
+            "--dangerously-bypass-approvals-and-sandbox",
+            "-c",
+            "check_for_update_on_startup=false"
+          ],
+          "env_keys": [],
+          "chips": []
+        }
+      },
+      "models": {
+        "status": "unknown",
+        "checking": false,
+        "models": [],
+        "error": null
+      }
+    },
+    {
+      "id": "cursor",
+      "driver_id": "cursor",
+      "label": "Cursor",
+      "display_name": null,
+      "accent_color": null,
+      "enabled": true,
+      "customized": false,
+      "program": null,
+      "config_dir": null,
+      "model": null,
+      "model_options": {},
+      "custom_models": [],
+      "extra_args": null,
+      "inherit_credentials": null,
+      "inherits_credentials": true,
+      "environment": [],
+      "driver_fields": {
+        "api_key": {
+          "kind": "secret",
+          "has_value": false
+        }
+      },
+      "disabled_mcp_servers": [],
+      "state": "checking",
+      "checking": false,
+      "installed": null,
+      "signed_in": null,
+      "sign_in_method": null,
+      "cli_version": null,
+      "executable": null,
+      "account": null,
+      "driver_problems": [],
+      "errors": [],
+      "previews": {
+        "terminal": {
+          "status": "ready",
+          "program": "cursor-agent",
+          "args": [
+            "--force"
+          ],
+          "env_keys": [],
+          "chips": []
+        }
+      },
+      "models": {
+        "status": "unknown",
+        "checking": false,
+        "models": [],
+        "error": null
+      }
+    },
+    {
+      "id": "opencode",
+      "driver_id": "opencode",
+      "label": "OpenCode",
+      "display_name": null,
+      "accent_color": null,
+      "enabled": true,
+      "customized": false,
+      "program": null,
+      "config_dir": null,
+      "model": null,
+      "model_options": {},
+      "custom_models": [],
+      "extra_args": null,
+      "inherit_credentials": null,
+      "inherits_credentials": true,
+      "environment": [],
+      "driver_fields": {},
+      "disabled_mcp_servers": [],
+      "state": "checking",
+      "checking": false,
+      "installed": null,
+      "signed_in": null,
+      "sign_in_method": null,
+      "cli_version": null,
+      "executable": null,
+      "account": null,
+      "driver_problems": [],
+      "errors": [],
+      "previews": {
+        "app_session": {
+          "status": "ready",
+          "program": "opencode",
+          "args": [
+            "acp"
+          ],
+          "env_keys": [
+            "OPENCODE_PERMISSION"
+          ],
+          "chips": []
+        },
+        "terminal": {
+          "status": "ready",
+          "program": "opencode",
+          "args": [],
+          "env_keys": [
+            "OPENCODE_PERMISSION"
+          ],
+          "chips": []
+        }
+      },
+      "models": {
+        "status": "unknown",
+        "checking": false,
+        "models": [],
+        "error": null
+      }
+    },
+    {
+      "id": "pi",
+      "driver_id": "pi",
+      "label": "Pi",
+      "display_name": null,
+      "accent_color": null,
+      "enabled": true,
+      "customized": false,
+      "program": null,
+      "config_dir": null,
+      "model": null,
+      "model_options": {},
+      "custom_models": [],
+      "extra_args": null,
+      "inherit_credentials": null,
+      "inherits_credentials": true,
+      "environment": [],
+      "driver_fields": {},
+      "disabled_mcp_servers": [],
+      "state": "checking",
+      "checking": false,
+      "installed": null,
+      "signed_in": null,
+      "sign_in_method": null,
+      "cli_version": null,
+      "executable": null,
+      "account": null,
+      "driver_problems": [],
+      "errors": [],
+      "previews": {
+        "app_session": {
+          "status": "ready",
+          "program": "pi",
+          "args": [
+            "--mode",
+            "rpc"
+          ],
+          "env_keys": [],
+          "chips": []
+        },
+        "terminal": {
+          "status": "ready",
+          "program": "pi",
+          "args": [],
+          "env_keys": [],
+          "chips": []
+        }
+      },
+      "models": {
+        "status": "unknown",
+        "checking": false,
+        "models": [],
+        "error": null
+      }
+    },
+    {
+      "id": "robot",
+      "driver_id": "robot",
+      "label": "robot",
+      "display_name": null,
+      "accent_color": null,
+      "enabled": false,
+      "customized": false,
+      "program": null,
+      "config_dir": null,
+      "model": null,
+      "model_options": {},
+      "custom_models": [],
+      "extra_args": null,
+      "inherit_credentials": null,
+      "inherits_credentials": true,
+      "environment": [],
+      "driver_fields": {
+        "token": {
+          "kind": "secret",
+          "has_value": false
+        }
+      },
+      "disabled_mcp_servers": [],
+      "state": "disabled",
+      "checking": false,
+      "installed": null,
+      "signed_in": null,
+      "sign_in_method": null,
+      "cli_version": null,
+      "executable": null,
+      "account": null,
+      "driver_problems": [],
+      "errors": [],
+      "previews": {
+        "app_session": {
+          "status": "ready",
+          "program": "robot",
+          "args": [
+            "--rpc"
+          ],
+          "env_keys": [],
+          "chips": []
+        },
+        "terminal": {
+          "status": "ready",
+          "program": "robot",
+          "args": [],
+          "env_keys": [],
+          "chips": []
+        }
+      },
+      "models": {
+        "status": "unknown",
+        "checking": false,
+        "models": [],
+        "error": null
+      }
+    }
+  ],
+  "mcp_servers": {
+    "available": false,
+    "servers": []
+  },
+  "secret_backend": {
+    "kind": "os_keychain",
+    "available": true
+  },
+  "checking": false
+}

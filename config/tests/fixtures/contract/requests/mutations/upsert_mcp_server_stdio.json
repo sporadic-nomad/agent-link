@@ -1,0 +1,26 @@
+{
+  "expected_revision": 3,
+  "mutation": {
+    "display_name": "Files",
+    "enabled": true,
+    "server_id": "files",
+    "transport": {
+      "args": [
+        "--read-only"
+      ],
+      "environment": [
+        {
+          "name": "FILES_TOKEN",
+          "previous_name": "OLD_TOKEN",
+          "secret": true,
+          "value": {
+            "op": "keep"
+          }
+        }
+      ],
+      "executable": "/fixture/bin/files",
+      "type": "stdio"
+    },
+    "type": "upsert_mcp_server"
+  }
+}

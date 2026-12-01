@@ -543,6 +543,31 @@ fn forms() -> Vec<(Value, &'static [&'static str])> {
     ]
 }
 
+/// These have their exact form, but aren't available yet (`tests/contract.rs`).
+fn mcp_forms() -> Vec<(Value, &'static [&'static str])> {
+    vec![
+        (
+            json!({
+                "type": "upsert_mcp_server", "server_id": "files", "display_name": "Files",
+                "enabled": true,
+                "transport": { "type": "http", "url": "http://localhost", "headers": [] },
+            }),
+            &[],
+        ),
+        (
+            json!({ "type": "remove_mcp_server", "server_id": "files" }),
+            &[],
+        ),
+        (
+            json!({
+                "type": "set_instance_mcp_enabled", "instance_id": "robot",
+                "server_id": "files", "enabled": true,
+            }),
+            &[],
+        ),
+    ]
+}
+
 /// Whether this is a change's exact form. Errors are always the same.
 #[track_caller]
 fn is_valid(mutation: &Value) -> bool {
@@ -564,7 +589,7 @@ fn is_valid(mutation: &Value) -> bool {
 fn every_change_has_one_exact_form() {
     let forms = forms();
     assert_eq!(forms.len(), 19);
-    for (form, optional) in forms {
+    for (form, optional) in forms.into_iter().chain(mcp_forms()) {
         assert!(is_valid(&form), "{form}");
         for key in form.as_object().unwrap().keys() {
             let mut without = form.clone();
@@ -599,12 +624,6 @@ fn every_change_has_one_exact_form() {
         (
             "SetInstanceEnabled",
             json!({ "instance_id": "a", "enabled": true }),
-        ),
-        // Not until MCP is added.
-        ("remove_mcp_server", json!({ "server_id": "files" })),
-        (
-            "set_instance_mcp_enabled",
-            json!({ "instance_id": "robot", "server_id": "files", "enabled": true }),
         ),
     ] {
         let mut mutation = fields;

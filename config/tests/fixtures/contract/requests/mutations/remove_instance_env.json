@@ -1,0 +1,8 @@
+{
+  "expected_revision": 3,
+  "mutation": {
+    "instance_id": "claude",
+    "name": "EXAMPLE_TOKEN",
+    "type": "remove_instance_env"
+  }
+}

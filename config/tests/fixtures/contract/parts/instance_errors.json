@@ -1,0 +1,60 @@
+[
+  {
+    "code": "settings_invalid",
+    "message": "its settings can't be used",
+    "mcp_server_ids": []
+  },
+  {
+    "code": "secret_unavailable",
+    "message": "the secret store isn't available",
+    "mcp_server_ids": []
+  },
+  {
+    "code": "secret_missing",
+    "message": "the secret is missing",
+    "mcp_server_ids": []
+  },
+  {
+    "code": "secret_wrong_store",
+    "message": "a secret is in plain files, which isn't the store that's in use",
+    "mcp_server_ids": []
+  },
+  {
+    "code": "program_missing",
+    "message": "the program is missing",
+    "mcp_server_ids": []
+  },
+  {
+    "code": "program_cannot_start",
+    "message": "the program cannot start",
+    "mcp_server_ids": []
+  },
+  {
+    "code": "program_lookup_failed",
+    "message": "the program is only in a PATH entry that starts with ~, which isn't expanded",
+    "mcp_server_ids": []
+  },
+  {
+    "code": "version_check_failed",
+    "message": "the program's version check didn't work",
+    "mcp_server_ids": []
+  },
+  {
+    "code": "signed_out",
+    "message": "sign in, or set a key, to use this account",
+    "mcp_server_ids": []
+  },
+  {
+    "code": "check_failed",
+    "message": "the check didn't finish",
+    "mcp_server_ids": []
+  },
+  {
+    "code": "mcp_conflict",
+    "message": "these MCP servers can't be used together with this agent",
+    "mcp_server_ids": [
+      "files",
+      "search"
+    ]
+  }
+]

@@ -151,6 +151,31 @@ Implement both `SettingsRepository` model-cache operations. In one transaction, 
 
 Callbacks receive an instance ID and the kind of completed change. They run outside coordinator locks. Keep callbacks short so workers can accept the next action. Shutdown wakes launch waiters and drops queued work. Running actions discard obsolete completions. No model timer or async runtime is required.
 
+### Settings Snapshots
+
+A settings UI needs only one value, `AgentSettingsSnapshot`. Create one `SnapshotPublisher` for each service, and publish every snapshot with it, including the ones in responses to changes:
+
+```rust,ignore
+let publisher = SnapshotPublisher::new()?;
+let snapshot = publisher.publish(store.host(), || coordinator.observe())?;
+```
+
+- **`version` puts snapshots in order.** `epoch` is random for each publisher, and versions with different epochs can't be compared. `seq` increases only when the rest of the snapshot changes. `revision` is only for `expected_revision` in a change.
+- **The whole read belongs in the callback.** Only one read runs at a time, so an older read can't get a newer `seq`. `observe` reads the settings and checks together, so they always have the same revision. It reads saved model results afterwards, and the snapshot uses one only if it matches the status's fingerprint. It requests no checks, but another engine's change can restart affected ones, as with `settings_changed`. It can block. A callback from the coordinator can publish, because callbacks run outside its locks.
+- **Notifications cover finished work.** A snapshot also says if a check is queued or running, but no notification is sent when one starts. After a refresh, return a new snapshot.
+- **Locked settings** give only `version`, `revision` and the reason in `lock`. Settings that can't be loaded give an `ObserveError` instead.
+- **Secrets are only `{ "kind": "secret", "has_value": ... }`**, without their IDs. Each of the driver's secret fields is listed, even without a value, and one that was saved as a plain value is shown in the same way. Fields that the driver doesn't have are left out, because they could be secrets. **Extra arguments and plain values are there, but only for their editors, so never log a snapshot.**
+- **States:** `unavailable` (unknown driver), `disabled`, `checking` (no result yet), `missing`, `error` (something stops launches), `warning` (it can be used, but something needs attention or isn't known) and `ready`, in that order. A new check keeps the last state, and `checking` says that it's running. `installed` and `signed_in` can be `null`. An agent that can't say if it's signed in isn't a warning, and neither is a failed model lookup.
+- **Extra accounts** have an `account` decision. Until a check finishes, it's `unknown`. If it's `blocked`, its reason is about its version or folder, and can be that its folder is shared. `CheckedStatus::folder_problem` has that reason, because `MissingFolder` covers every folder problem. A host's own `CheckRunner` can return it from `folder_problem`. A driver's `new_accounts` uses only the default program's version. Offer to create an account unless it's `blocked`, and check the version again first.
+- **Roles** show their own choice, what their default leads to, what they use now, whether that can run app sessions, and any problem.
+- **Previews** are for each available transport. They have the program, the app's arguments, variable names and chips, or the reason that a launch can't be built. They never have extra arguments or variables' values. Send a chip's `remove` as the whole change. Disabled instances have previews too.
+- **Models** have a status and a fixed error. The agent's own `default` entry is left out, because it repeats the choice of no model, unless the instance already uses it.
+- **MCP servers** are listed, but `mcp_servers.available` is `false`, so offer no MCP controls yet.
+
+`MutationResponse` has the new snapshot, and `created_instance_id` or `kept_folders` only if they have a value. **Show the kept folders to the user, but never log them.** `AgentSettingsError::from_mutation` gives the code and field for a failed change. It returns `None` if the result isn't known, or if the app's storage or random numbers failed. Return a generic server error then, so that the UI reloads before another save. Read a `RefreshRequest` only with `from_json`. Without `refresh_models`, it doesn't ask for a new model lookup.
+
+`config/tests/fixtures/contract/` has an exact example of each request, response, error and variant. Requests can hold secrets, so they can only be read. All the other examples stay the same when they're read and written again. The platform, versions and separation evidence are fixed. Tests never change these files unless `UPDATE_CONTRACT=1` is set. Change them together with every UI that uses them.
+
 ### Changing Settings
 
 `SettingsStore::mutate` takes a `MutationRequest` and a `MutationContext`. It loads the settings, makes one change to a copy, checks the whole copy, and saves it once. Repository calls and folder checks can block.
@@ -165,8 +190,9 @@ Callbacks receive an instance ID and the kind of completed change. They run outs
 | Models | `set_instance_model { instance_id, value? }`, `set_instance_model_option { instance_id, option, value? }`, `add_custom_model { instance_id, model }` and `remove_custom_model { instance_id, model }` |
 | Variables | `set_instance_env { instance_id, name, new_name?, secret, value }` and `remove_instance_env { instance_id, name }` |
 | Driver fields | `set_instance_driver_field { instance_id, key, value }` and `clear_instance_driver_field { instance_id, key }`. The driver decides whether a field is secret |
+| MCP | **Not available yet.** `upsert_mcp_server { server_id, display_name, enabled, transport }`, `remove_mcp_server { server_id }` and `set_instance_mcp_enabled { instance_id, server_id, enabled }`. They have their final form, but always fail with `McpUnavailable` |
 
-For variables and driver fields, `value` is `{ "op": "keep" }` or `{ "op": "set", "value": ... }`. `keep` needs a saved value. It can make a plain value secret, but never the other way. Keeping or renaming a secret preserves its reference. Each replacement gets a fresh ID. MCP servers can't be changed yet.
+For variables and driver fields, `value` is `{ "op": "keep" }` or `{ "op": "set", "value": ... }`. `keep` needs a saved value. It can make a plain value secret, but never the other way. Keeping or renaming a secret preserves its reference. Each replacement gets a fresh ID. In an MCP server's entries, `previous_name?` is for renaming, so that `keep` can find the saved value.
 
 **The context holds what the host finds out first**, because a change never starts a process or reads the app's environment. `MutationContext::new` takes the home folder and a way to read inherited variables. Add `with_cli_version` for a new account, and `with_model_efforts` for a model or effort. **The version must be the driver's default program's**, because that's what the new account uses. The efforts must come from the changed instance's own model list.
 

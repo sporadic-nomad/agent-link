@@ -114,6 +114,9 @@ pub struct CheckedStatus {
     pub model_fingerprint: Option<String>,
     /// Fresh evidence that prevents ordinary launches. Sign-in itself can fix SignedOut.
     pub launch_block: Option<CheckFailure>,
+    /// For display, what [`MissingFolder`](CheckFailure::MissingFolder) means here. It's
+    /// looked up just after the failed check, so `None` can mean that it isn't known.
+    pub folder_problem: Option<FolderProblem>,
 }
 impl CheckedStatus {
     fn needs_refresh(&self, now: Instant, checks_login: bool) -> bool {
@@ -288,6 +291,14 @@ impl StatusCoordinator {
     pub fn status(&self, id: &InstanceId) -> Result<Option<CheckedStatus>, CheckFailure> {
         self.shared.sync()?;
         Ok(self.shared.state().slot(id)?.status.clone())
+    }
+    /// Read the settings and their current checks together, for
+    /// [`SnapshotPublisher::publish`]. They always belong to the same revision. **This
+    /// requests no checks**, but if it finds another engine's change, affected checks can
+    /// start again, as after [`settings_changed`](Self::settings_changed). Repository calls
+    /// can block.
+    pub fn observe(&self) -> Result<ObservedSettings, ObserveError> {
+        self.shared.observe()
     }
     /// Whether a current status request is queued or running. Reading this flag starts no work.
     pub fn checking(&self, id: &InstanceId) -> bool {

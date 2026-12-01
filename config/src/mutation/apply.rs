@@ -192,6 +192,9 @@ impl<'a> Change<'a> {
                 }
                 instance.driver_fields.remove(&key);
             }
+            M::UpsertMcpServer { .. }
+            | M::RemoveMcpServer { .. }
+            | M::SetInstanceMcpEnabled { .. } => return Err(MutationError::McpUnavailable),
         }
         Ok(())
     }

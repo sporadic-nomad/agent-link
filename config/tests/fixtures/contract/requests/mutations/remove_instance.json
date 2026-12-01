@@ -1,0 +1,7 @@
+{
+  "expected_revision": 3,
+  "mutation": {
+    "instance_id": "robot_0123456789abcdef",
+    "type": "remove_instance"
+  }
+}

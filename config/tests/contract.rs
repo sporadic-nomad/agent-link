@@ -1,0 +1,419 @@
+//! The JSON that a host shares with a settings UI. `contract/examples.rs` builds every
+//! example, and `fixtures/contract/` has the exact text. Only `UPDATE_CONTRACT=1` changes
+//! those files. Expected values in this file come from the contract, not from the files.
+
+mod common;
+
+#[path = "contract/coverage.rs"]
+mod coverage;
+#[path = "contract/examples.rs"]
+mod examples;
+#[path = "contract/live.rs"]
+mod live;
+#[path = "contract/rows.rs"]
+mod rows;
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use agent_link_config::*;
+use examples::{Example, Kind, examples};
+use serde_json::{Value, json};
+
+fn folder() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/contract")
+}
+
+/// Every JSON file, as a path with `/` from the fixture folder.
+fn files() -> BTreeSet<String> {
+    fn visit(folder: &Path, prefix: &str, found: &mut BTreeSet<String>) {
+        for entry in fs::read_dir(folder).unwrap().map(Result::unwrap) {
+            let name = format!("{prefix}{}", entry.file_name().to_str().unwrap());
+            if entry.file_type().unwrap().is_dir() {
+                visit(&entry.path(), &format!("{name}/"), found);
+            } else {
+                found.insert(name);
+            }
+        }
+    }
+    let mut found = BTreeSet::new();
+    visit(&folder(), "", &mut found);
+    found
+}
+
+#[test]
+fn every_example_matches_its_file() {
+    let examples = examples();
+    let update = std::env::var_os("UPDATE_CONTRACT").is_some_and(|value| value == "1");
+    for (name, example) in &examples {
+        let path = folder().join(name);
+        if update {
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(&path, &example.text).unwrap();
+        }
+        let saved = fs::read_to_string(&path)
+            .unwrap_or_else(|error| panic!("{name}: {error}. Update with UPDATE_CONTRACT=1"));
+        assert!(saved == example.text, "{name} differs from its example");
+    }
+    let expected: BTreeSet<_> = examples.into_keys().collect();
+    assert_eq!(files(), expected, "there's a file without an example");
+}
+
+/// Reading with the real type and writing again must give the same text. Requests can hold
+/// secrets, so they're only read.
+#[test]
+fn every_file_is_read_and_all_but_requests_are_written_unchanged() {
+    for (name, Example { kind, text }) in examples() {
+        let saved = fs::read_to_string(folder().join(&name)).unwrap();
+        assert_eq!(saved, text, "{name}");
+        let json: Value = serde_json::from_str(&saved).unwrap();
+        match kind {
+            Kind::Mutation(kind) => {
+                let request = MutationRequest::from_json(json.clone()).unwrap();
+                assert_eq!(request.mutation.kind(), kind, "{name}");
+                assert_eq!(json["mutation"]["type"], kind, "{name}");
+                assert_eq!(coverage::mutation_kind(&request.mutation), kind, "{name}");
+            }
+            Kind::Refresh => drop(RefreshRequest::from_json(json).unwrap()),
+            Kind::Snapshot => same::<AgentSettingsSnapshot>(&name, &saved),
+            Kind::Response => same::<MutationResponse>(&name, &saved),
+            Kind::Error => same::<AgentSettingsError>(&name, &saved),
+            Kind::Accounts => same::<Vec<AccountSnapshot>>(&name, &saved),
+            Kind::Instances => same::<Vec<InstanceSnapshot>>(&name, &saved),
+            Kind::Roles => same::<Vec<RoleSnapshot>>(&name, &saved),
+            Kind::Models => same::<Vec<ModelsSnapshot>>(&name, &saved),
+            Kind::InstanceErrors => same::<Vec<InstanceErrorSnapshot>>(&name, &saved),
+            Kind::Previews => same::<Vec<PreviewSnapshot>>(&name, &saved),
+        }
+    }
+}
+
+#[track_caller]
+fn same<T: serde::Serialize + serde::de::DeserializeOwned>(name: &str, text: &str) {
+    let value: T = serde_json::from_str(text).unwrap_or_else(|error| panic!("{name}: {error}"));
+    assert_eq!(examples::write(&value), text, "{name}");
+}
+
+#[test]
+fn responses_refuse_unknown_and_missing_fields() {
+    let locked = r#"{"version":{"epoch":"e","seq":1},"revision":1,"lock":"invalid"}"#;
+    assert!(serde_json::from_str::<AgentSettingsSnapshot>(locked).is_ok());
+    for bad in [
+        locked.replace("\"revision\":1,", ""),
+        locked.replace("\"lock\":\"invalid\"", "\"lock\":null"),
+        locked.replace("\"revision\":1,", "\"revision\":1,\"schema_version\":2,"),
+    ] {
+        assert!(
+            serde_json::from_str::<AgentSettingsSnapshot>(&bad).is_err(),
+            "{bad}"
+        );
+    }
+}
+
+#[test]
+fn a_locked_snapshot_has_no_settings() {
+    for (reason, name) in [
+        (LockReason::InvalidJson, "invalid_json"),
+        (LockReason::Invalid, "invalid"),
+        (LockReason::NewerSchema, "newer_schema"),
+    ] {
+        let observed = ObservedSettings::new(
+            LoadedSettings::Locked(LockedSettings {
+                schema_version: Some(9),
+                revision: 12,
+                reason,
+            }),
+            true,
+        );
+        let snapshot = examples::snapshot(&examples::builtin_host(), observed);
+        assert_eq!(
+            serde_json::to_value(snapshot).unwrap(),
+            json!({
+                "version": { "epoch": examples::EPOCH, "seq": 1 },
+                "revision": 12,
+                "lock": name,
+            })
+        );
+    }
+}
+
+#[test]
+fn a_normal_snapshot_has_every_agreed_field_and_driver() {
+    let text = &examples()["snapshots/healthy.json"].text;
+    let json: Value = serde_json::from_str(text).unwrap();
+    let keys: Vec<_> = json.as_object().unwrap().keys().cloned().collect();
+    assert_eq!(
+        BTreeSet::from_iter(keys.iter().map(String::as_str)),
+        BTreeSet::from([
+            "version",
+            "revision",
+            "lock",
+            "roles",
+            "drivers",
+            "instances",
+            "mcp_servers",
+            "secret_backend",
+            "checking",
+        ])
+    );
+    assert!(json["lock"].is_null());
+    assert_eq!(
+        json["secret_backend"],
+        json!({ "kind": "os_keychain", "available": true })
+    );
+    let ids = |field: &str| -> BTreeSet<String> {
+        let items = json[field].as_array().unwrap().iter();
+        items
+            .map(|item| item["id"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    let builtin: BTreeSet<_> = ["claude", "codex", "opencode", "cursor", "pi", "antigravity"]
+        .map(String::from)
+        .into();
+    assert_eq!(ids("drivers"), builtin);
+    assert!(ids("instances").is_superset(&builtin));
+    // Kept and shown, but nothing can change them yet.
+    assert_eq!(json["mcp_servers"]["available"], false);
+    assert_eq!(json["mcp_servers"]["servers"].as_array().unwrap().len(), 2);
+    for driver in json["drivers"].as_array().unwrap() {
+        for support in driver["transports"].as_object().unwrap().values() {
+            assert_eq!(support["mcp"], false);
+        }
+    }
+}
+
+// Requests
+
+#[test]
+fn mcp_changes_are_read_but_never_made() {
+    use common::repository::MemoryRepository;
+
+    let host = examples::builtin_host();
+    let settings = AgentSettings::new(host.drivers());
+    let text = serde_json::to_string(&settings).unwrap();
+    let repository = MemoryRepository::with_row(3, text.clone());
+    let store = SettingsStore::new(host, repository.clone());
+    let context = MutationContext::new(store.host().drivers(), None, |_| None);
+    let mut tried = 0;
+    for (name, example) in examples() {
+        let Kind::Mutation(kind) = example.kind else {
+            continue;
+        };
+        if !kind.contains("mcp") {
+            continue;
+        }
+        tried += 1;
+        let json = serde_json::from_str(&example.text).unwrap();
+        let request = MutationRequest::from_json(json).unwrap();
+        let error = store.mutate(request, &context).unwrap_err();
+        assert_eq!(error, MutationError::McpUnavailable, "{name}");
+    }
+    assert!(tried >= 4);
+    assert_eq!(repository.row(), Some((3, text)));
+    assert!(repository.journal_rows().is_empty());
+}
+
+#[test]
+fn mcp_values_have_one_exact_form_and_stay_private() {
+    let request = |entry: Value| {
+        MutationRequest::from_json(json!({
+            "expected_revision": 1,
+            "mutation": {
+                "type": "upsert_mcp_server", "server_id": "files",
+                "display_name": "private-value", "enabled": true,
+                "transport": {
+                    "type": "stdio", "executable": "/private-value", "args": ["private-value"],
+                    "environment": [entry],
+                },
+            },
+        }))
+    };
+    let good = json!({
+        "name": "KEY", "previous_name": "OLD", "secret": true,
+        "value": { "op": "set", "value": "private-value" },
+    });
+    let read = request(good.clone()).unwrap();
+    let SettingsMutation::UpsertMcpServer { transport, .. } = &read.mutation else {
+        panic!("expected an MCP change");
+    };
+    let McpTransportChange::Stdio { environment, .. } = transport else {
+        panic!("expected stdio");
+    };
+    let shown = format!("{read:?} {transport:?} {environment:?}");
+    assert!(!shown.contains("private-value"), "{shown}");
+
+    let mut optional = good.clone();
+    optional.as_object_mut().unwrap().remove("previous_name");
+    assert!(request(optional).is_ok());
+    for (key, value) in [
+        ("extra", json!(1)),
+        ("secret", json!("private-value")),
+        ("value", json!(["set", "private-value"])),
+        ("value", json!({ "op": "keep", "value": "private-value" })),
+    ] {
+        let mut bad = good.clone();
+        bad[key] = value;
+        let error = request(bad).unwrap_err();
+        assert_eq!(error, MutationError::InvalidRequest);
+    }
+    // Serde alone reads a list as an object.
+    let list = json!(["KEY", "OLD", true, { "op": "keep" }]);
+    assert_eq!(request(list).unwrap_err(), MutationError::InvalidRequest);
+}
+
+#[test]
+fn a_refresh_request_has_one_exact_form() {
+    let read = |json| RefreshRequest::from_json(json);
+    let empty = read(json!({})).unwrap();
+    assert_eq!((empty.instance_id, empty.refresh_models), (None, false));
+    let null = read(json!({ "instance_id": null, "refresh_models": null })).unwrap();
+    assert_eq!((null.instance_id, null.refresh_models), (None, false));
+    let full = read(json!({ "instance_id": "claude", "refresh_models": true })).unwrap();
+    assert_eq!(full.instance_id.unwrap().as_str(), "claude");
+    assert!(full.refresh_models);
+    for bad in [
+        json!([]),
+        json!(["claude", true]),
+        json!(null),
+        json!({ "instance_id": "Not valid" }),
+        json!({ "refresh_models": "yes" }),
+        json!({ "extra": 1 }),
+    ] {
+        assert_eq!(read(bad).unwrap_err(), MutationError::InvalidRequest);
+    }
+}
+
+// Responses and errors
+
+#[test]
+fn kept_folders_are_only_returned_after_a_removal() {
+    let responses: BTreeMap<_, _> = examples()
+        .into_iter()
+        .filter(|(_, example)| matches!(example.kind, Kind::Response))
+        .map(|(name, example)| {
+            let json: Value = serde_json::from_str(&example.text).unwrap();
+            (name, json)
+        })
+        .collect();
+    let keys = |name: &str| -> BTreeSet<&str> {
+        let response = responses[name].as_object().unwrap();
+        response.keys().map(String::as_str).collect()
+    };
+    assert_eq!(keys("responses/changed.json"), ["snapshot"].into());
+    assert_eq!(
+        keys("responses/created.json"),
+        ["snapshot", "created_instance_id"].into()
+    );
+    assert_eq!(
+        keys("responses/removed.json"),
+        ["snapshot", "kept_folders"].into()
+    );
+    // The folder that the account used comes first.
+    assert_eq!(
+        responses["responses/removed.json"]["kept_folders"],
+        json!([
+            "/fixture/chosen",
+            "/fixture/accounts/robot_0123456789abcdef"
+        ])
+    );
+    let removed = responses["responses/removed.json"].clone();
+    let removed: MutationResponse = serde_json::from_value(removed).unwrap();
+    let shown = format!("{removed:?}");
+    assert!(!shown.contains("/fixture"), "{shown}");
+}
+
+#[test]
+fn every_change_error_has_its_agreed_code() {
+    use ErrorCode as Code;
+    let claude = || InstanceId::new("claude").unwrap();
+    let place = |field| SettingsPlace::Instance {
+        id: claude(),
+        field,
+    };
+    let code = |error: MutationError| AgentSettingsError::from_mutation(&error);
+
+    let conflict = code(MutationError::Conflict {
+        current_revision: 8,
+    });
+    let conflict = serde_json::to_value(conflict.unwrap()).unwrap();
+    assert_eq!(conflict["code"], "revision_conflict");
+    assert_eq!(conflict["current_revision"], 8);
+    assert!(conflict.get("field").is_none());
+
+    let rejected = code(MutationError::Rejected {
+        place: place("extra_args"),
+        problem: ArgumentProblem::Quoting.into(),
+    });
+    assert_eq!(
+        serde_json::to_value(rejected.unwrap()).unwrap(),
+        json!({
+            "code": "invalid",
+            "message": "extra_args of the claude instance: unfinished quote in extra arguments",
+            "field": "extra_args",
+        })
+    );
+    for (error, expected, field) in [
+        (MutationError::InvalidRequest, Code::Invalid, None),
+        (MutationError::McpUnavailable, Code::Invalid, None),
+        (
+            MutationError::NotFound(MissingItem::Instance),
+            Code::NotFound,
+            None,
+        ),
+        (
+            MutationError::Invalid(InvalidSettings {
+                place: place("model"),
+                problem: SettingsProblem::Blank,
+            }),
+            Code::Invalid,
+            Some("model"),
+        ),
+        (
+            MutationError::Rejected {
+                place: SettingsPlace::WholeInstance(claude()),
+                problem: ChangeProblem::BuiltIn,
+            },
+            Code::Invalid,
+            None,
+        ),
+        (
+            MutationError::Locked(LockedSettings {
+                schema_version: Some(9),
+                revision: 1,
+                reason: LockReason::NewerSchema,
+            }),
+            Code::SettingsLocked,
+            None,
+        ),
+        (
+            MutationError::SecretStoreUnavailable,
+            Code::SecretStoreUnavailable,
+            None,
+        ),
+        (
+            MutationError::AccountBlocked(AccountBlock::TooOld),
+            Code::AgentUnavailable,
+            None,
+        ),
+        (
+            MutationError::AccountFolder(FolderProblem::UnsafeRoot),
+            Code::AgentUnavailable,
+            None,
+        ),
+    ] {
+        let shown = error.to_string();
+        let error = code(error).unwrap_or_else(|| panic!("no code: {shown}"));
+        assert_eq!((error.code, error.field.as_deref()), (expected, field));
+        assert_eq!((error.message, error.current_revision), (shown, None));
+    }
+    // The contract has no code for these. The UI can't treat them as a known rejection.
+    for error in [
+        MutationError::UnknownResult,
+        MutationError::RandomUnavailable,
+        MutationError::Repository(RepositoryError::Unavailable),
+        MutationError::Load(LoadError::Contended),
+    ] {
+        assert!(code(error.clone()).is_none(), "{error}");
+    }
+}

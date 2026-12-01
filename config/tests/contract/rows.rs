@@ -1,0 +1,708 @@
+//! What each part of a snapshot says, and what it must never say.
+
+use std::collections::BTreeMap;
+
+use super::examples::*;
+use agent_link::probe::{ModelProbeError, SignInMethod};
+use agent_link::program::ProgramError;
+use agent_link_config::*;
+use serde_json::{Value, json};
+
+/// Must never be in a snapshot or its `Debug` output.
+const PRIVATE: &str = "private-value";
+
+fn json_of(row: &InstanceSnapshot) -> Value {
+    serde_json::to_value(row).unwrap()
+}
+
+#[test]
+fn a_row_has_exactly_the_agreed_fields() {
+    let mut check = checked(Ok(CheckEvidence {
+        method: SignInMethod::ChatGpt,
+        ..evidence("2.0.0")
+    }));
+    check.models = Some(models(Ok(json!({
+        "source": "cli",
+        "models": [{ "id": "swift", "label": "Swift", "efforts": ["deep"] }],
+    }))));
+    let row = robot_row(
+        |robot| {
+            robot.display_name = Some("Work".into());
+            robot.model = Some("swift".into());
+            robot.model_options = [("effort".into(), "deep".into())].into();
+            robot.extra_args = Some("--loud".into());
+            robot.environment = vec![
+                NamedValue::new("PLAIN", StoredValue::plain("eu")),
+                NamedValue::new("SECRET", secret("secret-id")),
+            ];
+            robot.driver_fields = [("limit".into(), StoredValue::plain("5"))].into();
+        },
+        check,
+    );
+    let chips = json!([
+        {
+            "text": "Model swift",
+            "tooltip": "Remove the instance model and its options",
+            "remove": { "type": "set_instance_model", "instance_id": "robot", "value": null },
+        },
+        {
+            "text": "Effort deep",
+            "tooltip": "Remove the instance effort",
+            "remove": {
+                "type": "set_instance_model_option", "instance_id": "robot",
+                "option": "effort", "value": null,
+            },
+        },
+    ]);
+    assert_eq!(
+        json_of(&row),
+        json!({
+            "id": "robot",
+            "driver_id": "robot",
+            "label": "Work",
+            "display_name": "Work",
+            "accent_color": null,
+            "enabled": true,
+            "customized": true,
+            "program": null,
+            "config_dir": null,
+            "model": "swift",
+            "model_options": { "effort": "deep" },
+            "custom_models": [],
+            "extra_args": "--loud",
+            "inherit_credentials": null,
+            "inherits_credentials": true,
+            "environment": [
+                { "name": "PLAIN", "value": { "kind": "plain", "value": "eu" } },
+                { "name": "SECRET", "value": { "kind": "secret", "has_value": true } },
+            ],
+            "driver_fields": {
+                "limit": { "kind": "plain", "value": "5" },
+                "token": { "kind": "secret", "has_value": false },
+            },
+            "disabled_mcp_servers": [],
+            "state": "ready",
+            "checking": false,
+            "installed": true,
+            "signed_in": true,
+            "sign_in_method": "chatgpt",
+            "cli_version": "2.0.0",
+            "executable": "/fixture/bin/agent",
+            "account": null,
+            "driver_problems": [],
+            "errors": [],
+            "previews": {
+                "app_session": {
+                    "status": "ready",
+                    "program": "robot",
+                    "args": ["--rpc", "--limit", "5"],
+                    "env_keys": ["PLAIN", "SECRET"],
+                    "chips": chips,
+                },
+                "terminal": {
+                    "status": "ready",
+                    "program": "robot",
+                    "args": ["--model", "swift", "--limit", "5"],
+                    "env_keys": ["PLAIN", "SECRET"],
+                    "chips": chips,
+                },
+            },
+            "models": {
+                "status": "listed",
+                "checking": false,
+                "models": [{
+                    "id": "swift", "label": "Swift", "efforts": ["deep"],
+                    "default_effort": null, "is_default": false,
+                }],
+                "error": null,
+            },
+        })
+    );
+}
+
+/// The × sends exactly this as its mutation.
+#[test]
+fn a_chip_has_the_whole_change_that_removes_it() {
+    let row = robot_row(
+        |robot| {
+            robot.model = Some("swift".into());
+            robot.model_options = [("effort".into(), "deep".into())].into();
+        },
+        ObservedInstance::default(),
+    );
+    let PreviewSnapshot::Ready { chips, .. } = &row.previews[&TransportKind::Terminal] else {
+        panic!("expected a preview");
+    };
+    let kinds: Vec<_> = chips
+        .iter()
+        .map(|chip| {
+            let mutation = serde_json::to_value(&chip.remove).unwrap();
+            let request = json!({ "expected_revision": 3, "mutation": mutation });
+            MutationRequest::from_json(request).unwrap().mutation.kind()
+        })
+        .collect();
+    assert_eq!(kinds, ["set_instance_model", "set_instance_model_option"]);
+}
+
+type Facts = (InstanceState, Option<bool>, Option<bool>);
+
+fn facts(row: &InstanceSnapshot) -> Facts {
+    (row.state, row.installed, row.signed_in)
+}
+
+fn found(program: ProgramState, signed_in: Option<bool>) -> Result<CheckEvidence, CheckFailure> {
+    Ok(CheckEvidence {
+        program,
+        signed_in,
+        executable: None,
+        ..evidence("2.0.0")
+    })
+}
+
+#[test]
+fn each_check_gives_the_agreed_state() {
+    use InstanceState as State;
+    let unchanged = |_: &mut AgentInstanceConfig| {};
+    let missing = found(ProgramState::Missing, None);
+    let cannot_start = found(ProgramState::CannotStart, None);
+    for (observed, expected) in [
+        (ObservedInstance::default(), (State::Checking, None, None)),
+        (
+            checked(found(ProgramState::Available, Some(true))),
+            (State::Ready, Some(true), Some(true)),
+        ),
+        // Many agents can't say if they're signed in, so this isn't a warning.
+        (
+            checked(found(ProgramState::Available, None)),
+            (State::Ready, Some(true), None),
+        ),
+        // A main account can still launch when it's signed out.
+        (
+            checked(found(ProgramState::Available, Some(false))),
+            (State::Warning, Some(true), Some(false)),
+        ),
+        (
+            checked(found(ProgramState::LookupFailed, None)),
+            (State::Warning, None, None),
+        ),
+        (
+            checked(found(ProgramState::Unknown, None)),
+            (State::Warning, None, None),
+        ),
+        (
+            checked(Err(CheckFailure::Worker)),
+            (State::Warning, None, None),
+        ),
+        (
+            checked(Err(CheckFailure::Settings)),
+            (State::Error, None, None),
+        ),
+        (
+            checked(Err(CheckFailure::Secret(SecretError::Missing))),
+            (State::Error, None, None),
+        ),
+        (
+            blocked(missing, CheckFailure::MissingProgram, None),
+            (State::Missing, Some(false), None),
+        ),
+        (
+            blocked(cannot_start, CheckFailure::CannotStart, None),
+            (State::Error, Some(true), None),
+        ),
+        (
+            blocked(
+                found(ProgramState::Available, Some(false)),
+                CheckFailure::SignedOut,
+                None,
+            ),
+            (State::Error, Some(true), Some(false)),
+        ),
+    ] {
+        let result = observed.status.as_ref().map(|it| it.result.clone());
+        assert_eq!(
+            facts(&robot_row(unchanged, observed)),
+            expected,
+            "{result:?}"
+        );
+    }
+    // An inconclusive version check still found a program.
+    let mut unknown = evidence("2.0.0");
+    unknown.program = ProgramState::Unknown;
+    let row = robot_row(unchanged, checked(Ok(unknown)));
+    assert_eq!(row.installed, Some(true));
+}
+
+#[test]
+fn a_recheck_keeps_the_last_state() {
+    let mut observed = checked(found(ProgramState::Available, Some(true)));
+    observed.checking = true;
+    let row = robot_row(|_| {}, observed);
+    assert_eq!((row.state, row.checking), (InstanceState::Ready, true));
+
+    let host = robot_host();
+    let check = |checking, looking_up| {
+        let observed = ObservedInstance {
+            checking,
+            looking_up,
+            ..Default::default()
+        };
+        let observed = ready(AgentSettings::new(host.drivers())).with_instance(id("pi"), observed);
+        settings_of(snapshot(&host, observed)).checking
+    };
+    assert_eq!(
+        [check(false, false), check(true, false), check(false, true)],
+        [false, true, true]
+    );
+}
+
+#[test]
+fn a_disabled_instance_has_no_check_but_keeps_its_preview() {
+    let row = robot_row(|robot| robot.enabled = false, ObservedInstance::default());
+    assert_eq!(facts(&row), (InstanceState::Disabled, None, None));
+    assert!(!row.customized);
+    for preview in row.previews.values() {
+        assert!(matches!(preview, PreviewSnapshot::Ready { .. }));
+    }
+}
+
+#[test]
+fn an_unknown_driver_keeps_its_row_but_hides_its_fields() {
+    let host = builtin_host();
+    let mut settings = AgentSettings::new(host.drivers());
+    let mut gone = AgentInstanceConfig::new("retired");
+    // Nothing says which of these are secrets.
+    gone.driver_fields = [
+        ("plain".into(), StoredValue::plain(PRIVATE)),
+        ("secret".into(), secret("retired-key")),
+    ]
+    .into();
+    let extra = "retired_0123456789abcdef";
+    settings.instances.insert(id("retired"), gone.clone());
+    gone.config_dir = Some("/fixture/retired".into());
+    settings.instances.insert(id(extra), gone);
+    let snapshot = snapshot(&host, ready(settings));
+    assert!(!serde_json::to_string(&snapshot).unwrap().contains(PRIVATE));
+    for (name, is_account) in [("retired", false), (extra, true)] {
+        let row = row(snapshot.clone(), name);
+        assert_eq!(facts(&row), (InstanceState::Unavailable, None, None));
+        assert_eq!(row.label, "retired");
+        assert!(row.driver_fields.is_empty() && row.previews.is_empty());
+        assert_eq!(row.account.is_some(), is_account);
+    }
+}
+
+/// A field from a newer release could also be a secret.
+#[test]
+fn an_unknown_field_of_a_known_driver_is_hidden() {
+    let row = robot_row(
+        |robot| {
+            robot.driver_fields = [("newer".into(), StoredValue::plain(PRIVATE))].into();
+        },
+        ObservedInstance::default(),
+    );
+    let text = serde_json::to_string(&row).unwrap();
+    assert!(!text.contains(PRIVATE) && !text.contains("newer"), "{text}");
+}
+
+#[test]
+fn a_blocked_account_says_why() {
+    let failure = CheckFailure::MissingFolder;
+    for (problem, reason) in [
+        (Some(FolderProblem::Missing), "folder_missing"),
+        (Some(FolderProblem::Link), "folder_link"),
+        (Some(FolderProblem::Shared), "folder_shared"),
+        (Some(FolderProblem::NotFolder), "folder_unavailable"),
+        (None, "folder_unavailable"),
+    ] {
+        let row = account_row(account(), blocked(Err(failure), failure, problem));
+        assert_eq!(row.state, InstanceState::Error);
+        let json = json_of(&row);
+        assert_eq!(json["account"]["status"], "blocked");
+        assert_eq!(json["account"]["reason"], reason);
+        let message = json["account"]["message"].as_str().unwrap();
+        assert!(!message.is_empty() && !message.contains("/fixture"));
+    }
+    for (block, reason) in [
+        (AccountBlock::UnreadableVersion, "unreadable_version"),
+        (AccountBlock::TooOld, "too_old"),
+        (AccountBlock::KnownProblem, "known_problem"),
+    ] {
+        let found = CheckEvidence {
+            blocked: Some(block),
+            cli_version: None,
+            ..evidence("")
+        };
+        let observed = blocked(Ok(found), CheckFailure::Account(block), None);
+        let row = account_row(account(), observed);
+        assert_eq!(row.state, InstanceState::Error);
+        assert_eq!(json_of(&row)["account"]["reason"], reason);
+    }
+}
+
+#[test]
+fn an_account_decision_needs_a_finished_check() {
+    let decision = |observed| {
+        let row = account_row(account(), observed);
+        (row.state, row.account.unwrap())
+    };
+    // The version isn't known yet, which is different from unreadable.
+    let unchecked = decision(ObservedInstance::default());
+    assert_eq!(
+        unchecked,
+        (InstanceState::Checking, AccountSnapshot::Unknown {})
+    );
+    let tested = decision(checked(Ok(evidence("2.0.0"))));
+    assert_eq!(tested, (InstanceState::Ready, AccountSnapshot::Tested {}));
+    let untested = decision(checked(Ok(evidence("2.5.0"))));
+    assert_eq!(
+        untested,
+        (InstanceState::Warning, AccountSnapshot::Untested {})
+    );
+    let (_, failed) = decision(checked(Err(CheckFailure::Worker)));
+    assert_eq!(failed, AccountSnapshot::Unknown {});
+    // Accounts don't inherit keys unless they're told to.
+    let row = account_row(account(), ObservedInstance::default());
+    assert!(!row.inherits_credentials);
+}
+
+#[test]
+fn new_accounts_use_only_the_default_programs_version() {
+    let support = |edit: fn(&mut AgentInstanceConfig), version: Option<&str>| {
+        let host = robot_host();
+        let mut settings = AgentSettings::new(host.drivers());
+        edit(settings.instances.get_mut(&id("robot")).unwrap());
+        let mut found = evidence("");
+        found.cli_version = version.map(Into::into);
+        let observed = ready(settings).with_instance(id("robot"), checked(Ok(found)));
+        let snapshot = settings_of(snapshot(&host, observed));
+        let find = |name: &str| {
+            let mut drivers = snapshot.drivers.iter();
+            let driver = drivers.find(|driver| driver.id == name).unwrap();
+            serde_json::to_value(&driver.new_accounts).unwrap()
+        };
+        assert_eq!(find("claude")["reason"], "no_evidence");
+        find("robot")
+    };
+    let same = |_: &mut AgentInstanceConfig| {};
+    assert_eq!(support(same, Some("2.0.0"))["status"], "tested");
+    assert_eq!(support(same, Some("2.5.0"))["status"], "untested");
+    assert_eq!(support(same, Some("1.9.0"))["reason"], "too_old");
+    assert_eq!(support(same, Some("3.0.0"))["reason"], "known_problem");
+    // It's checked again when the account is created, so it can still be offered.
+    assert_eq!(support(same, None)["status"], "unknown");
+    let other_program = |it: &mut AgentInstanceConfig| it.program = Some("other".into());
+    assert_eq!(support(other_program, Some("3.0.0"))["status"], "unknown");
+    // A variable such as PATH could choose another program.
+    let other_path = |it: &mut AgentInstanceConfig| {
+        it.environment = vec![NamedValue::new("PATH", StoredValue::plain("/other"))];
+    };
+    assert_eq!(support(other_path, Some("3.0.0"))["status"], "unknown");
+}
+
+#[test]
+fn driver_problems_name_the_setting_and_never_the_value() {
+    let row = robot_row(
+        |robot| {
+            robot.environment = vec![NamedValue::new("ROBOT_HOME", StoredValue::plain("eu"))];
+            robot.driver_fields = [
+                ("limit".into(), StoredValue::plain("100")),
+                ("note".into(), secret("note-id")),
+                ("token".into(), StoredValue::plain(PRIVATE)),
+            ]
+            .into();
+        },
+        checked(Err(CheckFailure::Settings)),
+    );
+    assert_eq!(row.state, InstanceState::Error);
+    let json = json_of(&row);
+    let problems: Vec<_> = json["driver_problems"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|it| (it["setting"].clone(), it["code"].as_str().unwrap()))
+        .collect();
+    let field = |key: &str| json!({ "type": "driver_field", "key": key });
+    assert_eq!(
+        problems,
+        [
+            (
+                json!({ "type": "environment", "name": "ROBOT_HOME" }),
+                "managed_variable"
+            ),
+            (field("limit"), "not_accepted"),
+            (field("note"), "not_secret"),
+            (field("token"), "plain_secret"),
+        ]
+    );
+    assert_eq!(
+        json["driver_fields"]["token"],
+        json!({ "kind": "secret", "has_value": true })
+    );
+    let text = json.to_string();
+    assert!(!text.contains(PRIVATE), "{text}");
+    assert!(!json["driver_problems"].to_string().contains("100"));
+}
+
+#[test]
+fn each_role_shows_its_inherited_choice_and_whether_it_works() {
+    let host = robot_host();
+    let roles = |assigned: &[(&str, &str)]| {
+        let mut settings = AgentSettings::new(host.drivers());
+        settings
+            .instances
+            .insert(id("retired"), AgentInstanceConfig::new("retired"));
+        settings.instances.get_mut(&id("pi")).unwrap().enabled = false;
+        for (role, instance) in assigned {
+            settings
+                .roles
+                .insert(RoleId::new(*role).unwrap(), id(instance));
+        }
+        let roles = settings_of(snapshot(&host, ready(settings))).roles;
+        serde_json::to_value(roles).unwrap()
+    };
+    assert_eq!(
+        roles(&[("writer", "codex")]),
+        json!([
+            {
+                "id": "writer", "label": "Writer", "description": "Writes drafts",
+                "default": { "type": "instance", "instance_id": "claude" },
+                "assigned_instance_id": "codex",
+                "default_instance_id": "claude",
+                "instance_id": "codex",
+                "can_run_app_sessions": true,
+                "problem": null,
+            },
+            {
+                "id": "reviewer", "label": "Reviewer", "description": "",
+                "default": { "type": "follow_role", "role_id": "writer" },
+                "assigned_instance_id": null,
+                "default_instance_id": "codex",
+                "instance_id": "codex",
+                "can_run_app_sessions": true,
+                "problem": null,
+            },
+        ])
+    );
+    for (instance, can_run, problem) in [
+        ("cursor", false, "no_app_sessions"),
+        ("pi", true, "disabled"),
+        ("retired", false, "unavailable"),
+        ("gone", false, "missing_instance"),
+    ] {
+        let roles = roles(&[("reviewer", instance)]);
+        assert_eq!(roles[0]["problem"], Value::Null);
+        assert_eq!(roles[1]["instance_id"], instance);
+        // What it would use without its own choice.
+        assert_eq!(roles[1]["default_instance_id"], "claude");
+        assert_eq!(roles[1]["can_run_app_sessions"], can_run, "{instance}");
+        assert_eq!(roles[1]["problem"], problem);
+    }
+}
+
+// Models
+
+#[test]
+fn only_a_current_model_result_is_used() {
+    let read = |fingerprint: Option<&str>| {
+        let mut observed = checked(Ok(evidence("2.0.0")));
+        observed.status.as_mut().unwrap().model_fingerprint = fingerprint.map(Into::into);
+        observed.models = Some(models(Ok(listed())));
+        robot_row(|_| {}, observed).models
+    };
+    assert_eq!(read(Some("current")).status, ModelsStatus::Listed);
+    for other in [Some("older"), None] {
+        let models = read(other);
+        assert_eq!(models.status, ModelsStatus::Unknown);
+        assert!(models.models.is_empty());
+    }
+    let unchecked = ObservedInstance {
+        models: Some(models(Ok(listed()))),
+        ..Default::default()
+    };
+    let unchecked = robot_row(|_| {}, unchecked).models;
+    assert_eq!(unchecked.status, ModelsStatus::Unknown);
+}
+
+/// Claude's `default` repeats the app's own default choice, unless it was chosen.
+#[test]
+fn the_default_entry_is_hidden_unless_it_was_chosen() {
+    let ids = |model: Option<&str>| -> Vec<String> {
+        let mut observed = checked(Ok(evidence("2.0.0")));
+        observed.models = Some(models(Ok(listed())));
+        let edit = |robot: &mut AgentInstanceConfig| robot.model = model.map(Into::into);
+        let models = robot_row(edit, observed).models.models;
+        models.into_iter().map(|model| model.id).collect()
+    };
+    assert_eq!(ids(None), ["swift", "plain"]);
+    assert_eq!(ids(Some("swift")), ["swift", "plain"]);
+    assert_eq!(ids(Some("default")), ["default", "swift", "plain"]);
+}
+
+#[test]
+fn lookup_errors_have_fixed_codes_and_useful_text() {
+    let mut texts = BTreeMap::new();
+    for name in LOOKUP_ERRORS {
+        let error: ModelProbeError = serde_json::from_value(json!(name)).unwrap();
+        let mut observed = checked(Ok(evidence("2.0.0")));
+        observed.models = Some(models(Err(error)));
+        let row = robot_row(|_| {}, observed);
+        // A lookup never changes whether the agent works.
+        assert_eq!(row.state, InstanceState::Ready);
+        assert_eq!(row.models.status, ModelsStatus::Failed);
+        let error = serde_json::to_value(row.models.error.unwrap()).unwrap();
+        assert_eq!(error["code"], name);
+        texts.insert(name, error["message"].as_str().unwrap().to_owned());
+    }
+    assert!(texts["unreadable"].contains("startup file"));
+    assert!(texts["no_models"].contains("sign"));
+    assert!(texts["folder_unavailable"].contains("TMPDIR"));
+    assert!(texts["folder_unavailable"].contains("XDG_RUNTIME_DIR"));
+}
+
+/// A list that's still current stays usable when the cache fails.
+#[test]
+fn a_cache_failure_keeps_a_current_list() {
+    let mut observed = checked(Ok(evidence("2.0.0")));
+    observed.models = Some(models(Ok(listed())));
+    observed.model_error = Some(CheckFailure::Cache);
+    let models = robot_row(|_| {}, observed).models;
+    assert_eq!(models.status, ModelsStatus::Listed);
+    assert_eq!(models.error.unwrap().code, ModelErrorCode::CacheUnavailable);
+    assert_eq!(models.models.len(), 2);
+}
+
+// Secrets and private text
+
+/// Every input that can hold private text has the marker in it.
+#[test]
+fn private_text_never_leaves() {
+    let host = robot_host();
+    let mut settings = AgentSettings::new(host.drivers());
+    let robot = settings.instances.get_mut(&id("robot")).unwrap();
+    robot.environment = vec![NamedValue::new("SECRET", secret(PRIVATE))];
+    robot.driver_fields = [
+        ("token".into(), StoredValue::plain(PRIVATE)),
+        ("newer".into(), StoredValue::plain(PRIVATE)),
+    ]
+    .into();
+    let pi = settings.instances.get_mut(&id("pi")).unwrap();
+    pi.driver_fields = [("unknown".into(), StoredValue::plain(json!([PRIVATE])))].into();
+    let cursor = settings.instances.get_mut(&id("cursor")).unwrap();
+    cursor.driver_fields = [("api_key".into(), secret(PRIVATE))].into();
+    let mut gone = AgentInstanceConfig::new("retired");
+    gone.driver_fields = [("any".into(), StoredValue::plain(json!({ "a": PRIVATE })))].into();
+    settings.instances.insert(id("retired"), gone);
+    let private_secret = || NamedValue::new("KEY", secret(PRIVATE));
+    for (name, transport) in [
+        (
+            "files",
+            McpTransport::Stdio {
+                executable: "/fixture/bin/files".into(),
+                args: vec![],
+                environment: vec![private_secret()],
+            },
+        ),
+        (
+            "search",
+            McpTransport::Http {
+                url: "https://search.example".into(),
+                headers: vec![private_secret()],
+            },
+        ),
+    ] {
+        let server = McpServerConfig {
+            display_name: name.into(),
+            enabled: true,
+            transport,
+        };
+        settings
+            .mcp_servers
+            .insert(McpServerId::new(name).unwrap(), server);
+    }
+    // The driver gives free text here, and this isn't a version number.
+    let lookup = |text: &str| CheckEvidence {
+        program: ProgramState::LookupFailed,
+        lookup_error: Some(ProgramError::InvalidInput(text.into())),
+        cli_version: Some(format!("2.0.0 {text}")),
+        program_key: Some(text.into()),
+        ..Default::default()
+    };
+    let mut check = checked(Ok(lookup(PRIVATE)));
+    check.status.as_mut().unwrap().model_fingerprint = Some(PRIVATE.into());
+    check.models = Some(StoredModelCache {
+        fingerprint: PRIVATE.into(),
+        revision: 3,
+        result: Err(ModelProbeError::Refused),
+    });
+    let observed = ready(settings).with_instance(id("robot"), check);
+    let shown = format!("{observed:?}");
+    assert!(!shown.contains(PRIVATE), "{shown}");
+    let snapshot = snapshot(&host, observed);
+    let text = serde_json::to_string(&snapshot).unwrap();
+    assert!(!text.contains(PRIVATE), "{text}");
+    let row = row(snapshot, "robot");
+    assert_eq!(row.cli_version, None);
+    assert_eq!(row.errors[0].code, InstanceErrorCode::ProgramLookupFailed);
+}
+
+/// Extra arguments and plain values are for the editors, and never in a preview, an error
+/// or `Debug` output.
+#[test]
+fn previews_errors_and_debug_hide_editable_values() {
+    for args in [
+        PRIVATE.to_owned(),
+        // The profile's own error repeats this argument.
+        format!("--private={PRIVATE}"),
+        format!("'{PRIVATE}"),
+    ] {
+        let edit = |robot: &mut AgentInstanceConfig| {
+            robot.extra_args = Some(args.clone());
+            robot.environment = vec![NamedValue::new("NAME", StoredValue::plain(PRIVATE))];
+        };
+        let row = robot_row(edit, checked(Err(CheckFailure::Settings)));
+        let json = json_of(&row);
+        assert_eq!(json["extra_args"], json!(args));
+        for part in ["previews", "errors", "driver_problems"] {
+            let text = json[part].to_string();
+            assert!(!text.contains(PRIVATE), "{text}");
+        }
+        let shown = format!("{row:?} {:?} {:?}", row.previews, row.environment);
+        assert!(!shown.contains(PRIVATE), "{shown}");
+    }
+}
+
+#[test]
+fn sign_in_is_only_a_fixed_type() {
+    let method = |signed_in, method| {
+        let found = CheckEvidence {
+            signed_in,
+            method,
+            ..evidence("2.0.0")
+        };
+        json_of(&robot_row(|_| {}, checked(Ok(found))))["sign_in_method"].clone()
+    };
+    assert_eq!(method(Some(true), SignInMethod::ClaudeAi), "claude_ai");
+    assert_eq!(method(Some(true), SignInMethod::ChatGpt), "chatgpt");
+    assert_eq!(method(Some(true), SignInMethod::Unknown), Value::Null);
+    assert_eq!(method(Some(false), SignInMethod::ClaudeAi), Value::Null);
+}
+
+#[test]
+fn a_secret_in_another_store_names_that_store() {
+    let host = plaintext_host();
+    let mut settings = AgentSettings::new(host.drivers());
+    let pi = settings.instances.get_mut(&id("pi")).unwrap();
+    pi.environment = vec![NamedValue::new("KEY", secret("pi-key"))];
+    let observed = ready(settings).with_instance(id("pi"), checked(Ok(evidence("1.7.0"))));
+    let snapshot = snapshot(&host, observed);
+    let row = row(snapshot.clone(), "pi");
+    assert_eq!(row.state, InstanceState::Error);
+    assert_eq!(row.errors.len(), 1);
+    assert_eq!(row.errors[0].code, InstanceErrorCode::SecretWrongStore);
+    assert!(row.errors[0].message.contains("keychain"));
+    let backend = settings_of(snapshot).secret_backend;
+    assert_eq!(
+        serde_json::to_value(backend).unwrap(),
+        json!({ "kind": "plaintext_file", "available": true })
+    );
+}

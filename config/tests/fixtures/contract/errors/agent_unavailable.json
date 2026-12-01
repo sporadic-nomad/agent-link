@@ -1,0 +1,4 @@
+{
+  "code": "agent_unavailable",
+  "message": "the installed version is older than the first one that passed"
+}

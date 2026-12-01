@@ -1,0 +1,160 @@
+[
+  {
+    "id": "robot",
+    "driver_id": "robot",
+    "label": "robot",
+    "display_name": null,
+    "accent_color": null,
+    "enabled": true,
+    "customized": true,
+    "program": null,
+    "config_dir": null,
+    "model": null,
+    "model_options": {},
+    "custom_models": [],
+    "extra_args": null,
+    "inherit_credentials": null,
+    "inherits_credentials": true,
+    "environment": [
+      {
+        "name": "ROBOT_HOME",
+        "value": {
+          "kind": "plain",
+          "value": "eu"
+        }
+      }
+    ],
+    "driver_fields": {
+      "limit": {
+        "kind": "plain",
+        "value": "100"
+      },
+      "note": {
+        "kind": "secret",
+        "has_value": true
+      },
+      "token": {
+        "kind": "secret",
+        "has_value": true
+      }
+    },
+    "disabled_mcp_servers": [],
+    "state": "checking",
+    "checking": false,
+    "installed": null,
+    "signed_in": null,
+    "sign_in_method": null,
+    "cli_version": null,
+    "executable": null,
+    "account": null,
+    "driver_problems": [
+      {
+        "setting": {
+          "type": "environment",
+          "name": "ROBOT_HOME"
+        },
+        "code": "managed_variable",
+        "message": "the app manages this variable"
+      },
+      {
+        "setting": {
+          "type": "driver_field",
+          "key": "limit"
+        },
+        "code": "not_accepted",
+        "message": "this field can't have this value"
+      },
+      {
+        "setting": {
+          "type": "driver_field",
+          "key": "note"
+        },
+        "code": "not_secret",
+        "message": "this field can't be a secret"
+      },
+      {
+        "setting": {
+          "type": "driver_field",
+          "key": "token"
+        },
+        "code": "plain_secret",
+        "message": "this field must be a secret"
+      }
+    ],
+    "errors": [],
+    "previews": {
+      "app_session": {
+        "status": "error",
+        "code": "driver_settings",
+        "message": "the ROBOT_HOME variable: the app manages this variable, the limit field: this field can't have this value, the note field: this field can't be a secret, the token field: this field must be a secret"
+      },
+      "terminal": {
+        "status": "error",
+        "code": "driver_settings",
+        "message": "the ROBOT_HOME variable: the app manages this variable, the limit field: this field can't have this value, the note field: this field can't be a secret, the token field: this field must be a secret"
+      }
+    },
+    "models": {
+      "status": "unknown",
+      "checking": false,
+      "models": [],
+      "error": null
+    }
+  },
+  {
+    "id": "antigravity",
+    "driver_id": "antigravity",
+    "label": "Antigravity",
+    "display_name": null,
+    "accent_color": null,
+    "enabled": true,
+    "customized": true,
+    "program": null,
+    "config_dir": "/fixture/antigravity",
+    "model": null,
+    "model_options": {},
+    "custom_models": [],
+    "extra_args": null,
+    "inherit_credentials": null,
+    "inherits_credentials": true,
+    "environment": [],
+    "driver_fields": {},
+    "disabled_mcp_servers": [],
+    "state": "checking",
+    "checking": false,
+    "installed": null,
+    "signed_in": null,
+    "sign_in_method": null,
+    "cli_version": null,
+    "executable": null,
+    "account": null,
+    "driver_problems": [
+      {
+        "setting": {
+          "type": "config_dir"
+        },
+        "code": "no_config_dir",
+        "message": "this agent's config folder can't be chosen"
+      }
+    ],
+    "errors": [],
+    "previews": {
+      "app_session": {
+        "status": "error",
+        "code": "driver_settings",
+        "message": "the config folder: this agent's config folder can't be chosen"
+      },
+      "terminal": {
+        "status": "error",
+        "code": "driver_settings",
+        "message": "the config folder: this agent's config folder can't be chosen"
+      }
+    },
+    "models": {
+      "status": "unknown",
+      "checking": false,
+      "models": [],
+      "error": null
+    }
+  }
+]

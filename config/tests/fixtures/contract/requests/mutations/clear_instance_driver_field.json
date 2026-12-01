@@ -1,0 +1,8 @@
+{
+  "expected_revision": 3,
+  "mutation": {
+    "instance_id": "claude",
+    "key": "auto_compact_window",
+    "type": "clear_instance_driver_field"
+  }
+}

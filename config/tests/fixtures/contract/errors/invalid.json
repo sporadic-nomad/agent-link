@@ -1,0 +1,5 @@
+{
+  "code": "invalid",
+  "message": "extra_args of the claude instance: unfinished quote in extra arguments",
+  "field": "extra_args"
+}

@@ -1,0 +1,9 @@
+{
+  "expected_revision": 3,
+  "mutation": {
+    "instance_id": "claude",
+    "option": "effort",
+    "type": "set_instance_model_option",
+    "value": "high"
+  }
+}

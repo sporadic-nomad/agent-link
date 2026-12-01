@@ -46,7 +46,7 @@ folder and secret store (`Host`), and loads and changes the saved settings in a 
 that the host implements (`SettingsStore`). Its launch resolver selects an instance, applies
 overrides and builds redacted previews and conversation bindings without reading secrets.
 The crate also creates private account folders and manages versioned secrets. Its secret worker starts lazily.
-Use the repository's journal guards across engines, and call `start_secret_recovery()` at host startup. Its materializer uses `agent-link`'s `probe-models` feature for RPC, PTYs and checks. Pass each resolved launch to `SettingsStore::materialize` immediately before use. Use one `StatusCoordinator` per engine to schedule readiness and model checks. Its three workers start checks on explicit triggers, and model-cache writes compare both the settings revision and the previous row. Like the core, it must stay generic: hosts supply every
+Use the repository's journal guards across engines, and call `start_secret_recovery()` at host startup. Its materializer uses `agent-link`'s `probe-models` feature for RPC, PTYs and checks. Pass each resolved launch to `SettingsStore::materialize` immediately before use. Use one `StatusCoordinator` per engine to schedule readiness and model checks. Its three workers start checks on explicit triggers, and model-cache writes compare both the settings revision and the previous row. Use one `SnapshotPublisher` per service for the UI's JSON, and read its input with `StatusCoordinator::observe`. Like the core, it must stay generic: hosts supply every
 role, label, folder and service name. It can't be published until an `agent-link` release
 has the APIs it uses.
 
@@ -114,6 +114,13 @@ does not share the daemon mutation IPC. Supervisor builds require a C compiler f
   `Serialize`, and their `Debug` hides values. Read requests only with
   `MutationRequest::from_json`. In JSON enums with a tag, never use a unit variant, because
   Serde ignores its unknown fields.
+- **A settings UI reads only the types in `config/src/snapshot/`.** Never put a saved type
+  in a snapshot. Only `value` and `driver_fields` in `snapshot/build.rs` may turn a saved
+  value into one that's shown, and text from checks must be fixed. `config/tests/contract/`
+  matches every variant without a wildcard, and each one needs an example in
+  `config/tests/fixtures/contract/`. Update those files only with `UPDATE_CONTRACT=1`,
+  check the diff, and change every UI that uses them too. Expected values in the tests
+  come from the contract, not from those files.
 
 For releases read [release preparation](CONTRIBUTING.md#release-preparation)
 for packaging and publication work.
@@ -197,7 +204,7 @@ that merely reproduce an implementation expression or unnecessarily expose priva
 | Application tool attachment/configuration | `src/tools/tests.rs`, `tests/tool_attachments.rs`; affected native adapter tests for MCP admission |
 | Async adapters or cancellation | `tests/tokio_api.rs` and async module tests |
 | README and runnable examples | `tests/readme.rs`, `tests/example_behaviors.rs` and the compiled examples |
-| Driver descriptions, form fields, host configuration, saved settings, changes, account rules, launch resolution or materialization | `cargo test --locked -p agent-link-config --all-features -- --test-threads=1` (`config/tests/document.rs` has the exact saved format, `config/tests/mutations.rs` covers the exact form of each change, `config/tests/resolve.rs` covers launch resolution, and `config/tests/materialize.rs` exercises the resulting processes) |
+| Driver descriptions, form fields, host configuration, saved settings, changes, account rules, launch resolution, materialization or settings snapshots | `cargo test --locked -p agent-link-config --all-features -- --test-threads=1` (`config/tests/document.rs` has the exact saved format, `config/tests/mutations.rs` covers the exact form of each change, `config/tests/resolve.rs` covers launch resolution, `config/tests/materialize.rs` exercises the resulting processes, and `config/tests/contract.rs` has the exact JSON for a settings UI) |
 | HTTP/SSE presentation | `cargo test --locked -p agent-link-http --all-features -- --test-threads=1`; offline bounded socket fixtures |
 | Local daemon/IPC | `cargo test --locked -p agent-link-daemon --all-features -- --test-threads=1`; offline bounded IPC/process fixtures |
 | Durable supervision, ownership or persistence | `cargo test --locked -p agent-link-supervisor --all-features -- --test-threads=1`; isolated ledger and crash/launcher fixtures |

@@ -1,0 +1,14 @@
+{
+  "expected_revision": 3,
+  "mutation": {
+    "instance_id": "claude",
+    "name": "EXAMPLE_TOKEN",
+    "new_name": null,
+    "secret": true,
+    "type": "set_instance_env",
+    "value": {
+      "op": "set",
+      "value": "example-value"
+    }
+  }
+}

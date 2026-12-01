@@ -1,0 +1,8 @@
+{
+  "expected_revision": 3,
+  "mutation": {
+    "instance_id": "codex",
+    "role_id": "writer",
+    "type": "assign_role"
+  }
+}

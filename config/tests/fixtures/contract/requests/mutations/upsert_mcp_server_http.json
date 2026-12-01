@@ -1,0 +1,24 @@
+{
+  "expected_revision": 3,
+  "mutation": {
+    "display_name": "Files",
+    "enabled": true,
+    "server_id": "files",
+    "transport": {
+      "headers": [
+        {
+          "name": "X-Region",
+          "previous_name": null,
+          "secret": false,
+          "value": {
+            "op": "set",
+            "value": "eu"
+          }
+        }
+      ],
+      "type": "http",
+      "url": "https://files.example/mcp"
+    },
+    "type": "upsert_mcp_server"
+  }
+}

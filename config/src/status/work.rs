@@ -13,21 +13,68 @@ impl Shared {
     }
     pub(super) fn sync_under_gate(&self) -> Result<(), CheckFailure> {
         self.state().live()?;
+        match self.load_under_gate() {
+            Ok(LoadedSettings::Ready { .. }) => Ok(()),
+            _ => Err(CheckFailure::Settings),
+        }
+    }
+    /// The state now matches what this returns. No other load can change that until the
+    /// gate is released, although finished checks still can.
+    fn load_under_gate(&self) -> Result<LoadedSettings, LoadError> {
         let loaded = self.store.load();
         let mut state = self.state();
-        let Ok(LoadedSettings::Ready {
-            settings, revision, ..
-        }) = loaded
-        else {
-            state.suspend();
-            self.changed.notify_all();
-            return Err(CheckFailure::Settings);
-        };
-        if state.suspended || state.revision != Some(revision) {
-            state.install(self.store.host(), revision, settings);
-            self.changed.notify_all();
+        match &loaded {
+            Ok(LoadedSettings::Ready {
+                settings, revision, ..
+            }) => {
+                if state.suspended || state.revision != Some(*revision) {
+                    state.install(self.store.host(), *revision, settings.clone());
+                    self.changed.notify_all();
+                }
+            }
+            _ => {
+                state.suspend();
+                self.changed.notify_all();
+            }
         }
-        Ok(())
+        loaded
+    }
+    pub(super) fn observe(&self) -> Result<ObservedSettings, ObserveError> {
+        let mut observed = {
+            let _gate = self.publish.lock().unwrap();
+            self.state().live().map_err(|_| ObserveError::Stopped)?;
+            let loaded = self.load_under_gate()?;
+            let is_ready = matches!(loaded, LoadedSettings::Ready { .. });
+            let mut observed = ObservedSettings::new(loaded, self.store.worker.supported);
+            let state = self.state();
+            state.live().map_err(|_| ObserveError::Stopped)?;
+            for (id, slot) in state.slots.iter().filter(|_| is_ready) {
+                let instance = ObservedInstance {
+                    status: slot.status.clone(),
+                    checking: slot.check.is_some(),
+                    looking_up: slot.models.is_some(),
+                    model_error: slot.model_error,
+                    models: None,
+                };
+                observed.instances.insert(id.clone(), instance);
+            }
+            observed
+        };
+        // Outside the gate, because these can be slow. Each row must still match its
+        // status's fingerprint, so a newer row can't be paired with an older status.
+        for (id, instance) in &mut observed.instances {
+            let status = instance.status.as_ref();
+            if status.is_none_or(|status| status.model_fingerprint.is_none()) {
+                continue;
+            }
+            match self.store.repository.load_model_cache(id) {
+                Ok(row) => instance.models = row,
+                Err(_) => {
+                    instance.model_error.get_or_insert(CheckFailure::Cache);
+                }
+            }
+        }
+        Ok(observed)
     }
     pub(super) fn worker(&self) {
         loop {
@@ -57,6 +104,7 @@ impl Shared {
                                 result: Err(CheckFailure::Worker),
                                 model_fingerprint: slot.last_key.clone(),
                                 launch_block: None,
+                                folder_problem: None,
                             });
                             CheckChange::Status(job.id.clone())
                         }
@@ -103,6 +151,13 @@ impl Shared {
                     .and_then(|e| e.cli_version.clone());
                 drop(state);
                 let result = self.status_action(job, &settings, version);
+                let folder_problem = match &result {
+                    Err(CheckFailure::MissingFolder) => self
+                        .resolve(&job.id, &settings, None)
+                        .ok()
+                        .and_then(|launch| self.runner.folder_problem(&launch)),
+                    _ => None,
+                };
                 let block = match &result {
                     Err(e @ (CheckFailure::MissingFolder | CheckFailure::Account(_))) => Some(*e),
                     Err(_) => None,
@@ -116,7 +171,7 @@ impl Shared {
                     .drivers()
                     .profile(&settings.instances[&job.id].driver_id)
                     .is_some_and(|p| p.login_check().is_some());
-                self.finish_status(job, result, block, checks_login);
+                self.finish_status(job, result, block, folder_problem, checks_login);
             }
             Kind::Models => {
                 drop(state);
@@ -184,6 +239,7 @@ impl Shared {
         job: &Job,
         result: Result<CheckEvidence, CheckFailure>,
         block: Option<CheckFailure>,
+        folder_problem: Option<FolderProblem>,
         checks_login: bool,
     ) {
         let now = (self.now)();
@@ -244,6 +300,7 @@ impl Shared {
                 result,
                 checked_at: now,
                 launch_block: block,
+                folder_problem,
                 model_fingerprint: if inconclusive {
                     key.clone().or_else(|| slot.last_key.clone())
                 } else {

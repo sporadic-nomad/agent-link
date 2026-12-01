@@ -1,0 +1,8 @@
+{
+  "version": {
+    "epoch": "00112233445566778899aabbccddeeff",
+    "seq": 1
+  },
+  "revision": 3,
+  "lock": "invalid_json"
+}

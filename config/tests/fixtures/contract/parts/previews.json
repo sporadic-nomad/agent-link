@@ -1,0 +1,78 @@
+[
+  {
+    "status": "ready",
+    "program": "robot",
+    "args": [
+      "--rpc"
+    ],
+    "env_keys": [
+      "SHOWN_NAME"
+    ],
+    "chips": [
+      {
+        "text": "Model swift",
+        "tooltip": "Remove the instance model and its options",
+        "remove": {
+          "type": "set_instance_model",
+          "instance_id": "robot",
+          "value": null
+        }
+      },
+      {
+        "text": "Effort deep",
+        "tooltip": "Remove the instance effort",
+        "remove": {
+          "type": "set_instance_model_option",
+          "instance_id": "robot",
+          "option": "effort",
+          "value": null
+        }
+      }
+    ]
+  },
+  {
+    "status": "error",
+    "code": "driver_settings",
+    "message": "the token field: this field must be a secret"
+  },
+  {
+    "status": "error",
+    "code": "shell_variable",
+    "message": "a shell can't keep the SECONDS variable"
+  },
+  {
+    "status": "error",
+    "code": "unsupported_model",
+    "message": "this model choice is unsupported"
+  },
+  {
+    "status": "error",
+    "code": "unsupported_effort",
+    "message": "this effort is unsupported for the selected model or transport"
+  },
+  {
+    "status": "error",
+    "code": "extra_arguments",
+    "message": "extra arguments cannot use the managed option --managed"
+  },
+  {
+    "status": "error",
+    "code": "extra_arguments",
+    "message": "extra arguments cannot use the managed option --region"
+  },
+  {
+    "status": "error",
+    "code": "driver_field",
+    "message": "one of the agent's own settings can't be used here"
+  },
+  {
+    "status": "error",
+    "code": "profile",
+    "message": "the agent refuses these settings together"
+  },
+  {
+    "status": "error",
+    "code": "unavailable",
+    "message": "the agent can't launch here"
+  }
+]

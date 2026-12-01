@@ -1,0 +1,9 @@
+{
+  "expected_revision": 3,
+  "mutation": {
+    "accent_color": "#336699",
+    "display_name": "Second",
+    "driver_id": "robot",
+    "type": "create_instance"
+  }
+}

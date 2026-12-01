@@ -1,0 +1,7 @@
+{
+  "expected_revision": 3,
+  "mutation": {
+    "server_id": "files",
+    "type": "remove_mcp_server"
+  }
+}

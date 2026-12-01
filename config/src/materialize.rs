@@ -2,8 +2,8 @@
 //! Materialize immediately before use. The coordinator supplies a fresh resolution when
 //! a version observation needs refreshing. No settings are reloaded here.
 use crate::{
-    AccountBlock, AccountDecision, Platform, ResolvedLaunch, SecretError, SettingsStore,
-    StoredValue, Transport, accounts, version::VersionLine,
+    AccountBlock, AccountDecision, FolderProblem, Platform, ResolvedLaunch, SecretError,
+    SettingsStore, StoredValue, Transport, accounts, version::VersionLine,
 };
 use agent_link::agent::{
     AgentProfile, AgentSpec, DirectLaunchBuilder, LaunchPlan, ModelChoice, Permissions, RpcLaunch,
@@ -177,14 +177,34 @@ impl AccountFolder {
         }))
     }
     fn check(&self) -> Result<(), MaterializeError> {
-        if self.folder.symlink_metadata().is_ok_and(|m| m.is_dir())
-            && !accounts::is_shared(&self.folder, self.peers.iter().map(PathBuf::as_path))
-        {
-            Ok(())
-        } else {
-            Err(MaterializeError::MissingFolder)
+        match self.problem() {
+            None => Ok(()),
+            Some(_) => Err(MaterializeError::MissingFolder),
         }
     }
+    /// The only place that decides whether the folder can be used now.
+    fn problem(&self) -> Option<FolderProblem> {
+        use std::io::ErrorKind;
+        match self.folder.symlink_metadata() {
+            Ok(about) if about.is_symlink() => Some(FolderProblem::Link),
+            Ok(about) if !about.is_dir() => Some(FolderProblem::NotFolder),
+            Ok(_) => accounts::is_shared(&self.folder, self.peers.iter().map(PathBuf::as_path))
+                .then_some(FolderProblem::Shared),
+            Err(error) => Some(match error.kind() {
+                ErrorKind::NotFound | ErrorKind::NotADirectory => FolderProblem::Missing,
+                _ => FolderProblem::Unavailable,
+            }),
+        }
+    }
+}
+
+/// Why an account's folder can't be used now, for display after a failed check. `None` can
+/// also mean that it has been fixed since then, or isn't known.
+pub(crate) fn folder_problem(
+    resolved: &ResolvedLaunch,
+    context: &LaunchContext,
+) -> Option<FolderProblem> {
+    AccountFolder::new(resolved, &context.env).ok()??.problem()
 }
 
 /// Result of a checked probe. Its raw version output has already been discarded.

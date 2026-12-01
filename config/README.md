@@ -9,6 +9,10 @@ settings and versioned secrets, resolves launch choices and prepares the selecte
   are possible, and its own form fields. A settings UI can show all of this without
   knowing the agent. Most of it comes from the agent's `agent-link` profile.
 - **`StatusCoordinator`** runs status and model checks on three synchronous workers. Call `start` at host startup, `refresh` for a manual refresh, and `before_launch` before an ordinary launch. The repository saves model results and failures.
+- **`SnapshotPublisher`** builds the versioned JSON snapshot that a settings UI shows. Pass
+  it `StatusCoordinator::observe`, which reads the settings and their current checks
+  together. It never includes a secret's value. `tests/fixtures/contract/` has an exact
+  example of every variant of each request, response and error.
 - **`Host`** checks the application's roles, accounts folder and secret store at startup.
   The application chooses all of them, and this crate has no roles of its own.
 - **`SettingsStore`** loads the settings from the application's own storage, which
@@ -63,6 +67,14 @@ has the full rules. To run the tests from the repository root:
 
 ```sh
 cargo test --locked -p agent-link-config --all-features -- --test-threads=1
+```
+
+Those tests compare the JSON examples and never change them. After a change to the
+contract that was agreed, update them, then check the diff and update every UI that uses
+them:
+
+```sh
+UPDATE_CONTRACT=1 cargo test --locked -p agent-link-config --all-features --test contract -- --test-threads=1
 ```
 
 Licensed under the MIT License.

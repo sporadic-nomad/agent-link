@@ -1,0 +1,9 @@
+{
+  "expected_revision": 3,
+  "mutation": {
+    "enabled": false,
+    "instance_id": "codex",
+    "server_id": "files",
+    "type": "set_instance_mcp_enabled"
+  }
+}

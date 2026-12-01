@@ -1,0 +1,206 @@
+[
+  {
+    "status": "unknown",
+    "checking": false,
+    "models": [],
+    "error": null
+  },
+  {
+    "status": "unknown",
+    "checking": true,
+    "models": [],
+    "error": null
+  },
+  {
+    "status": "listed",
+    "checking": false,
+    "models": [
+      {
+        "id": "swift",
+        "label": "Swift",
+        "efforts": [
+          "low",
+          "high"
+        ],
+        "default_effort": "low",
+        "is_default": false
+      },
+      {
+        "id": "plain",
+        "label": null,
+        "efforts": [],
+        "default_effort": null,
+        "is_default": false
+      }
+    ],
+    "error": null
+  },
+  {
+    "status": "not_supported",
+    "checking": false,
+    "models": [],
+    "error": null
+  },
+  {
+    "status": "failed",
+    "checking": false,
+    "models": [],
+    "error": {
+      "code": "cache_unavailable",
+      "message": "the saved model list can't be read or replaced"
+    }
+  },
+  {
+    "status": "failed",
+    "checking": false,
+    "models": [],
+    "error": {
+      "code": "worker_failed",
+      "message": "the model lookup stopped unexpectedly"
+    }
+  },
+  {
+    "status": "failed",
+    "checking": false,
+    "models": [],
+    "error": {
+      "code": "program_missing",
+      "message": "the program was not found"
+    }
+  },
+  {
+    "status": "failed",
+    "checking": false,
+    "models": [],
+    "error": {
+      "code": "program_lookup_failed",
+      "message": "the program lookup failed"
+    }
+  },
+  {
+    "status": "failed",
+    "checking": false,
+    "models": [],
+    "error": {
+      "code": "invalid_environment",
+      "message": "an environment variable name can't be used"
+    }
+  },
+  {
+    "status": "failed",
+    "checking": false,
+    "models": [],
+    "error": {
+      "code": "invalid_command",
+      "message": "the program's path can't be used"
+    }
+  },
+  {
+    "status": "failed",
+    "checking": false,
+    "models": [],
+    "error": {
+      "code": "folder_unavailable",
+      "message": "there's no safe temporary folder. Other users may be able to write to it, and the app can use another one if TMPDIR or XDG_RUNTIME_DIR is set. This isn't a problem with the agent"
+    }
+  },
+  {
+    "status": "failed",
+    "checking": false,
+    "models": [],
+    "error": {
+      "code": "start_failed",
+      "message": "the lookup could not be started"
+    }
+  },
+  {
+    "status": "failed",
+    "checking": false,
+    "models": [],
+    "error": {
+      "code": "timed_out",
+      "message": "the lookup did not finish in time"
+    }
+  },
+  {
+    "status": "failed",
+    "checking": false,
+    "models": [],
+    "error": {
+      "code": "failed",
+      "message": "the agent ended without a list"
+    }
+  },
+  {
+    "status": "failed",
+    "checking": false,
+    "models": [],
+    "error": {
+      "code": "refused",
+      "message": "the agent refused the lookup"
+    }
+  },
+  {
+    "status": "failed",
+    "checking": false,
+    "models": [],
+    "error": {
+      "code": "no_models",
+      "message": "the agent has no models. It may not be signed in"
+    }
+  },
+  {
+    "status": "failed",
+    "checking": false,
+    "models": [],
+    "error": {
+      "code": "unreadable",
+      "message": "the agent's answer can't be read. A shell startup file may print something"
+    }
+  },
+  {
+    "status": "failed",
+    "checking": false,
+    "models": [],
+    "error": {
+      "code": "output_too_large",
+      "message": "the agent printed more than 1 MiB"
+    }
+  },
+  {
+    "status": "failed",
+    "checking": false,
+    "models": [],
+    "error": {
+      "code": "too_many_models",
+      "message": "there are more than 1,000 models"
+    }
+  },
+  {
+    "status": "failed",
+    "checking": false,
+    "models": [],
+    "error": {
+      "code": "too_many_pages",
+      "message": "there are more than 20 pages"
+    }
+  },
+  {
+    "status": "failed",
+    "checking": false,
+    "models": [],
+    "error": {
+      "code": "repeated_cursor",
+      "message": "the pages repeat"
+    }
+  },
+  {
+    "status": "failed",
+    "checking": false,
+    "models": [],
+    "error": {
+      "code": "profile_panicked",
+      "message": "the profile panicked"
+    }
+  }
+]

@@ -1,0 +1,8 @@
+{
+  "expected_revision": 3,
+  "mutation": {
+    "enabled": false,
+    "instance_id": "pi",
+    "type": "set_instance_enabled"
+  }
+}

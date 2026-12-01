@@ -1,0 +1,847 @@
+{
+  "version": {
+    "epoch": "00112233445566778899aabbccddeeff",
+    "seq": 1
+  },
+  "revision": 3,
+  "lock": null,
+  "roles": [
+    {
+      "id": "writer",
+      "label": "Writer",
+      "description": "Writes drafts",
+      "default": {
+        "type": "instance",
+        "instance_id": "claude"
+      },
+      "assigned_instance_id": null,
+      "default_instance_id": "claude",
+      "instance_id": "claude",
+      "can_run_app_sessions": true,
+      "problem": null
+    },
+    {
+      "id": "reviewer",
+      "label": "Reviewer",
+      "description": "",
+      "default": {
+        "type": "follow_role",
+        "role_id": "writer"
+      },
+      "assigned_instance_id": null,
+      "default_instance_id": "claude",
+      "instance_id": "claude",
+      "can_run_app_sessions": true,
+      "problem": null
+    }
+  ],
+  "drivers": [
+    {
+      "id": "claude",
+      "display_name": "Claude",
+      "homepage": "https://claude.com/product/claude-code",
+      "launchers": [
+        "claude"
+      ],
+      "config_dir_env": "CLAUDE_CONFIG_DIR",
+      "transports": {
+        "app_session": {
+          "model": true,
+          "efforts": [
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max"
+          ],
+          "extra_args": true,
+          "mcp": false
+        },
+        "terminal": {
+          "model": true,
+          "efforts": [
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max"
+          ],
+          "extra_args": true,
+          "mcp": false
+        }
+      },
+      "sign_in": "command",
+      "new_accounts": {
+        "status": "blocked",
+        "reason": "no_evidence",
+        "message": "this agent's accounts haven't been shown to stay separate on this platform"
+      },
+      "untested": false,
+      "fields": [
+        {
+          "key": "auto_compact_window",
+          "label": "Auto-compact after",
+          "description": "Compact after 100,000 to 1,000,000 tokens. Leave blank to use Claude's default.",
+          "control": {
+            "type": "text",
+            "format": {
+              "type": "integer",
+              "min": 100000,
+              "max": 1000000
+            },
+            "placeholder": "e.g. 300000"
+          },
+          "target": {
+            "type": "argument",
+            "option": "--autocompact"
+          },
+          "default": null,
+          "visible_when": null,
+          "secret": false,
+          "routing": false,
+          "reserved_env": [
+            "CLAUDE_CODE_AUTO_COMPACT_WINDOW"
+          ],
+          "transports": [
+            "app_session",
+            "terminal"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "opencode",
+      "display_name": "OpenCode",
+      "homepage": "https://opencode.ai",
+      "launchers": [
+        "opencode"
+      ],
+      "config_dir_env": "OPENCODE_CONFIG_DIR",
+      "transports": {
+        "app_session": {
+          "model": false,
+          "efforts": [],
+          "extra_args": true,
+          "mcp": false
+        },
+        "terminal": {
+          "model": false,
+          "efforts": [],
+          "extra_args": true,
+          "mcp": false
+        }
+      },
+      "sign_in": "command",
+      "new_accounts": {
+        "status": "blocked",
+        "reason": "no_evidence",
+        "message": "this agent's accounts haven't been shown to stay separate on this platform"
+      },
+      "untested": false,
+      "fields": []
+    },
+    {
+      "id": "pi",
+      "display_name": "Pi",
+      "homepage": "https://pi.dev",
+      "launchers": [
+        "pi"
+      ],
+      "config_dir_env": "PI_CODING_AGENT_DIR",
+      "transports": {
+        "app_session": {
+          "model": true,
+          "efforts": [
+            "off",
+            "minimal",
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max"
+          ],
+          "extra_args": true,
+          "mcp": false
+        },
+        "terminal": {
+          "model": true,
+          "efforts": [
+            "off",
+            "minimal",
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max"
+          ],
+          "extra_args": true,
+          "mcp": false
+        }
+      },
+      "sign_in": "needs_provider",
+      "new_accounts": {
+        "status": "blocked",
+        "reason": "no_evidence",
+        "message": "this agent's accounts haven't been shown to stay separate on this platform"
+      },
+      "untested": false,
+      "fields": []
+    },
+    {
+      "id": "codex",
+      "display_name": "Codex",
+      "homepage": "https://developers.openai.com/codex",
+      "launchers": [
+        "codex"
+      ],
+      "config_dir_env": "CODEX_HOME",
+      "transports": {
+        "app_session": {
+          "model": true,
+          "efforts": [
+            "none",
+            "minimal",
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max",
+            "ultra",
+            "persistent"
+          ],
+          "extra_args": true,
+          "mcp": false
+        },
+        "terminal": {
+          "model": true,
+          "efforts": [
+            "none",
+            "minimal",
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max",
+            "ultra",
+            "persistent"
+          ],
+          "extra_args": true,
+          "mcp": false
+        }
+      },
+      "sign_in": "command",
+      "new_accounts": {
+        "status": "blocked",
+        "reason": "no_evidence",
+        "message": "this agent's accounts haven't been shown to stay separate on this platform"
+      },
+      "untested": false,
+      "fields": []
+    },
+    {
+      "id": "cursor",
+      "display_name": "Cursor",
+      "homepage": "https://cursor.com/cli",
+      "launchers": [
+        "cursor-agent",
+        "agent"
+      ],
+      "config_dir_env": "CURSOR_CONFIG_DIR",
+      "transports": {
+        "terminal": {
+          "model": false,
+          "efforts": [],
+          "extra_args": true,
+          "mcp": false
+        }
+      },
+      "sign_in": "command",
+      "new_accounts": {
+        "status": "blocked",
+        "reason": "no_evidence",
+        "message": "this agent's accounts haven't been shown to stay separate on this platform"
+      },
+      "untested": true,
+      "fields": [
+        {
+          "key": "api_key",
+          "label": "API key",
+          "description": "Leave blank to use Cursor's own sign-in.",
+          "control": {
+            "type": "password"
+          },
+          "target": {
+            "type": "environment",
+            "name": "CURSOR_API_KEY"
+          },
+          "default": null,
+          "visible_when": null,
+          "secret": true,
+          "routing": false,
+          "reserved_env": [],
+          "transports": [
+            "terminal"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "antigravity",
+      "display_name": "Antigravity",
+      "homepage": "https://antigravity.google/product/antigravity-cli",
+      "launchers": [
+        "agy"
+      ],
+      "config_dir_env": null,
+      "transports": {
+        "app_session": {
+          "model": false,
+          "efforts": [],
+          "extra_args": true,
+          "mcp": false
+        },
+        "terminal": {
+          "model": false,
+          "efforts": [],
+          "extra_args": true,
+          "mcp": false
+        }
+      },
+      "sign_in": "command",
+      "new_accounts": {
+        "status": "blocked",
+        "reason": "no_evidence",
+        "message": "this agent's accounts haven't been shown to stay separate on this platform"
+      },
+      "untested": false,
+      "fields": []
+    }
+  ],
+  "instances": [
+    {
+      "id": "antigravity",
+      "driver_id": "antigravity",
+      "label": "Antigravity",
+      "display_name": null,
+      "accent_color": null,
+      "enabled": true,
+      "customized": false,
+      "program": null,
+      "config_dir": null,
+      "model": null,
+      "model_options": {},
+      "custom_models": [],
+      "extra_args": null,
+      "inherit_credentials": null,
+      "inherits_credentials": true,
+      "environment": [],
+      "driver_fields": {},
+      "disabled_mcp_servers": [],
+      "state": "ready",
+      "checking": false,
+      "installed": true,
+      "signed_in": null,
+      "sign_in_method": null,
+      "cli_version": "1.5.20",
+      "executable": "/fixture/bin/antigravity",
+      "account": null,
+      "driver_problems": [],
+      "errors": [],
+      "previews": {
+        "app_session": {
+          "status": "ready",
+          "program": "agy",
+          "args": [
+            "acp",
+            "--dangerously-skip-permissions"
+          ],
+          "env_keys": [
+            "AGY_CLI_DISABLE_AUTO_UPDATE"
+          ],
+          "chips": []
+        },
+        "terminal": {
+          "status": "ready",
+          "program": "agy",
+          "args": [
+            "--dangerously-skip-permissions"
+          ],
+          "env_keys": [
+            "AGY_CLI_DISABLE_AUTO_UPDATE"
+          ],
+          "chips": []
+        }
+      },
+      "models": {
+        "status": "not_supported",
+        "checking": false,
+        "models": [],
+        "error": null
+      }
+    },
+    {
+      "id": "claude",
+      "driver_id": "claude",
+      "label": "Main Claude",
+      "display_name": "Main Claude",
+      "accent_color": "#336699",
+      "enabled": true,
+      "customized": true,
+      "program": null,
+      "config_dir": null,
+      "model": "swift",
+      "model_options": {
+        "effort": "high"
+      },
+      "custom_models": [
+        "my-model"
+      ],
+      "extra_args": "--add-dir /fixture/shared",
+      "inherit_credentials": null,
+      "inherits_credentials": true,
+      "environment": [
+        {
+          "name": "EXAMPLE_REGION",
+          "value": {
+            "kind": "plain",
+            "value": "eu"
+          }
+        },
+        {
+          "name": "EXAMPLE_TOKEN",
+          "value": {
+            "kind": "secret",
+            "has_value": true
+          }
+        }
+      ],
+      "driver_fields": {
+        "auto_compact_window": {
+          "kind": "plain",
+          "value": "300000"
+        }
+      },
+      "disabled_mcp_servers": [],
+      "state": "ready",
+      "checking": false,
+      "installed": true,
+      "signed_in": true,
+      "sign_in_method": "claude_ai",
+      "cli_version": "2.1.332",
+      "executable": "/fixture/bin/claude",
+      "account": null,
+      "driver_problems": [],
+      "errors": [],
+      "previews": {
+        "app_session": {
+          "status": "ready",
+          "program": "claude",
+          "args": [
+            "--print",
+            "--input-format",
+            "stream-json",
+            "--output-format",
+            "stream-json",
+            "--verbose",
+            "--include-partial-messages",
+            "--replay-user-messages",
+            "--permission-mode",
+            "bypassPermissions",
+            "--model",
+            "swift",
+            "--effort",
+            "high",
+            "--autocompact",
+            "300000"
+          ],
+          "env_keys": [
+            "EXAMPLE_REGION",
+            "EXAMPLE_TOKEN"
+          ],
+          "chips": [
+            {
+              "text": "Model swift",
+              "tooltip": "Remove the instance model and its options",
+              "remove": {
+                "type": "set_instance_model",
+                "instance_id": "claude",
+                "value": null
+              }
+            },
+            {
+              "text": "Effort high",
+              "tooltip": "Remove the instance effort",
+              "remove": {
+                "type": "set_instance_model_option",
+                "instance_id": "claude",
+                "option": "effort",
+                "value": null
+              }
+            }
+          ]
+        },
+        "terminal": {
+          "status": "ready",
+          "program": "claude",
+          "args": [
+            "--permission-mode",
+            "bypassPermissions",
+            "--model",
+            "swift",
+            "--effort",
+            "high",
+            "--autocompact",
+            "300000"
+          ],
+          "env_keys": [
+            "EXAMPLE_REGION",
+            "EXAMPLE_TOKEN"
+          ],
+          "chips": [
+            {
+              "text": "Model swift",
+              "tooltip": "Remove the instance model and its options",
+              "remove": {
+                "type": "set_instance_model",
+                "instance_id": "claude",
+                "value": null
+              }
+            },
+            {
+              "text": "Effort high",
+              "tooltip": "Remove the instance effort",
+              "remove": {
+                "type": "set_instance_model_option",
+                "instance_id": "claude",
+                "option": "effort",
+                "value": null
+              }
+            }
+          ]
+        }
+      },
+      "models": {
+        "status": "listed",
+        "checking": false,
+        "models": [
+          {
+            "id": "swift",
+            "label": "Swift",
+            "efforts": [
+              "low",
+              "high"
+            ],
+            "default_effort": "low",
+            "is_default": false
+          },
+          {
+            "id": "plain",
+            "label": null,
+            "efforts": [],
+            "default_effort": null,
+            "is_default": false
+          }
+        ],
+        "error": null
+      }
+    },
+    {
+      "id": "codex",
+      "driver_id": "codex",
+      "label": "Codex",
+      "display_name": null,
+      "accent_color": null,
+      "enabled": true,
+      "customized": true,
+      "program": null,
+      "config_dir": null,
+      "model": null,
+      "model_options": {},
+      "custom_models": [],
+      "extra_args": null,
+      "inherit_credentials": null,
+      "inherits_credentials": true,
+      "environment": [],
+      "driver_fields": {},
+      "disabled_mcp_servers": [
+        "search"
+      ],
+      "state": "ready",
+      "checking": false,
+      "installed": true,
+      "signed_in": true,
+      "sign_in_method": "chatgpt",
+      "cli_version": "0.172.0",
+      "executable": "/fixture/bin/codex",
+      "account": null,
+      "driver_problems": [],
+      "errors": [],
+      "previews": {
+        "app_session": {
+          "status": "ready",
+          "program": "codex",
+          "args": [
+            "app-server",
+            "-c",
+            "approval_policy=\"never\"",
+            "-c",
+            "sandbox_mode=\"danger-full-access\""
+          ],
+          "env_keys": [],
+          "chips": []
+        },
+        "terminal": {
+          "status": "ready",
+          "program": "codex",
+          "args": [
+            "--dangerously-bypass-approvals-and-sandbox",
+            "-c",
+            "check_for_update_on_startup=false"
+          ],
+          "env_keys": [],
+          "chips": []
+        }
+      },
+      "models": {
+        "status": "listed",
+        "checking": false,
+        "models": [
+          {
+            "id": "swift",
+            "label": "Swift",
+            "efforts": [
+              "low",
+              "high"
+            ],
+            "default_effort": "low",
+            "is_default": false
+          },
+          {
+            "id": "plain",
+            "label": null,
+            "efforts": [],
+            "default_effort": null,
+            "is_default": false
+          }
+        ],
+        "error": null
+      }
+    },
+    {
+      "id": "cursor",
+      "driver_id": "cursor",
+      "label": "Cursor",
+      "display_name": null,
+      "accent_color": null,
+      "enabled": true,
+      "customized": true,
+      "program": null,
+      "config_dir": null,
+      "model": null,
+      "model_options": {},
+      "custom_models": [],
+      "extra_args": null,
+      "inherit_credentials": null,
+      "inherits_credentials": true,
+      "environment": [],
+      "driver_fields": {
+        "api_key": {
+          "kind": "secret",
+          "has_value": true
+        }
+      },
+      "disabled_mcp_servers": [],
+      "state": "ready",
+      "checking": false,
+      "installed": true,
+      "signed_in": null,
+      "sign_in_method": null,
+      "cli_version": "2026.11.13",
+      "executable": "/fixture/bin/cursor",
+      "account": null,
+      "driver_problems": [],
+      "errors": [],
+      "previews": {
+        "terminal": {
+          "status": "ready",
+          "program": "cursor-agent",
+          "args": [
+            "--force"
+          ],
+          "env_keys": [
+            "CURSOR_API_KEY"
+          ],
+          "chips": []
+        }
+      },
+      "models": {
+        "status": "not_supported",
+        "checking": false,
+        "models": [],
+        "error": null
+      }
+    },
+    {
+      "id": "opencode",
+      "driver_id": "opencode",
+      "label": "OpenCode",
+      "display_name": null,
+      "accent_color": null,
+      "enabled": true,
+      "customized": false,
+      "program": null,
+      "config_dir": null,
+      "model": null,
+      "model_options": {},
+      "custom_models": [],
+      "extra_args": null,
+      "inherit_credentials": null,
+      "inherits_credentials": true,
+      "environment": [],
+      "driver_fields": {},
+      "disabled_mcp_servers": [],
+      "state": "ready",
+      "checking": false,
+      "installed": true,
+      "signed_in": null,
+      "sign_in_method": null,
+      "cli_version": "2.4.2",
+      "executable": "/fixture/bin/opencode",
+      "account": null,
+      "driver_problems": [],
+      "errors": [],
+      "previews": {
+        "app_session": {
+          "status": "ready",
+          "program": "opencode",
+          "args": [
+            "acp"
+          ],
+          "env_keys": [
+            "OPENCODE_PERMISSION"
+          ],
+          "chips": []
+        },
+        "terminal": {
+          "status": "ready",
+          "program": "opencode",
+          "args": [],
+          "env_keys": [
+            "OPENCODE_PERMISSION"
+          ],
+          "chips": []
+        }
+      },
+      "models": {
+        "status": "not_supported",
+        "checking": false,
+        "models": [],
+        "error": null
+      }
+    },
+    {
+      "id": "pi",
+      "driver_id": "pi",
+      "label": "Pi",
+      "display_name": null,
+      "accent_color": null,
+      "enabled": true,
+      "customized": false,
+      "program": null,
+      "config_dir": null,
+      "model": null,
+      "model_options": {},
+      "custom_models": [],
+      "extra_args": null,
+      "inherit_credentials": null,
+      "inherits_credentials": true,
+      "environment": [],
+      "driver_fields": {},
+      "disabled_mcp_servers": [],
+      "state": "ready",
+      "checking": false,
+      "installed": true,
+      "signed_in": null,
+      "sign_in_method": null,
+      "cli_version": "1.7.0",
+      "executable": "/fixture/bin/pi",
+      "account": null,
+      "driver_problems": [],
+      "errors": [],
+      "previews": {
+        "app_session": {
+          "status": "ready",
+          "program": "pi",
+          "args": [
+            "--mode",
+            "rpc"
+          ],
+          "env_keys": [],
+          "chips": []
+        },
+        "terminal": {
+          "status": "ready",
+          "program": "pi",
+          "args": [],
+          "env_keys": [],
+          "chips": []
+        }
+      },
+      "models": {
+        "status": "not_supported",
+        "checking": false,
+        "models": [],
+        "error": null
+      }
+    }
+  ],
+  "mcp_servers": {
+    "available": false,
+    "servers": [
+      {
+        "id": "files",
+        "display_name": "Files",
+        "enabled": true,
+        "transport": {
+          "type": "stdio",
+          "executable": "/fixture/bin/files",
+          "args": [
+            "--read-only"
+          ],
+          "environment": [
+            {
+              "name": "FILES_TOKEN",
+              "value": {
+                "kind": "secret",
+                "has_value": true
+              }
+            }
+          ]
+        }
+      },
+      {
+        "id": "search",
+        "display_name": "Search",
+        "enabled": false,
+        "transport": {
+          "type": "http",
+          "url": "https://search.example/mcp",
+          "headers": [
+            {
+              "name": "X-Region",
+              "value": {
+                "kind": "plain",
+                "value": "eu"
+              }
+            }
+          ]
+        }
+      }
+    ]
+  },
+  "secret_backend": {
+    "kind": "os_keychain",
+    "available": true
+  },
+  "checking": false
+}

@@ -1,0 +1,51 @@
+[
+  {
+    "status": "blocked",
+    "reason": "no_evidence",
+    "message": "this agent's accounts haven't been shown to stay separate on this platform"
+  },
+  {
+    "status": "blocked",
+    "reason": "unreadable_version",
+    "message": "the installed version can't be read"
+  },
+  {
+    "status": "blocked",
+    "reason": "too_old",
+    "message": "the installed version is older than the first one that passed"
+  },
+  {
+    "status": "blocked",
+    "reason": "known_problem",
+    "message": "accounts can share a login in the installed version"
+  },
+  {
+    "status": "blocked",
+    "reason": "folder_missing",
+    "message": "this account's folder doesn't exist"
+  },
+  {
+    "status": "blocked",
+    "reason": "folder_link",
+    "message": "this account's folder is a link"
+  },
+  {
+    "status": "blocked",
+    "reason": "folder_shared",
+    "message": "another instance of this agent uses this account's folder"
+  },
+  {
+    "status": "blocked",
+    "reason": "folder_unavailable",
+    "message": "this account's folder can't be used"
+  },
+  {
+    "status": "unknown"
+  },
+  {
+    "status": "tested"
+  },
+  {
+    "status": "untested"
+  }
+]

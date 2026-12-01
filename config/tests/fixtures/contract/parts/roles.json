@@ -1,0 +1,86 @@
+[
+  {
+    "id": "writer",
+    "label": "Writer",
+    "description": "Writes drafts",
+    "default": {
+      "type": "instance",
+      "instance_id": "claude"
+    },
+    "assigned_instance_id": "robot",
+    "default_instance_id": "claude",
+    "instance_id": "robot",
+    "can_run_app_sessions": true,
+    "problem": null
+  },
+  {
+    "id": "reviewer",
+    "label": "Reviewer",
+    "description": "",
+    "default": {
+      "type": "follow_role",
+      "role_id": "writer"
+    },
+    "assigned_instance_id": null,
+    "default_instance_id": "robot",
+    "instance_id": "robot",
+    "can_run_app_sessions": true,
+    "problem": null
+  },
+  {
+    "id": "writer",
+    "label": "Writer",
+    "description": "Writes drafts",
+    "default": {
+      "type": "instance",
+      "instance_id": "claude"
+    },
+    "assigned_instance_id": "cursor",
+    "default_instance_id": "claude",
+    "instance_id": "cursor",
+    "can_run_app_sessions": false,
+    "problem": "no_app_sessions"
+  },
+  {
+    "id": "writer",
+    "label": "Writer",
+    "description": "Writes drafts",
+    "default": {
+      "type": "instance",
+      "instance_id": "claude"
+    },
+    "assigned_instance_id": "pi",
+    "default_instance_id": "claude",
+    "instance_id": "pi",
+    "can_run_app_sessions": true,
+    "problem": "disabled"
+  },
+  {
+    "id": "writer",
+    "label": "Writer",
+    "description": "Writes drafts",
+    "default": {
+      "type": "instance",
+      "instance_id": "claude"
+    },
+    "assigned_instance_id": "retired",
+    "default_instance_id": "claude",
+    "instance_id": "retired",
+    "can_run_app_sessions": false,
+    "problem": "unavailable"
+  },
+  {
+    "id": "writer",
+    "label": "Writer",
+    "description": "Writes drafts",
+    "default": {
+      "type": "instance",
+      "instance_id": "claude"
+    },
+    "assigned_instance_id": "gone",
+    "default_instance_id": "claude",
+    "instance_id": "gone",
+    "can_run_app_sessions": false,
+    "problem": "missing_instance"
+  }
+]

@@ -16,7 +16,7 @@ use crate::accounts::{self, AccountBlock, FolderProblem};
 use crate::check::{InvalidSettings, SettingsPlace};
 use crate::driver::DriverRegistry;
 use crate::driver_check::DriverProblem;
-use crate::id::{InstanceId, RoleId};
+use crate::id::{InstanceId, McpServerId, RoleId};
 use crate::repository::{CommitOutcome, RepositoryError, SettingsCommit};
 use crate::secret_worker::Ticket;
 use crate::settings::AgentSettings;
@@ -51,6 +51,39 @@ impl MutationRequest {
 fn object<'de, D: Deserializer<'de>, T: DeserializeOwned>(deserializer: D) -> Result<T, D::Error> {
     let object = Map::<String, Value>::deserialize(deserializer)?;
     T::deserialize(Value::Object(object)).map_err(D::Error::custom)
+}
+
+/// Like [`object`], for each item in a list.
+fn objects<'de, D: Deserializer<'de>, T: DeserializeOwned>(
+    deserializer: D,
+) -> Result<Vec<T>, D::Error> {
+    let items = Vec::<Value>::deserialize(deserializer)?.into_iter();
+    items
+        .map(|item| object(item).map_err(D::Error::custom))
+        .collect()
+}
+
+/// A request to check instances again. Like a [`MutationRequest`], it's only read.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RefreshRequest {
+    /// The instance to check. Without one, it's every enabled instance.
+    pub instance_id: Option<InstanceId>,
+    /// Whether to look up models again too. It's `false` if it's missing or `null`.
+    #[serde(default, deserialize_with = "or_false")]
+    pub refresh_models: bool,
+}
+
+impl RefreshRequest {
+    /// Reads a request, which must have exactly the right form. The error never repeats any
+    /// of it, and is always [`InvalidRequest`](MutationError::InvalidRequest).
+    pub fn from_json(request: Value) -> Result<Self, MutationError> {
+        object(request).map_err(|_| MutationError::InvalidRequest)
+    }
+}
+
+fn or_false<'de, D: Deserializer<'de>>(deserializer: D) -> Result<bool, D::Error> {
+    Ok(Option::deserialize(deserializer)?.unwrap_or_default())
 }
 
 /// One change to the settings. In JSON, `type` is its name in snake case. An optional
@@ -210,6 +243,34 @@ pub enum SettingsMutation {
         /// The field's key.
         key: String,
     },
+    /// Adds an MCP server, or replaces all of it, so any entry that's left out is removed.
+    /// **MCP changes aren't available yet**, so this and the next two always fail with
+    /// [`McpUnavailable`](MutationError::McpUnavailable).
+    UpsertMcpServer {
+        /// The server. If there isn't one with this ID, it's added.
+        server_id: McpServerId,
+        /// Its name.
+        display_name: String,
+        /// Whether any agent can use it.
+        enabled: bool,
+        /// How agents connect to it.
+        #[serde(deserialize_with = "object")]
+        transport: McpTransportChange,
+    },
+    /// Removes an MCP server.
+    RemoveMcpServer {
+        /// The server.
+        server_id: McpServerId,
+    },
+    /// Turns an MCP server on or off for one instance.
+    SetInstanceMcpEnabled {
+        /// The instance.
+        instance_id: InstanceId,
+        /// The server.
+        server_id: McpServerId,
+        /// Whether the instance can use it.
+        enabled: bool,
+    },
 }
 
 impl SettingsMutation {
@@ -235,6 +296,9 @@ impl SettingsMutation {
             Self::RemoveInstanceEnv { .. } => "remove_instance_env",
             Self::SetInstanceDriverField { .. } => "set_instance_driver_field",
             Self::ClearInstanceDriverField { .. } => "clear_instance_driver_field",
+            Self::UpsertMcpServer { .. } => "upsert_mcp_server",
+            Self::RemoveMcpServer { .. } => "remove_mcp_server",
+            Self::SetInstanceMcpEnabled { .. } => "set_instance_mcp_enabled",
         }
     }
 }
@@ -270,6 +334,61 @@ impl fmt::Debug for ValueChange {
             Self::Keep {} => "Keep",
             Self::Set { .. } => "Set",
         })
+    }
+}
+
+/// How agents connect to a changed MCP server. `Debug` shows only which kind it is.
+#[derive(Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+pub enum McpTransportChange {
+    /// The agent starts it.
+    Stdio {
+        /// Its program.
+        executable: String,
+        /// Its arguments.
+        args: Vec<String>,
+        /// All of its variables.
+        #[serde(deserialize_with = "objects")]
+        environment: Vec<McpValueChange>,
+    },
+    /// The agent connects to its address.
+    Http {
+        /// Its address.
+        url: String,
+        /// All of its headers.
+        #[serde(deserialize_with = "objects")]
+        headers: Vec<McpValueChange>,
+    },
+}
+
+impl fmt::Debug for McpTransportChange {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Stdio { .. } => "Stdio",
+            Self::Http { .. } => "Http",
+        })
+    }
+}
+
+/// A variable or header of a changed MCP server. `Debug` hides it all.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct McpValueChange {
+    /// Its name.
+    pub name: String,
+    /// The saved entry that this one replaces, if its name is different. Then
+    /// [`Keep`](ValueChange::Keep) keeps that entry's value.
+    pub previous_name: Option<String>,
+    /// Whether its value is a secret.
+    pub secret: bool,
+    /// Its value, as text.
+    #[serde(deserialize_with = "object")]
+    pub value: ValueChange,
+}
+
+impl fmt::Debug for McpValueChange {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("McpValueChange").finish_non_exhaustive()
     }
 }
 
@@ -380,6 +499,9 @@ pub enum MutationError {
     /// The request doesn't have the right form.
     #[error("the request isn't valid")]
     InvalidRequest,
+    /// MCP servers can't be changed yet.
+    #[error("MCP servers can't be changed yet")]
+    McpUnavailable,
     /// The change is for something that doesn't exist.
     #[error("{0} doesn't exist")]
     NotFound(MissingItem),

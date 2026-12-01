@@ -1,0 +1,8 @@
+{
+  "expected_revision": 3,
+  "mutation": {
+    "instance_id": "claude",
+    "model": "my-model",
+    "type": "remove_custom_model"
+  }
+}

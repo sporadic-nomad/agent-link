@@ -38,6 +38,10 @@
 //! - [`StatusCoordinator`] checks enabled instances on explicit triggers and shares three
 //!   workers between status and model actions. The repository caches successes and typed
 //!   lookup failures. [`reconcile`] identifies which settings changes affect launches.
+//! - [`SnapshotPublisher`] gives a settings UI everything it shows, as one versioned
+//!   [`AgentSettingsSnapshot`]. [`StatusCoordinator::observe`] reads its settings and checks
+//!   together. Snapshots never have a secret's value, and locked ones have no settings.
+//!   [`MutationResponse`] and [`AgentSettingsError`] are the other responses.
 //! - [`account_decision`] decides which CLI versions allow extra accounts. **Use it for
 //!   every later action too**, because a new version can have a known problem. It never
 //!   blocks main accounts, finding the program or checking its version.
@@ -101,6 +105,7 @@ mod resolve;
 mod secret_worker;
 mod secrets;
 mod settings;
+mod snapshot;
 mod status;
 mod store;
 mod version;
@@ -128,8 +133,8 @@ pub use materialize::{
     PreparedStatus, StatusResult, TerminalLaunch, TerminalTrust,
 };
 pub use mutation::{
-    ChangeProblem, MissingItem, MutationContext, MutationError, MutationOutcome, MutationRequest,
-    SettingsMutation, ValueChange,
+    ChangeProblem, McpTransportChange, McpValueChange, MissingItem, MutationContext, MutationError,
+    MutationOutcome, MutationRequest, RefreshRequest, SettingsMutation, ValueChange,
 };
 pub use repository::{
     CleanupClaim, CleanupScope, CommitOutcome, RepositoryError, ReserveError, SettingsCommit,
@@ -141,6 +146,7 @@ pub use resolve::{
     resolve_pinned,
 };
 pub use settings::{AgentSettings, McpServerConfig, McpTransport, SCHEMA_VERSION};
+pub use snapshot::*;
 pub use store::{
     LoadError, LoadedSettings, LockReason, LockedSettings, SettingsStore, UpgradeStep,
 };

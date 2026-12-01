@@ -1,0 +1,8 @@
+{
+  "expected_revision": 3,
+  "mutation": {
+    "instance_id": "claude",
+    "type": "set_instance_extra_args",
+    "value": "--verbose"
+  }
+}

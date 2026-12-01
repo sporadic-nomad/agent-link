@@ -27,6 +27,11 @@ pub trait CheckRunner: Send + Sync {
         version_only: bool,
         current: &dyn Fn() -> bool,
     ) -> Result<CheckEvidence, CheckFailure>;
+    /// After status fails with [`MissingFolder`](CheckFailure::MissingFolder), say what's wrong
+    /// with the folder. This is only shown. `None` means that it isn't known.
+    fn folder_problem(&self, _launch: &ResolvedLaunch) -> Option<FolderProblem> {
+        None
+    }
     /// Look up models for the same executable observed by status.
     fn models(
         &self,
@@ -158,6 +163,9 @@ impl CheckRunner for ProductionRunner {
             signed_in: report.result.signed_in,
             method: report.sign_in_method,
         })
+    }
+    fn folder_problem(&self, launch: &ResolvedLaunch) -> Option<FolderProblem> {
+        crate::materialize::folder_problem(launch, &self.context)
     }
     fn models(
         &self,

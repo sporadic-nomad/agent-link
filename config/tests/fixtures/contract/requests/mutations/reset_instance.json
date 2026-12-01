@@ -1,0 +1,7 @@
+{
+  "expected_revision": 3,
+  "mutation": {
+    "instance_id": "claude",
+    "type": "reset_instance"
+  }
+}
