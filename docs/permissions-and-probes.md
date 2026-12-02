@@ -45,7 +45,7 @@ let launch = profile.rpc_launch_with_options(
 | `claude` | `--permission-mode bypassPermissions` (if `accepts_bypass_warning()`) | `--permission-mode bypassPermissions` |
 | `codex` | `--dangerously-bypass-approvals-and-sandbox` | `-c approval_policy="never" -c sandbox_mode="danger-full-access"` |
 | `pi` | *(none; native tools run without approval)* | *(none)* |
-| `opencode` | `OPENCODE_PERMISSION={"*":"allow"}` env default | `OPENCODE_PERMISSION={"*":"allow"}` env default |
+| `opencode` | `OPENCODE_PERMISSION={"*":"allow"}` env default (1.x only: 2.4.2 ignores it) | `OPENCODE_PERMISSION={"*":"allow"}` env default (1.x only: 2.4.2 ignores it, so `agent-link-config` sessions add an `OPENCODE_CONFIG_CONTENT` rule from 2.0) |
 | `cursor` | `--force` (explicit denies still apply) | `Error::Unsupported` |
 | `antigravity` | `--dangerously-skip-permissions` (raw PTY plan) | `agy acp --dangerously-skip-permissions` |
 
@@ -147,6 +147,7 @@ the other facts are empty.
 | `api_key_env()` | Variables that hold a credential, or name a file that holds one |
 | `routing_env()` | Variables that choose where requests go, or as whom, including where a cloud account's credentials are found |
 | `login_storage_env()` | Other variables that move where logins, or state that may hold one, are kept |
+| `model_list_env()` | Other variables that can change which models it lists, such as ones that name a config file or hold config. Launches and model lookups keep them, so a host that caches a model list should key it by their values too. OpenCode lists `OPENCODE_CONFIG`, `OPENCODE_CONFIG_CONTENT`, `OPENCODE_CLI_CONFIG_CONTENT`, `XDG_CONFIG_HOME` and `OPENCODE_TEST_HOME`. Antigravity lists its `AGY_LLM_GATEWAY_MODELS` and `AGY_LLM_GATEWAY_TIER_*` variables and `ANTIGRAVITY_APP_DATA_DIR`, by their names only |
 | `sign_in_command()` | `SignInCommand`. Use `direct_args(program, provider)` for a resolved direct PTY. Only Pi needs a provider |
 | `separation_evidence()` | Tests of whether two config folders keep separate logins |
 | `efforts()` | The [efforts](agents-and-delivery.md#pty-model-and-reasoning-effort) that its launches accept. Empty by default, which doesn't mean that all are refused |
@@ -288,8 +289,9 @@ match find_program(profile.launchers(), &EnvPolicy::default(), &options) {
   a `~` entry, the error is `TildeInPath`. This uses `HOME` from the policy, and doesn't
   check entries for other users, such as `~other/bin`. Use `$HOME/bin` instead.
 - **Windows:** there is no login shell. The search uses `PATHEXT` on
-  `EnvPolicy::effective_path`, as before, but skips relative entries. This hasn't been run
-  on Windows.
+  `EnvPolicy::effective_path`, as before, but skips relative entries. The `PATHEXT` is the
+  one the policy gives the child (`EnvPolicy::child_var`), or Windows' default if it gets
+  none, not the host's. RPC launches use the same one. This hasn't been run on Windows.
 
 **Only `ProgramError::NotFound` means that the program is missing.** The other errors mean
 that the lookup couldn't tell, or that the program can't be used as `PATH` is now:

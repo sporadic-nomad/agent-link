@@ -178,7 +178,7 @@ Agent CLIs change rendering behavior (color depth, synchronized output) based on
 - `resolve::find_on_path(bins)` / `resolve::find_in_path_os(path, bins)`:
   - Searches `bin` -> `dir` -> extension.
   - On Unix, checks regular files with any execute bit (`0o111`).
-  - On Windows, intersects `PATHEXT` with `LAUNCHABLE_EXTS` (`.com`, `.exe`, `.bat`, `.cmd`), ignoring `.ps1`/`.vbs` and never resolving bare extensionless npm shell shims.
+  - On Windows, intersects this process's `PATHEXT` with `LAUNCHABLE_EXTS` (`.com`, `.exe`, `.bat`, `.cmd`), ignoring `.ps1`/`.vbs` and never resolving bare extensionless npm shell shims. `program::find_program` and RPC launches use the child's `PATHEXT` instead.
 - `proc`: `kill_tree(pid)`, `output_with_timeout(cmd, timeout)` (runs `setsid` on Unix so interactive login shells don't stop on `SIGTTIN`/`SIGTTOU`), `system32_program(stem)`, plus Windows-only `no_console_window(&mut cmd)`, `kill_process_tree(pid)`, and `status_with_timeout(cmd, timeout)`.
 
 `output_with_timeout` keeps the child owned by the caller while separate workers drain

@@ -46,7 +46,9 @@ pub const OPENCODE_PERMISSION_ENV: &str = "OPENCODE_PERMISSION";
 /// a real `task` subagent read an external marker file and returned it to its parent
 /// with this value and with the narrow workaround, using a local scripted model peer.
 /// Native policy remained pending at the deadline without forwarding an approval.
-/// This evidence does not cover OpenCode v2.
+/// This evidence does not cover OpenCode v2. **2.4.2 ignores this variable**, so a main
+/// session there still asked before a read (see `docs/agent-launch-validation.md`). This
+/// profile's launches don't know the version and still set only this variable.
 pub const OPENCODE_PERMISSION_DEFAULT: &str = r#"{"*":"allow"}"#;
 
 /// Narrow compatibility workaround, distinct from the broad unattended default.
@@ -403,6 +405,17 @@ impl AgentProfile for OpencodeProfile {
 
     fn login_storage_env(&self) -> &'static [&'static str] {
         LOGIN_STORAGE_ENV
+    }
+
+    // Config can add providers and models. These are all in `MANAGED_ENV`.
+    fn model_list_env(&self) -> &'static [&'static str] {
+        &[
+            "OPENCODE_CONFIG",
+            "OPENCODE_CONFIG_CONTENT",
+            "OPENCODE_CLI_CONFIG_CONTENT",
+            "XDG_CONFIG_HOME",
+            "OPENCODE_TEST_HOME",
+        ]
     }
 
     fn sign_in_command(&self) -> Option<SignInCommand> {

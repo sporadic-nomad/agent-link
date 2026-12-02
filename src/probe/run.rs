@@ -124,8 +124,6 @@ impl Probe {
         if self.cwd.is_none() {
             diagnostics.push(ContextDiagnostic::WorkingDirectoryUnavailable);
         }
-        #[cfg(windows)]
-        diagnostics.push(ContextDiagnostic::HostPathExt);
         ProbeReport {
             result: ProbeResult::default(),
             sign_in_method: SignInMethod::Unknown,
@@ -146,8 +144,18 @@ impl Probe {
         }
     }
 
-    pub(super) fn profile(&self, profile: &dyn AgentProfile) -> ProbeReport {
+    /// For the grouped checks, which search for programs with this process's `PATHEXT`.
+    /// A target's program was found before the check, which never searches.
+    pub(super) fn grouped_report(&self) -> ProbeReport {
+        #[allow(unused_mut)]
         let mut report = self.empty_report();
+        #[cfg(windows)]
+        report.diagnostics.push(ContextDiagnostic::HostPathExt);
+        report
+    }
+
+    pub(super) fn profile(&self, profile: &dyn AgentProfile) -> ProbeReport {
+        let mut report = self.grouped_report();
         report.compatibility = profile.compatibility();
         if self.cwd.is_none() {
             return report;

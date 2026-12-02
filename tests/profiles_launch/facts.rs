@@ -43,6 +43,7 @@ fn a_three_method_host_profile_has_no_facts_and_accepts_every_input() {
     assert!(host.api_key_env().is_empty());
     assert!(host.routing_env().is_empty());
     assert!(host.login_storage_env().is_empty());
+    assert!(host.model_list_env().is_empty());
     assert_eq!(host.sign_in_command(), None);
     assert!(host.separation_evidence().is_empty());
     assert!(host.efforts().is_empty());
@@ -282,6 +283,40 @@ fn builtins_keep_key_routing_and_login_storage_variables_apart() {
                 chars.all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_'),
                 "{id} {name}"
             );
+        }
+    }
+}
+
+/// The other inherited variables that can change a model list, compared in full. None is
+/// in another list or is the config folder, so a host keys by each one only once.
+#[test]
+fn model_list_variables_are_complete_and_in_no_other_list() {
+    for (id, names) in [
+        (
+            "opencode",
+            "OPENCODE_CONFIG OPENCODE_CONFIG_CONTENT OPENCODE_CLI_CONFIG_CONTENT \
+             XDG_CONFIG_HOME OPENCODE_TEST_HOME",
+        ),
+        (
+            "antigravity",
+            "AGY_LLM_GATEWAY_MODELS AGY_LLM_GATEWAY_TIER_FLASH AGY_LLM_GATEWAY_TIER_FLASH_LITE \
+             AGY_LLM_GATEWAY_TIER_PRO ANTIGRAVITY_APP_DATA_DIR",
+        ),
+        ("claude", ""),
+        ("codex", ""),
+        ("pi", ""),
+        ("cursor", ""),
+    ] {
+        let p = profile(id);
+        let mut listed = p.model_list_env().to_vec();
+        listed.sort_unstable();
+        let mut expected = words(names);
+        expected.sort_unstable();
+        assert_eq!(listed, expected, "{id}");
+        let others = [p.api_key_env(), p.routing_env(), p.login_storage_env()].concat();
+        for name in p.model_list_env() {
+            assert!(!others.contains(name), "{id} {name}");
+            assert_ne!(p.config_dir_env(), Some(*name), "{id} {name}");
         }
     }
 }

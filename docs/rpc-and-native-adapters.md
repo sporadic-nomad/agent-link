@@ -35,7 +35,8 @@ let (child, events) = RpcChild::spawn(spec)?;
 
 On Unix, `preflight` checks shell arguments and quoting; the spawned login shell
 resolves the agent executable. On Windows, `preflight` also resolves the launcher
-on the child's effective PATH before spawning.
+on the child's effective PATH, with the child's `PATHEXT` (Windows' default if it gets
+none), before spawning.
 Preflight does not reserve resources or guarantee spawn or agent startup. In particular,
 an absent Unix launcher can pass both preflight and spawn, then emit `RpcEvent::Exit`.
 Inspect its stderr tail and use `RpcChild::try_wait` to observe the shell's exit status.

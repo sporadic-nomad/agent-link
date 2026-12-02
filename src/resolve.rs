@@ -42,12 +42,30 @@ pub fn find_on_path(bins: &[&str]) -> Option<PathBuf> {
 
 /// [`find_on_path`] against an EXPLICIT `PATH` value — the child's own, when it
 /// differs from ours (see the module note). An absolute launcher doesn't use `PATH`,
-/// even an empty one.
+/// even an empty one. On Windows, the extensions still come from this process's
+/// `PATHEXT`.
 pub fn find_in_path_os(path: &OsStr, bins: &[&str]) -> Option<PathBuf> {
-    let dirs: Vec<PathBuf> = std::env::split_paths(path)
+    find_bin_in(&path_dirs(path), bins)
+}
+
+/// [`find_in_path_os`], with `names` giving the file names to try for each of `bins`.
+/// RPC launches pass names from the child's own `PATHEXT`.
+#[cfg(all(not(unix), feature = "rpc"))]
+pub(crate) fn find_in_path_with(
+    path: &OsStr,
+    bins: &[&str],
+    names: impl Fn(&str) -> Vec<String>,
+) -> Option<PathBuf> {
+    let dirs = path_dirs(path);
+    bins.iter()
+        .find_map(|bin| find_candidate(&dirs, bin, &names(bin), is_executable_file))
+}
+
+/// `path`'s entries, without empty ones.
+fn path_dirs(path: &OsStr) -> Vec<PathBuf> {
+    std::env::split_paths(path)
         .filter(|d| !d.as_os_str().is_empty())
-        .collect();
-    find_bin_in(&dirs, bins)
+        .collect()
 }
 
 /// The scan against an explicit directory list (testable).

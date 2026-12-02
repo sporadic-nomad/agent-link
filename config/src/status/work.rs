@@ -7,8 +7,15 @@ impl Shared {
     pub(super) fn state(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap()
     }
+    /// Host repository calls run under this gate, and a worker catches their panics. The
+    /// gate guards no data, so recover it after one. Otherwise every later call, even
+    /// `shutdown` in `Drop`, would panic. The worker publishes the failure, and later work
+    /// reads the repository's row again, whether or not the panicking write saved it.
+    pub(super) fn gate(&self) -> MutexGuard<'_, ()> {
+        self.publish.lock().unwrap_or_else(PoisonError::into_inner)
+    }
     pub(super) fn sync(&self) -> Result<(), CheckFailure> {
-        let _gate = self.publish.lock().unwrap();
+        let _gate = self.gate();
         self.sync_under_gate()
     }
     pub(super) fn sync_under_gate(&self) -> Result<(), CheckFailure> {
@@ -41,7 +48,7 @@ impl Shared {
     }
     pub(super) fn observe(&self) -> Result<ObservedSettings, ObserveError> {
         let mut observed = {
-            let _gate = self.publish.lock().unwrap();
+            let _gate = self.gate();
             self.state().live().map_err(|_| ObserveError::Stopped)?;
             let loaded = self.load_under_gate()?;
             let is_ready = matches!(loaded, LoadedSettings::Ready { .. });
@@ -176,7 +183,7 @@ impl Shared {
         is_current() && self.sync_under_gate().is_ok() && is_current()
     }
     fn valid(&self, job: &Job) -> bool {
-        let _gate = self.publish.lock().unwrap();
+        let _gate = self.gate();
         self.sync_for(job)
     }
     fn execute(&self, job: &Job) {
@@ -290,7 +297,7 @@ impl Shared {
     ) {
         let now = (self.now)();
         {
-            let _gate = self.publish.lock().unwrap();
+            let _gate = self.gate();
             if !self.sync_for(job) {
                 return;
             }
@@ -398,7 +405,7 @@ impl Shared {
         // Claim the actual process only after re-reading the shared row. A concurrent
         // manual refresh can upgrade a queued cache read before this decision.
         let reused = {
-            let _gate = self.publish.lock().unwrap();
+            let _gate = self.gate();
             if !self.sync_for(job) {
                 return;
             }
@@ -484,7 +491,7 @@ impl Shared {
         row: &StoredModelCache,
     ) {
         let announce = loop {
-            let _gate = self.publish.lock().unwrap();
+            let _gate = self.gate();
             if !self.sync_for(job) {
                 return;
             }
@@ -549,7 +556,7 @@ impl Shared {
     }
     fn cache_error(&self, job: &Job) {
         let announce = {
-            let _gate = self.publish.lock().unwrap();
+            let _gate = self.gate();
             self.sync_for(job) && self.fail_cache(job)
         };
         if announce {

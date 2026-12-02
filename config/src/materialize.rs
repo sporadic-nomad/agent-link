@@ -106,9 +106,15 @@ pub enum MaterializeError {
     /// The action does not match the transport or the profile refuses its inputs.
     #[error("the requested launch options cannot be applied")]
     InvalidLaunch,
-    /// A variable name or value cannot be applied.
+    /// A variable name or value cannot be applied. That includes an inherited
+    /// `OPENCODE_CONFIG_CONTENT` that an OpenCode 2.x app session can't add its rule to.
     #[error("the launch environment cannot be applied")]
     Environment,
+    /// The setting that gives this app session full access depends on the CLI version,
+    /// and the resolution has none, or one that isn't a numeric release. Only OpenCode
+    /// needs one. Check the version again and resolve with it. Nothing was started.
+    #[error("the installed version is needed to start this app session")]
+    UnknownVersion,
 }
 
 /// Ready for immediate use. The finished launch can contain private arguments and secrets.
@@ -638,7 +644,19 @@ impl SettingsStore {
             }
         }
         match command {
-            CommandPlan::Rpc(launch) => launch.merge_env_into(&mut env),
+            CommandPlan::Rpc(launch) => {
+                launch.merge_env_into(&mut env);
+                // The merge starts from the value that the child would inherit. A
+                // login shell's startup files can't change the result, because the
+                // final environment step sets it again.
+                let record = resolved.record();
+                if crate::opencode::needs_rule(&record.driver_id, record.cli_version.as_deref())? {
+                    let name = crate::opencode::CONFIG_CONTENT_ENV;
+                    let inherited = env.child_var(name.as_ref());
+                    let merged = crate::opencode::with_full_access(inherited.as_deref())?;
+                    set_value(&mut env, name, merged);
+                }
+            }
             CommandPlan::Direct { base, .. } => base.merge_env_into(&mut env),
             _ => {
                 for &(name, value) in profile.no_update_env() {
@@ -718,6 +736,9 @@ impl<'a> CommandPlan<'a> {
         let profile = resolved.profile();
         match action {
             LaunchAction::Session if resolved.transport() == Transport::AppSession => {
+                // Before any secret is read or program is looked up.
+                let record = resolved.record();
+                crate::opencode::needs_rule(&record.driver_id, record.cli_version.as_deref())?;
                 Ok(Self::Rpc(rpc_launch(resolved, &resolved.launchers()[0])?))
             }
             LaunchAction::Terminal(choice, size) if resolved.transport() == Transport::Terminal => {

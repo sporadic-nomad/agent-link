@@ -69,6 +69,36 @@ fn windows_rules_use_pathext_and_only_absolute_entries() {
     assert_eq!(find(&["agent"], &[relative, &native]), Some(exe));
 }
 
+/// The Windows search uses the `PATHEXT` that the policy gives the child, so the same
+/// folder can give another launcher than this process's `PATHEXT` would.
+#[test]
+fn windows_search_uses_the_child_pathext() {
+    let dir = tempfile::tempdir().unwrap();
+    let exe = write_exec(dir.path(), "agent.exe");
+    let cmd = write_exec(dir.path(), "agent.cmd");
+    let mut env = EnvPolicy {
+        inherit: false,
+        ..EnvPolicy::default()
+    };
+    env.set("PATH", dir.path());
+    let found = |env: &EnvPolicy| find_for_child(&["agent"], env).map(|found| found.program);
+    env.set("PATHEXT", ".CMD;.EXE");
+    assert_eq!(found(&env), Some(cmd.clone()));
+    env.set("PATHEXT", ".EXE;.CMD");
+    assert_eq!(found(&env), Some(exe.clone()));
+    // An absolute program keeps its extension only if the child's `PATHEXT` allows it.
+    let absolute = cmd.to_str().unwrap();
+    assert_eq!(find_for_child(&[absolute], &env).unwrap().program, cmd);
+    env.set("PATHEXT", ".EXE");
+    assert_eq!(find_for_child(&[absolute], &env), None);
+    // A child without one gets Windows' default, whatever this process has.
+    env.remove("PATHEXT");
+    assert_eq!(child_pathext(&env), None);
+    assert_eq!(found(&env), Some(exe));
+    let found = find_for_child(&["agent"], &env).unwrap();
+    assert_eq!(found.path, dir.path().as_os_str().to_os_string());
+}
+
 /// `PATH` is an environment value, so a log of the result mustn't show it.
 #[test]
 fn debug_output_hides_path() {

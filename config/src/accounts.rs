@@ -148,6 +148,11 @@ fn is_known_problem(evidence: &SeparationEvidence, version: &Version) -> bool {
 #[derive(PartialEq, Eq, PartialOrd, Ord)]
 struct Version(Vec<u64>);
 
+/// Whether `text` is a numeric release at or after `first`, or `None` if either isn't one.
+pub(crate) fn is_at_least(text: &str, first: &str) -> Option<bool> {
+    Some(Version::parse(text)? >= Version::parse(first)?)
+}
+
 /// Whether a status value is a numeric release, safe to copy into launch records.
 pub(crate) fn is_version(text: &str) -> bool {
     Version::parse(text).is_some()

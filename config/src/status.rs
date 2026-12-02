@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use state::{Intent, Job, Kind, State};
 use std::collections::BTreeMap;
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
 /// Outcome of testing the program, independent of the sign-in check.
@@ -240,7 +240,7 @@ impl StatusCoordinator {
     }
     /// Schedule every enabled instance once when the host starts background work.
     pub fn start(&self) -> Result<(), CheckFailure> {
-        let _gate = self.shared.publish.lock().unwrap();
+        let _gate = self.shared.gate();
         let synced = self.shared.sync_under_gate();
         let mut state = self.shared.state();
         state.live()?;
@@ -361,7 +361,7 @@ impl StatusCoordinator {
         if !ticket.owner.ptr_eq(&Arc::downgrade(&self.shared)) {
             return Err(CheckFailure::Unavailable);
         }
-        let _gate = self.shared.publish.lock().unwrap();
+        let _gate = self.shared.gate();
         {
             let mut state = self.shared.state();
             state.live()?;
@@ -397,7 +397,7 @@ impl StatusCoordinator {
     }
     /// Cancel outstanding requests and discard late results. Does not wait on a subprocess.
     pub fn shutdown(&self) {
-        let _gate = self.shared.publish.lock().unwrap();
+        let _gate = self.shared.gate();
         let mut state = self.shared.state();
         state.stopped = true;
         state.queue.clear();

@@ -723,6 +723,7 @@
             "acp"
           ],
           "env_keys": [
+            "OPENCODE_CONFIG_CONTENT",
             "OPENCODE_PERMISSION"
           ],
           "chips": []

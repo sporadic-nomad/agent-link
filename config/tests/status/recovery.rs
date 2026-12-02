@@ -284,6 +284,45 @@ fn runner_panics_publish_each_failure_and_release_the_worker() {
     );
 }
 
+/// The host's repository can panic while a model row is published. The worker publishes
+/// the failure, and every later call works, including a refresh that replaces whatever
+/// the panicking write left in the repository.
+#[test]
+fn a_repository_panic_while_saving_models_leaves_the_coordinator_usable() {
+    let f = Fixture::new(&["pi"]);
+    let pi = id("pi");
+    f.coordinator.start().unwrap();
+    f.status().send(available()).unwrap();
+    f.notice(CheckChange::Status(pi.clone()));
+    let (repo, which) = (f.repo.clone(), pi.clone());
+    f.repo.before_cache_write(move || {
+        // Whether the write happened can't be known. Here, it did.
+        let row = StoredModelCache {
+            fingerprint: "left-behind".into(),
+            revision: 1,
+            result: Err(ModelProbeError::NoModels),
+        };
+        repo.put_models(&which, Some(row));
+        panic!("the repository failed");
+    });
+    f.models().send(Err(ModelProbeError::Failed)).unwrap();
+    f.notice(CheckChange::Models(pi.clone()));
+    f.coordinator.wait_idle(WAIT).unwrap();
+    assert_eq!(f.coordinator.model_error(&pi), Some(CheckFailure::Worker));
+
+    f.coordinator.observe().unwrap();
+    f.coordinator.refresh(&pi).unwrap();
+    f.status().send(available()).unwrap();
+    f.models().send(Err(ModelProbeError::NoModels)).unwrap();
+    f.coordinator.wait_idle(WAIT).unwrap();
+    assert_eq!(f.coordinator.model_error(&pi), None);
+    let status = f.coordinator.status(&pi).unwrap().unwrap();
+    let row = f.repo.load_model_cache(&pi).unwrap().unwrap();
+    assert_eq!(Some(row.fingerprint), status.model_fingerprint);
+    assert_eq!(row.result, Err(ModelProbeError::NoModels));
+    f.coordinator.shutdown();
+}
+
 struct FaultRunner(Result<CheckEvidence, CheckFailure>);
 impl CheckRunner for FaultRunner {
     fn status(

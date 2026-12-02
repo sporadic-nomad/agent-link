@@ -505,6 +505,69 @@ exec /bin/sh -c "$4"
         }
     }
 
+    /// OpenCode 2.4.2 ignores `OPENCODE_PERMISSION`, so app sessions on 2.0 and later add
+    /// the tested V2 rule to the end of the inherited `OPENCODE_CONFIG_CONTENT`, keeping the
+    /// rest. 1.x keeps that config as it is. Without a known version, or with config that
+    /// can't take the rule, nothing starts.
+    #[test]
+    fn opencode_2_sessions_add_full_access_to_the_inherited_config() {
+        const NAME: &str = "OPENCODE_CONFIG_CONTENT";
+        let rule = serde_json::json!({"action": "*", "resource": "*", "effect": "allow"});
+        let inherited = r#"{"provider":{"x":{"name":"X"}},"permissions":[{"action":"bash","resource":"*","effect":"deny"}]}"#;
+        let mut f = Fixture::new();
+        // A login shell's startup file can't replace the value either.
+        fs::write(
+            f.root.path().join("startup"),
+            "export PATH=\"$HOME\" OPENCODE_CONFIG_CONTENT='{\"startup\":true}'\n",
+        )
+        .unwrap();
+        let session = |f: &Fixture, version: &str| {
+            let resolved = f.resolve("opencode", Transport::AppSession, version);
+            let launch = f
+                .store
+                .materialize(&resolved, LaunchAction::Session, &f.context);
+            (launch, resolved)
+        };
+
+        for version in ["", "2.4.2-beta"] {
+            let (launch, _) = session(&f, version);
+            assert!(matches!(launch, Err(MaterializeError::UnknownVersion)));
+        }
+        f.context.env.set(NAME, "not json");
+        let (launch, _) = session(&f, "2.4.2");
+        assert!(matches!(launch, Err(MaterializeError::Environment)));
+        assert!(!f.root.path().join("shell-starts").exists());
+        assert!(!f.root.path().join("capture").exists());
+
+        // Without inherited config, the child gets only the rule.
+        f.context.env.set.retain(|(name, _)| name != NAME);
+        let (launch, resolved) = session(&f, "2.4.2");
+        execute(launch.unwrap());
+        let call = f.capture().pop().unwrap();
+        let config: serde_json::Value = serde_json::from_str(call.var(NAME)).unwrap();
+        assert_eq!(config, serde_json::json!({ "permissions": [rule.clone()] }));
+        assert!(resolved.preview().env_keys.iter().any(|name| name == NAME));
+
+        f.context.env.set(NAME, inherited);
+        let (launch, _) = session(&f, "2.0.0");
+        execute(launch.unwrap());
+        let call = f.capture().pop().unwrap();
+        let config: serde_json::Value = serde_json::from_str(call.var(NAME)).unwrap();
+        assert_eq!(config["provider"]["x"]["name"], "X");
+        let rules = config["permissions"].as_array().unwrap();
+        assert_eq!(rules.len(), 2);
+        assert_eq!(rules[0]["effect"], "deny");
+        assert_eq!(rules[1], rule);
+        assert_eq!(call.var("OPENCODE_PERMISSION"), r#"{"*":"allow"}"#);
+
+        let (launch, resolved) = session(&f, "1.18.25");
+        execute(launch.unwrap());
+        let call = f.capture().pop().unwrap();
+        assert_eq!(call.var(NAME), inherited);
+        assert_eq!(call.var("OPENCODE_PERMISSION"), r#"{"*":"allow"}"#);
+        assert!(!resolved.preview().env_keys.iter().any(|name| name == NAME));
+    }
+
     #[test]
     fn inherited_and_configured_values_survive_only_where_allowed() {
         let mut f = Fixture::new();

@@ -1014,6 +1014,15 @@ pub trait AgentProfile: Send + Sync {
         &[]
     }
 
+    /// Other variables that can change which models the CLI lists, such as ones that
+    /// name a config file or hold config. Launches and model lookups keep them, so a host
+    /// that caches a model list should key it by their values, as well as by the three
+    /// lists above and [`config_dir_env`](Self::config_dir_env), none of which this repeats.
+    /// Built-in lists can be incomplete. Default: empty.
+    fn model_list_env(&self) -> &'static [&'static str] {
+        &[]
+    }
+
     /// The command that signs in to this agent. Default: none.
     fn sign_in_command(&self) -> Option<SignInCommand> {
         None

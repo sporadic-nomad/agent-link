@@ -226,6 +226,18 @@ impl AgentProfile for AntigravityProfile {
         &["AGY_CLI_FORCE_FILE_TOKEN_STORAGE"]
     }
 
+    // Chosen only by name, like `MANAGED_ENV`: the gateway ones may choose the models,
+    // and the folder, if Antigravity reads it, may hold settings that do.
+    fn model_list_env(&self) -> &'static [&'static str] {
+        &[
+            "AGY_LLM_GATEWAY_MODELS",
+            "AGY_LLM_GATEWAY_TIER_FLASH",
+            "AGY_LLM_GATEWAY_TIER_FLASH_LITE",
+            "AGY_LLM_GATEWAY_TIER_PRO",
+            "ANTIGRAVITY_APP_DATA_DIR",
+        ]
+    }
+
     fn no_update_env(&self) -> &'static [(&'static str, &'static str)] {
         NO_UPDATE_ENV
     }

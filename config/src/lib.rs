@@ -101,6 +101,7 @@ mod id;
 mod instance;
 mod materialize;
 mod mutation;
+mod opencode;
 mod reconcile;
 mod repository;
 mod resolve;

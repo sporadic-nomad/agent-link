@@ -27,8 +27,9 @@
 //!   uses the returned `PATH`, so it can't tell if the login shell's own `PATH` is wrong.**
 //!
 //! **Windows:** there is no login shell. Programs are found by `PATHEXT`, as in
-//! [`resolve`](crate::resolve), on [`EnvPolicy::effective_path`]. Relative entries are
-//! skipped here too.
+//! [`resolve`](crate::resolve), on [`EnvPolicy::effective_path`]. The `PATHEXT` is the one
+//! the policy gives the child ([`EnvPolicy::child_var`]), not this process's, and Windows'
+//! default if the child gets none. Relative entries are skipped here too.
 //!
 //! **This finds a file, not a version.** A version manager's shim, such as one from asdf or
 //! mise, is returned as it is, and can still choose a version each time it runs, for
@@ -58,7 +59,7 @@ use std::time::Duration;
 use crate::agent::Timing;
 use crate::agent::launch::check_launcher;
 use crate::env::EnvPolicy;
-use crate::resolve::{candidate_names, find_candidate, is_executable_file};
+use crate::resolve::{find_candidate, is_executable_file};
 
 /// How to look up a program. Start from `ProgramOptions::default()`.
 #[derive(Clone, Debug)]
@@ -199,13 +200,25 @@ pub fn find_program(
     #[cfg(unix)]
     return unix::find(programs, env, options);
     #[cfg(not(unix))]
-    {
-        let path = env.effective_path();
-        match first_match(programs, &path, candidate_names) {
-            Some(program) => Ok(ResolvedProgram { program, path }),
-            None => Err(ProgramError::NotFound),
-        }
-    }
+    return find_for_child(programs, env).ok_or(ProgramError::NotFound);
+}
+
+/// The Windows search, on the `PATH` and with the `PATHEXT` that the child gets.
+#[cfg(any(not(unix), test))]
+fn find_for_child(programs: &[&str], env: &EnvPolicy) -> Option<ResolvedProgram> {
+    let path = env.effective_path();
+    let pathext = child_pathext(env);
+    let names = |bin: &str| crate::resolve::candidate_names_for(bin, pathext.as_deref());
+    let program = first_match(programs, &path, names)?;
+    Some(ResolvedProgram { program, path })
+}
+
+/// The `PATHEXT` that a child started with `env` gets, not this process's. `None`, or a
+/// value that isn't Unicode, means Windows' default list.
+#[cfg(any(not(unix), test))]
+pub(crate) fn child_pathext(env: &EnvPolicy) -> Option<String> {
+    let value = env.child_var(OsStr::new("PATHEXT"))?;
+    value.into_string().ok()
 }
 
 fn invalid_input(error: crate::Error) -> ProgramError {
@@ -257,6 +270,7 @@ mod unix {
     };
     use crate::env::prepend_path;
     use crate::proc::capture::{Captured, capture_until_exit};
+    use crate::resolve::candidate_names;
 
     /// How much of each output stream is kept. Anything longer fails the lookup.
     pub(super) const OUTPUT_LIMIT: usize = 64 * 1024;

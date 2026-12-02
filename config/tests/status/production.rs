@@ -100,6 +100,30 @@ impl Programs {
             .map(String::from)
             .collect()
     }
+    /// Starts another engine for OpenCode whose host also has `variables`, and returns the
+    /// first model in the row it leaves.
+    fn first_model_with(&self, variables: &[(&str, &str)]) -> String {
+        let path = self.root.path();
+        let mut ctx = LaunchContext::new(path);
+        ctx.shell = Some("/bin/sh".into());
+        ctx.env.inherit = false;
+        ctx.env
+            .set("HOME", path)
+            .set("PATH", "/usr/bin:/bin")
+            .set("CALLS", path.join("calls"));
+        for (name, value) in variables {
+            ctx.env.set(name, value);
+        }
+        let c = StatusCoordinator::new(self.store.clone(), ctx, Instant::now, |_| {}).unwrap();
+        c.start().unwrap();
+        c.wait_idle(WAIT).unwrap();
+        let row = self
+            .repo
+            .load_model_cache(&id("opencode"))
+            .unwrap()
+            .unwrap();
+        row.result.unwrap().models[0].id.clone()
+    }
     fn refresh(&self, which: &InstanceId) -> CheckedStatus {
         self.coordinator.refresh(which).unwrap();
         self.coordinator.wait_idle(WAIT).unwrap();
@@ -405,25 +429,7 @@ esac
 "#,
     );
     p.save(1);
-    let path = p.root.path().to_owned();
-    let which = id("opencode");
-    let check = |variables: &[(&str, &str)]| {
-        let mut ctx = LaunchContext::new(&path);
-        ctx.shell = Some("/bin/sh".into());
-        ctx.env.inherit = false;
-        ctx.env
-            .set("HOME", &path)
-            .set("PATH", "/usr/bin:/bin")
-            .set("CALLS", path.join("calls"));
-        for (name, value) in variables {
-            ctx.env.set(name, value);
-        }
-        let c = StatusCoordinator::new(p.store.clone(), ctx, Instant::now, |_| {}).unwrap();
-        c.start().unwrap();
-        c.wait_idle(WAIT).unwrap();
-        let row = p.repo.load_model_cache(&which).unwrap().unwrap();
-        row.result.unwrap().models[0].id.clone()
-    };
+    let check = |variables: &[(&str, &str)]| p.first_model_with(variables);
     assert_eq!(check(&[("OPENAI_API_KEY", "one")]), "fixture/one-none");
     // The same values, or other variables, use the same list.
     let same = [("OPENAI_API_KEY", "one"), ("TERM_SESSION_ID", "other")];
@@ -440,6 +446,43 @@ esac
         "--version",
         "--version",
         "models",
+        "--version",
+        "models",
+        "--version",
+        "models",
+    ];
+    assert_eq!(p.calls(), expected);
+}
+
+/// OpenCode's inherited config can add providers, so engines whose config differs never
+/// share a list either, even with the same program, home, settings and credentials.
+#[test]
+fn engines_with_other_inherited_config_never_share_a_model_list() {
+    let mut p = Programs::new();
+    p.program(
+        "opencode",
+        r#"#!/bin/sh
+echo "$1" >> "$CALLS"
+case $1 in
+--version) echo 'opencode v2.4.2';;
+models) echo "fixture/${OPENCODE_CONFIG:-none}-${OPENCODE_CONFIG_CONTENT:-none}";;
+esac
+"#,
+    );
+    p.save(1);
+    let check = |variables: &[(&str, &str)]| p.first_model_with(variables);
+    assert_eq!(check(&[("OPENCODE_CONFIG", "one")]), "fixture/one-none");
+    assert_eq!(check(&[("OPENCODE_CONFIG", "one")]), "fixture/one-none");
+    assert_eq!(
+        check(&[("OPENCODE_CONFIG_CONTENT", "two")]),
+        "fixture/none-two"
+    );
+    assert_eq!(check(&[]), "fixture/none-none");
+    // Only the second engine reuses a list.
+    let expected = [
+        "--version",
+        "models",
+        "--version",
         "--version",
         "models",
         "--version",

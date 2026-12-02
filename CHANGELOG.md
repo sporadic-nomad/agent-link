@@ -49,11 +49,15 @@ format. Versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   and temporary status failures. Their lookups can update a competing cache row.
   A conflict with an unchanged row reports a cache error. Host working directory changes,
   shell PATH churn and inconclusive version checks preserve matching cached models. Engines
-  whose inherited provider credentials, routing or login variables differ never share a
-  model list. The cache keeps only a digest of those values. Targeted probes expose `ProbeObservation::start_failed`
+  whose inherited provider credentials, routing, login or `model_list_env` variables,
+  such as OpenCode's `OPENCODE_CONFIG_CONTENT`, differ never share a model list. The
+  cache keeps only a digest of those values. If the host's repository panics during a
+  check or lookup, that is reported as `CheckFailure::Worker`, and later calls, including
+  `shutdown`, still work. Targeted probes expose `ProbeObservation::start_failed`
   for a confirmed start failure. [Coordinator integration](docs/workspace-crates.md#status-and-model-checks)
 
-- Profiles expose `managed_launch_env` and `excluded_model_env` for inherited launch settings.
+- Profiles expose `managed_launch_env` and `excluded_model_env` for inherited launch settings,
+  and `model_list_env` for other inherited variables that can change a model list.
   `SignInCommand::direct_args` builds direct sign-in arguments. `probe_profile_guarded`
   preserves version lines and lets hosts check admission before the login command.
   `EnvPolicy::child_var` reads the effective child value and `env::same_key` compares
@@ -62,7 +66,12 @@ format. Versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 - `agent-link-config::SettingsStore::materialize` prepares sessions, terminals, sign-in,
   status and model lookups using the resolved instance's executable, PATH and credentials.
   Extra-account probes check folder identity before each command and version evidence
-  before checking sign-in. [Starting an instance](docs/workspace-crates.md#starting-an-instance)
+  before checking sign-in. **OpenCode app sessions need a known CLI version**, or fail with
+  `MaterializeError::UnknownVersion`. OpenCode 2.4.2 ignores the profile's
+  `OPENCODE_PERMISSION`, so from 2.0 they add an allow-all V2 rule to the end of the
+  inherited `OPENCODE_CONFIG_CONTENT`, keeping its other settings. That rule was tested
+  live only for file reads. Config that can't take it fails with
+  `MaterializeError::Environment`. [Starting an instance](docs/workspace-crates.md#starting-an-instance)
 
 - `agent-link-config::resolve` resolves layered launch settings, account decisions and
   conversation bindings without accessing a CLI or a secret store. Extra-argument edits
@@ -145,8 +154,8 @@ format. Versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
     it, so that Bash can't cut down the user's history file as it starts.
   - Program names reach the script in variables, so the login shell's line holds only ASCII
     text. No locale can make the shell run part of a name as code.
-  - On Windows, it uses `PATHEXT` as before, but skips relative entries. This hasn't been
-    run on Windows.
+  - On Windows, it uses the `PATHEXT` that the policy gives the child, and skips relative
+    entries. This hasn't been run on Windows.
   - Version-manager shims are returned as they are, and can still choose a version each time
     they run.
   - The new `EnvPolicy::configured_path` returns only a `PATH` that the caller set.
@@ -392,6 +401,14 @@ format. Versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 - `resolve::find_on_path` and `find_in_path_os` now find an absolute launcher even if
   `PATH` is empty or unset. On Windows, `rpc::preflight` and `RpcChild::spawn` no longer
   return `NotFound` for one, such as a result from `find_program`.
+- **On Windows, `rpc::preflight` and `RpcChild::spawn` now use the `PATHEXT` that the
+  policy gives the child**, or Windows' default if it gets none, as `find_program` does.
+  Before, they used the host's, so with both `agent.exe` and `agent.cmd` installed, a
+  policy that changes their order could start the other launcher, and an absolute `.cmd`
+  from `find_program` could be refused. `resolve::find_on_path` and `find_in_path_os`
+  still use the host's. Grouped probes still do too, and report
+  `ContextDiagnostic::HostPathExt`. Reports from a `ProbeTarget` check, which never
+  searches, no longer have it. **This hasn't been run on Windows.**
 - Codex, Pi and Cursor now add their own launch flags before a `--` in custom permission
   arguments. These are Codex's update check and trust settings, Pi's `--approve` and
   Cursor's `--trust`. Before, the CLI got them as operands, which could stop it from

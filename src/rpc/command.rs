@@ -91,7 +91,8 @@ fn program(spec: &RpcSpawnSpec, env: &EnvPolicy, final_env: Option<&FinalEnv>) -
 
 /// Windows: the launcher is resolved to an absolute path WITH its extension first, against
 /// the `PATH` the child will get ([`EnvPolicy::effective_path`]; not used for an absolute
-/// launcher) — the resolution an install probe does, so the two cannot disagree. It must happen here rather than being
+/// launcher) and with the `PATHEXT` it will get ([`EnvPolicy::child_var`]), as
+/// [`find_program`](crate::program::find_program) does, so the two cannot disagree. It must happen here rather than being
 /// left to `Command`: `Command::new("claude")` appends only `.exe` and ignores `PATHEXT`,
 /// so an npm `.cmd` shim would never resolve; and with the extension explicit, std escapes
 /// a `.cmd`'s arguments under cmd.exe rules (since Rust 1.77.2; the crate's MSRV is above
@@ -103,8 +104,10 @@ fn program(spec: &RpcSpawnSpec, env: &EnvPolicy, final_env: Option<&FinalEnv>) -
         // Checked before the search, as on Unix.
         FinalEnv::check_program(Path::new(bin))?;
     }
-    let resolved =
-        crate::resolve::find_in_path_os(&env.effective_path(), &[bin]).ok_or_else(|| {
+    let pathext = crate::program::child_pathext(env);
+    let names = |bin: &str| crate::resolve::candidate_names_for(bin, pathext.as_deref());
+    let resolved = crate::resolve::find_in_path_with(&env.effective_path(), &[bin], names)
+        .ok_or_else(|| {
             Error::NotFound(format!(
                 "`{bin}` was not found on PATH — install the {bin} CLI, or pick a different agent for this project"
             ))

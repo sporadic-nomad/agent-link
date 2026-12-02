@@ -164,8 +164,10 @@ pub enum ContextDiagnostic {
     ProfilePanicked,
     /// The worker thread could not start.
     WorkerUnavailable,
-    /// Windows executable suffix resolution uses the host's PATHEXT, as does the
-    /// existing RPC resolver; a differing child PATHEXT is not modeled.
+    /// Windows: the grouped checks' own search uses the host's `PATHEXT`, so a differing
+    /// child `PATHEXT` is not modeled. [`find_program`](crate::program::find_program) and
+    /// RPC launches use the child's, and a [`ProbeTarget`](super::ProbeTarget) check never
+    /// searches, so its reports don't have this.
     HostPathExt,
 }
 

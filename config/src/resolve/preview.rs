@@ -112,6 +112,12 @@ pub(super) fn preview(
     args.splice(end..end, launch.field_args.iter().cloned());
     let mut names: BTreeSet<_> = record.env_keys.iter().cloned().collect();
     names.extend(env.into_iter().chain(defaults).map(|(name, _)| name));
+    // Without a version, the session can't start, so there's nothing more to show.
+    let version = record.cli_version.as_deref();
+    let session = launch.transport == Transport::AppSession;
+    if session && crate::opencode::needs_rule(&record.driver_id, version).unwrap_or(false) {
+        names.insert(crate::opencode::CONFIG_CONTENT_ENV.into());
+    }
     let mut chips = Vec::new();
     if let Some(model) = record.model.as_ref().filter(|_| choices.is_instance) {
         let remove = |value| ChipRemoval::SetInstanceModelChoice {

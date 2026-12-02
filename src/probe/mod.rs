@@ -172,15 +172,15 @@ pub fn probe_agents_detailed(
                 .ok_or(ContextDiagnostic::ProfilePanicked),
             Err(_) => Err(ContextDiagnostic::WorkerUnavailable),
         };
-        let report = answer.unwrap_or_else(|diagnostic| failed_report(&probe, &id, diagnostic));
+        let report = answer
+            .unwrap_or_else(|diagnostic| failed_report(probe.grouped_report(), &id, diagnostic));
         results.insert(id, report);
     }
     results
 }
 
-fn failed_report(probe: &Probe, id: &str, diagnostic: ContextDiagnostic) -> ProbeReport {
+fn failed_report(mut report: ProbeReport, id: &str, diagnostic: ContextDiagnostic) -> ProbeReport {
     log::warn!("[probe-agents] {id}: {diagnostic:?} ⇒ reported as not installed");
-    let mut report = probe.empty_report();
     // A later callback (such as login_check) can panic after version ran.
     // Do not claim that the runtime was never tested in that case.
     if diagnostic == ContextDiagnostic::ProfilePanicked {
@@ -264,7 +264,11 @@ pub fn probe_profile_guarded(
     let probe = Probe::with_options(&target.env, options);
     catch_panic(|| probe.target(profile, target, allow_login)).unwrap_or_else(|_| {
         let id = catch_panic(|| profile.id().to_string()).unwrap_or_default();
-        failed_report(&probe, &id, ContextDiagnostic::ProfilePanicked)
+        failed_report(
+            probe.empty_report(),
+            &id,
+            ContextDiagnostic::ProfilePanicked,
+        )
     })
 }
 

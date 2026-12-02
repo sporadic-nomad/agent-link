@@ -51,8 +51,9 @@ pub(super) struct ProductionRunner {
 impl ProductionRunner {
     /// Identify the selected executable across shell sessions. Launch settings already
     /// encode configured environment and secret references without expanding them. The
-    /// engine's own credentials and routing choose providers, and so the models, so their
-    /// inherited values are in it too. Only this digest is saved.
+    /// engine's own credentials, routing and config, such as OpenCode's
+    /// `OPENCODE_CONFIG_CONTENT`, choose providers, and so the models, so their inherited
+    /// values are in it too. Only this digest is saved.
     fn program_key(
         &self,
         launch: &ResolvedLaunch,
@@ -64,8 +65,9 @@ impl ProductionRunner {
             hash.update((bytes.len() as u64).to_be_bytes());
             hash.update(bytes);
         };
-        // v3 adds inherited provider values. Rows from v2 never had them.
-        add(OsStr::new("probe-program-v3"));
+        // v3 added inherited provider values, and v4 inherited `model_list_env` values.
+        // Older rows never had them.
+        add(OsStr::new("probe-program-v4"));
         let profile = launch.profile();
         let driver_inputs = crate::reconcile::digest((
             launch.launch_key(),
@@ -75,6 +77,7 @@ impl ProductionRunner {
             profile.config_dir_env(),
             profile.no_update_env(),
             profile.excluded_model_env(launch.inherit_credentials(), None),
+            profile.model_list_env(),
         ));
         add(OsStr::new(&driver_inputs));
         let backend = &self.store.host().config().secret_backend;
@@ -115,7 +118,8 @@ impl ProductionRunner {
             .login_storage_env()
             .iter()
             .filter(|_| launch.account_decision().is_none());
-        for &name in credentials.chain(logins) {
+        let model_list = profile.model_list_env().iter();
+        for &name in credentials.chain(logins).chain(model_list) {
             let name = OsStr::new(name);
             let mut configured = launch.environment().keys();
             if configured.any(|key| same_key(key.as_ref(), name)) {
