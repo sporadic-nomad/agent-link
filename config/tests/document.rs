@@ -17,9 +17,9 @@ use agent_link_config::{
     AgentInstanceConfig, AgentSettings, CommitOutcome, DriverRegistry, Host, HostConfig,
     InstanceId, LoadError, LoadedSettings, LockReason, LockedSettings, MAX_DOCUMENT_BYTES,
     MAX_INSTANCES, NamedValue, RepositoryError, RoleDefault, RoleDescriptor, RoleId,
-    SCHEMA_VERSION, SecretBackendConfig, SecretBackendKind, SecretId, SecretRef, SettingsCommit,
-    SettingsPlace, SettingsProblem, SettingsRepository, SettingsStore, StoredSettings, StoredValue,
-    UpgradeStep,
+    SCHEMA_VERSION, SecretBackendConfig, SecretBackendKind, SecretId, SecretRef, SecretStoreId,
+    SettingsCommit, SettingsPlace, SettingsProblem, SettingsRepository, SettingsStore,
+    StoredSettings, StoredValue, UpgradeStep,
 };
 use common::repository::{Fault, MemoryRepository};
 use common::{TestProfile, wrong_choices};
@@ -136,14 +136,15 @@ fn new_document<'a>(drivers: impl IntoIterator<Item = &'a str>) -> Value {
         .map(|driver| (driver.to_owned(), new_instance(driver)))
         .collect();
     json!({
-        "schema_version": 2,
+        "schema_version": 3,
         "roles": {},
         "instances": instances,
         "mcp_servers": {},
     })
 }
 
-/// Version 2 with every kind of value, two unknown drivers, and an unknown role and field.
+/// Version 3 with every kind of value, two unknown drivers, and an unknown role and field.
+/// It has a secret reference in each place that can save one, with and without a store.
 /// **If this has to change, the schema version must too, with a step to upgrade the old one.**
 fn full_document() -> Value {
     let mut document = new_document(BUILTINS);
@@ -164,7 +165,11 @@ fn full_document() -> Value {
             { "name": "EMPTY", "value": { "kind": "plain", "value": "" } },
             { "name": "TOKEN", "value": {
                 "kind": "secret",
-                "reference": { "id": "s0123456789abcdef", "backend": "os_keychain" },
+                "reference": {
+                    "id": "s0123456789abcdef",
+                    "backend": "os_keychain",
+                    "store": "st_00112233445566778899aabbccddeeff",
+                },
             } },
         ],
         "driver_fields": {
@@ -176,7 +181,7 @@ fn full_document() -> Value {
     document["instances"]["cursor"]["driver_fields"] = json!({
         "api_key": {
             "kind": "secret",
-            "reference": { "id": "cursor-key", "backend": "plaintext_file" },
+            "reference": { "id": "cursor-key", "backend": "plaintext_file", "store": null },
         },
     });
     document["instances"]["robot"] = new_instance("robot");
@@ -184,7 +189,7 @@ fn full_document() -> Value {
     document["instances"]["robot"]["driver_fields"] = json!({
         "key": {
             "kind": "secret",
-            "reference": { "id": "robot-key", "backend": "os_keychain" },
+            "reference": { "id": "robot-key", "backend": "os_keychain", "store": null },
         },
         "options": { "kind": "plain", "value": {
             "list": [1, -2, 18446744073709551615_u64, 0.5, true, null, "text", {}],
@@ -206,6 +211,10 @@ fn full_document() -> Value {
                 "args": ["--root", ""],
                 "environment": [
                     { "name": "MODE", "value": { "kind": "plain", "value": "fast" } },
+                    { "name": "FILES_TOKEN", "value": {
+                        "kind": "secret",
+                        "reference": { "id": "files-token", "backend": "plaintext_file", "store": null },
+                    } },
                 ],
             },
         },
@@ -218,13 +227,43 @@ fn full_document() -> Value {
                 "headers": [
                     { "name": "Authorization", "value": {
                         "kind": "secret",
-                        "reference": { "id": "search-token", "backend": "os_keychain" },
+                        "reference": {
+                            "id": "search-token",
+                            "backend": "os_keychain",
+                            "store": "st_ffeeddccbbaa99887766554433221100",
+                        },
                     } },
                 ],
             },
         },
     });
     document
+}
+
+/// Where `full_document` has its secret references.
+fn references() -> [String; 5] {
+    [
+        format!("/instances/{ACCOUNT}/environment/2/value/reference"),
+        "/instances/cursor/driver_fields/api_key/reference".into(),
+        "/instances/robot/driver_fields/key/reference".into(),
+        "/mcp_servers/files/transport/environment/1/value/reference".into(),
+        "/mcp_servers/search/transport/headers/0/value/reference".into(),
+    ]
+}
+
+/// Its references as versions before 3 saved them, without a store.
+fn without_stores(document: &mut Value) {
+    for pointer in references() {
+        let reference = document.pointer_mut(&pointer).unwrap();
+        reference.as_object_mut().unwrap().remove("store").unwrap();
+    }
+}
+
+/// Its references after an upgrade from an earlier version, which didn't save their store.
+fn with_unknown_stores(document: &mut Value) {
+    for pointer in references() {
+        document.pointer_mut(&pointer).unwrap()["store"] = Value::Null;
+    }
 }
 
 fn parse(json: &str) -> Value {
@@ -235,7 +274,7 @@ fn parse(json: &str) -> Value {
 
 #[test]
 fn a_first_start_saves_the_defaults_as_revision_1() {
-    assert_eq!(SCHEMA_VERSION, 2);
+    assert_eq!(SCHEMA_VERSION, 3);
     let repository = MemoryRepository::empty();
     let store = store_with(&repository, &["robot"]);
     let (revision, settings) = ready(&store);
@@ -388,6 +427,7 @@ fn every_value_is_read_and_written_back_unchanged() {
     let reference = SecretRef {
         id: SecretId::new("s0123456789abcdef").unwrap(),
         backend: SecretBackendKind::OsKeychain,
+        store: Some(SecretStoreId::new("st_00112233445566778899aabbccddeeff").unwrap()),
     };
     let expected = [
         NamedValue::new("REGION", StoredValue::plain("north")),
@@ -534,7 +574,8 @@ fn only_a_checked_current_document_gives_text_to_save() {
     assert_eq!(added, BTreeSet::new());
     let saved = repository.row().unwrap().1;
     assert_eq!(store.json_to_save(&settings, &added), Ok(saved));
-    settings.schema_version = SCHEMA_VERSION;
+    // These steps' version 2.
+    settings.schema_version = 2;
     let error = store.json_to_save(&settings, &added).unwrap_err();
     assert_eq!(error.problem, SettingsProblem::SchemaVersion);
     settings.schema_version = 3;
@@ -579,21 +620,21 @@ fn a_newer_schema_locks_settings_whatever_else_they_hold() {
         document.to_string()
     };
     let max = u32::MAX;
-    assert_locks(&newer(3), Some(3), LockReason::NewerSchema);
+    assert_locks(&newer(4), Some(4), LockReason::NewerSchema);
     assert_locks(&newer(max.into()), Some(max), LockReason::NewerSchema);
     // It's still newer, but it doesn't fit the type.
     let too_large = u64::from(max) + 1;
     assert_locks(&newer(too_large), None, LockReason::NewerSchema);
     assert_locks(&newer(u64::MAX), None, LockReason::NewerSchema);
 
-    let unlike_ours = r#"{"agents":[{"a":1,"a":2}],"schema_version":3}"#;
-    assert_locks(unlike_ours, Some(3), LockReason::NewerSchema);
+    let unlike_ours = r#"{"agents":[{"a":1,"a":2}],"schema_version":4}"#;
+    assert_locks(unlike_ours, Some(4), LockReason::NewerSchema);
     let deep = format!("{}{}", "[".repeat(500), "]".repeat(500));
-    let deep = format!(r#"{{"deep":{deep},"schema_version":3}}"#);
-    assert_locks(&deep, Some(3), LockReason::NewerSchema);
+    let deep = format!(r#"{{"deep":{deep},"schema_version":4}}"#);
+    assert_locks(&deep, Some(4), LockReason::NewerSchema);
     let long = "x".repeat(MAX_DOCUMENT_BYTES);
-    let long = format!(r#"{{"long":"{long}","schema_version":3}}"#);
-    assert_locks(&long, Some(3), LockReason::NewerSchema);
+    let long = format!(r#"{{"long":"{long}","schema_version":4}}"#);
+    assert_locks(&long, Some(4), LockReason::NewerSchema);
 }
 
 #[test]
@@ -684,7 +725,7 @@ fn a_missing_or_unknown_field_in_any_schema_type_locks_settings() {
     for pointer in &found {
         let mut unknown = document.clone();
         unknown.pointer_mut(pointer).unwrap()["unexpected"] = json!(null);
-        assert_locks(&unknown.to_string(), Some(2), LockReason::Invalid);
+        assert_locks(&unknown.to_string(), Some(3), LockReason::Invalid);
         // The types refuse it too, and not only a load.
         assert!(serde_json::from_value::<AgentSettings>(unknown).is_err());
 
@@ -699,7 +740,7 @@ fn a_missing_or_unknown_field_in_any_schema_type_locks_settings() {
             let mut missing = document.clone();
             let object = missing.pointer_mut(pointer).unwrap().as_object_mut();
             object.unwrap().remove(key);
-            let version = (key != "schema_version").then_some(2);
+            let version = (key != "schema_version").then_some(3);
             assert_locks(&missing.to_string(), version, LockReason::Invalid);
         }
     }
@@ -708,7 +749,9 @@ fn a_missing_or_unknown_field_in_any_schema_type_locks_settings() {
 #[test]
 fn a_secret_entry_cannot_contain_plain_text() {
     let secret = |extra: &str| {
-        format!(r#"{{"kind":"secret","reference":{{"id":"key","backend":"os_keychain"}}{extra}}}"#)
+        format!(
+            r#"{{"kind":"secret","reference":{{"id":"key","backend":"os_keychain","store":null}}{extra}}}"#
+        )
     };
     let document = |entry: &str| {
         let mut document = new_document(BUILTINS);
@@ -719,20 +762,23 @@ fn a_secret_entry_cannot_contain_plain_text() {
     let repository = MemoryRepository::with_row(1, document(&secret("")));
     ready(&store(&repository));
     for extra in [r#","value":"hidden-text""#, r#","value":null"#] {
-        assert_locks(&document(&secret(extra)), Some(2), LockReason::Invalid);
+        assert_locks(&document(&secret(extra)), Some(3), LockReason::Invalid);
     }
     for entry in [
         r#""hidden-text""#,
         r#"{"kind":"secret","reference":"hidden-text"}"#,
         r#"{"kind":"secret","value":"hidden-text"}"#,
-        r#"{"kind":"plain","value":"x","reference":{"id":"key","backend":"os_keychain"}}"#,
-        r#"{"kind":"secret","reference":{"id":"hidden text","backend":"os_keychain"}}"#,
-        r#"{"kind":"secret","reference":{"id":"../key","backend":"os_keychain"}}"#,
-        r#"{"kind":"secret","reference":{"id":"key","backend":"elsewhere"}}"#,
+        r#"{"kind":"plain","value":"x","reference":{"id":"key","backend":"os_keychain","store":null}}"#,
+        r#"{"kind":"secret","reference":{"id":"hidden text","backend":"os_keychain","store":null}}"#,
+        r#"{"kind":"secret","reference":{"id":"../key","backend":"os_keychain","store":null}}"#,
+        r#"{"kind":"secret","reference":{"id":"key","backend":"elsewhere","store":null}}"#,
+        r#"{"kind":"secret","reference":{"id":"key","backend":"os_keychain","store":"../st"}}"#,
+        // Version 3 always saves the store, even when it isn't known.
+        r#"{"kind":"secret","reference":{"id":"key","backend":"os_keychain"}}"#,
         r#"{"kind":"other","value":"x"}"#,
         r#"{"value":"x"}"#,
     ] {
-        assert_locks(&document(entry), Some(2), LockReason::Invalid);
+        assert_locks(&document(entry), Some(3), LockReason::Invalid);
     }
 }
 
@@ -759,12 +805,12 @@ fn anything_that_saving_would_change_locks_settings() {
         (r#"["files"]"#, r#"["files","files"]"#),
         // It would become an object.
         (
-            r#"{"backend":"os_keychain","id":"robot-key"}"#,
-            r#"["robot-key","os_keychain"]"#,
+            r#"{"backend":"os_keychain","id":"robot-key","store":null}"#,
+            r#"["robot-key","os_keychain",null]"#,
         ),
         (r#"{"kind":"plain","value":null}"#, r#"["plain",null]"#),
     ] {
-        assert_locks(&replaced(from, to), Some(2), LockReason::Invalid);
+        assert_locks(&replaced(from, to), Some(3), LockReason::Invalid);
     }
     // The whole document, with its values in order.
     let list = r#"[1,{},{},{}]"#;
@@ -786,7 +832,7 @@ fn json_that_is_nested_too_deeply_locks_settings() {
     };
     ready(&store(&MemoryRepository::with_row(1, deep(100))));
     for depth in [200, 10_000] {
-        assert_locks(&deep(depth), Some(2), LockReason::Invalid);
+        assert_locks(&deep(depth), Some(3), LockReason::Invalid);
     }
 }
 
@@ -804,7 +850,7 @@ fn invalid_ids_lock_settings() {
     ] {
         let changed = good.replacen(from, to, 1);
         assert_ne!(changed, good, "{from}");
-        assert_locks(&changed, Some(2), LockReason::Invalid);
+        assert_locks(&changed, Some(3), LockReason::Invalid);
     }
 }
 
@@ -815,7 +861,7 @@ fn the_saved_text_can_be_exactly_the_largest_size() {
     assert_eq!(text.len(), MAX_DOCUMENT_BYTES);
     ready(&store(&MemoryRepository::with_row(1, text.clone())));
     text.push(' ');
-    assert_locks(&text, Some(2), LockReason::Invalid);
+    assert_locks(&text, Some(3), LockReason::Invalid);
 }
 
 // Store errors and unknown results
@@ -1028,7 +1074,10 @@ fn older_settings_are_upgraded_one_version_at_a_time_and_saved_once() {
     // The steps don't run again, and older engines now lock instead of saving.
     assert_eq!(ready(&store), (7, settings));
     assert_eq!(repository.writes().len(), 1);
-    assert_locks(&saved, Some(3), LockReason::NewerSchema);
+    let older = MemoryRepository::with_row(9, saved);
+    let loaded = upgrading(&older, &STEPS[..1]).load().unwrap();
+    assert_eq!(loaded, locked(Some(3), 9, LockReason::NewerSchema));
+    assert_eq!(older.writes(), []);
 }
 
 #[test]
@@ -1166,6 +1215,7 @@ fn if_an_upgrade_result_is_unknown_the_row_decides() {
 fn version_1_document() -> Value {
     let mut document = full_document();
     document["schema_version"] = json!(1);
+    without_stores(&mut document);
     for instance in document["instances"].as_object_mut().unwrap().values_mut() {
         let instance = instance.as_object_mut().unwrap();
         instance.remove("model_choice");
@@ -1181,6 +1231,7 @@ fn version_1_document() -> Value {
 fn version_1_settings_keep_every_model_and_effort() {
     let mut document = version_1_document();
     let mut expected = full_document();
+    with_unknown_stores(&mut expected);
     // Without an effort, and for a driver that this version doesn't know.
     document["instances"]["codex"]["model"] = json!(" gpt ");
     expected["instances"]["codex"]["model_choice"] = json!({ "model": " gpt ", "effort": null });
@@ -1191,7 +1242,7 @@ fn version_1_settings_keep_every_model_and_effort() {
     let repository = MemoryRepository::with_row(6, document.to_string());
     let store = store(&repository);
     let (revision, settings) = ready(&store);
-    assert_eq!((revision, settings.schema_version), (7, 2));
+    assert_eq!((revision, settings.schema_version), (7, 3));
     assert_eq!(serde_json::to_value(&settings).unwrap(), expected);
     let (revision, saved) = repository.row().unwrap();
     assert_eq!((revision, parse(&saved)), (7, expected));
@@ -1266,6 +1317,49 @@ fn anything_that_version_1_would_have_locked_still_locks() {
     assert_locks(&document.to_string(), Some(2), LockReason::Invalid);
 }
 
+// Version 2 didn't save which store of its kind has a secret.
+
+/// `full_document`, as version 2 saved it.
+fn version_2_document() -> Value {
+    let mut document = full_document();
+    document["schema_version"] = json!(2);
+    without_stores(&mut document);
+    document
+}
+
+#[test]
+fn version_2_secrets_keep_their_references_in_any_store_of_their_kind() {
+    let mut expected = full_document();
+    with_unknown_stores(&mut expected);
+    let repository = MemoryRepository::with_row(6, version_2_document().to_string());
+    let store = store(&repository);
+    let (revision, settings) = ready(&store);
+    assert_eq!((revision, settings.schema_version), (7, 3));
+    // A plain value that looks like a secret is never changed.
+    assert_eq!(serde_json::to_value(&settings).unwrap(), expected);
+    let (revision, saved) = repository.row().unwrap();
+    assert_eq!((revision, parse(&saved)), (7, expected));
+    assert_eq!(repository.writes(), [(Some(6), saved)]);
+    assert_eq!(ready(&store), (7, settings));
+    assert_eq!(repository.writes().len(), 1);
+}
+
+#[test]
+fn anything_that_version_2_would_have_locked_still_locks() {
+    // Only version 3 has this field, so it's still unknown here.
+    for store in [json!(null), json!("st_00112233445566778899aabbccddeeff")] {
+        for pointer in references() {
+            let mut document = version_2_document();
+            document.pointer_mut(&pointer).unwrap()["store"] = store.clone();
+            assert_locks(&document.to_string(), Some(2), LockReason::Invalid);
+        }
+    }
+    let mut document = version_2_document();
+    let reference = document.pointer_mut(&references()[0]).unwrap();
+    reference.as_object_mut().unwrap().remove("backend");
+    assert_locks(&document.to_string(), Some(2), LockReason::Invalid);
+}
+
 #[test]
 fn a_saved_choice_always_has_a_model_and_an_effort_or_null() {
     let with = |choice: &Value| {
@@ -1285,7 +1379,7 @@ fn a_saved_choice_always_has_a_model_and_an_effort_or_null() {
     }
     for choice in wrong_choices() {
         let document = with(&choice);
-        assert_locks(&document.to_string(), Some(2), LockReason::Invalid);
+        assert_locks(&document.to_string(), Some(3), LockReason::Invalid);
         // The types refuse it too, and not only a load.
         let read = serde_json::from_value::<AgentSettings>(document);
         assert!(read.is_err(), "{choice}");

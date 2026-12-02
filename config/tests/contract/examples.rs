@@ -180,6 +180,7 @@ pub fn secret(id: &str) -> StoredValue {
         reference: SecretRef {
             id: SecretId::new(id).unwrap(),
             backend: SecretBackendKind::OsKeychain,
+            store: None,
         },
     }
 }

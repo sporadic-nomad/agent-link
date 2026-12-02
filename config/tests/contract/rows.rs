@@ -783,6 +783,38 @@ fn a_secret_in_another_store_names_that_store() {
     );
 }
 
+/// Another folder or Keychain service is another store, even of the same kind.
+#[test]
+fn a_secret_in_another_folder_of_the_same_kind_is_in_another_store() {
+    let host = plaintext_host();
+    let row_with = |store: Option<SecretStoreId>| {
+        let mut settings = AgentSettings::new(host.drivers());
+        let reference = SecretRef {
+            id: SecretId::new("pi-key").unwrap(),
+            backend: SecretBackendKind::PlaintextFile,
+            store,
+        };
+        let pi = settings.instances.get_mut(&id("pi")).unwrap();
+        pi.environment = vec![NamedValue::new("KEY", StoredValue::Secret { reference })];
+        let observed = ready(settings).with_instance(id("pi"), checked(Ok(evidence("1.7.0"))));
+        row(snapshot(&host, observed), "pi")
+    };
+    let folder = std::env::temp_dir().join("other-secrets");
+    let elsewhere = SecretBackendConfig::PlaintextFile { folder }.store_id();
+    let row = row_with(Some(elsewhere));
+    assert_eq!(row.state, InstanceState::Error);
+    assert_eq!(row.errors.len(), 1);
+    assert_eq!(row.errors[0].code, InstanceErrorCode::SecretWrongStore);
+    let message = &row.errors[0].message;
+    assert!(message.contains("another folder"), "{message}");
+    assert!(!message.contains("other-secrets"), "{message}");
+    // Its own folder, or any one for a secret saved before version 3.
+    let own = host.config().secret_backend.store_id();
+    for store in [Some(own), None] {
+        assert_eq!(row_with(store.clone()).errors, [], "{store:?}");
+    }
+}
+
 /// Only this transport's preview fails, so the instance can still be used.
 #[test]
 fn a_failure_on_one_transport_is_a_warning() {

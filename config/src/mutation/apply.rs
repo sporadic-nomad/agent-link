@@ -23,7 +23,7 @@ use crate::host::Host;
 use crate::id::{InstanceId, RoleId};
 use crate::instance::{AgentInstanceConfig, ModelChoice, NamedValue, StoredValue};
 use crate::settings::AgentSettings;
-use crate::{SecretBackendKind, SecretRef, SecretValue};
+use crate::{SecretBackendConfig, SecretRef, SecretValue};
 
 type Result<T = (), E = MutationError> = std::result::Result<T, E>;
 
@@ -407,7 +407,7 @@ impl<'a> Change<'a> {
         secret: bool,
         value: ValueChange,
     ) -> Result {
-        let backend = self.host.config().secret_backend.kind();
+        let store = &self.host.config().secret_backend;
         let field = "environment";
         let drivers = self.host.drivers();
         let (_, instance) = self.instance(id)?;
@@ -435,7 +435,7 @@ impl<'a> Change<'a> {
 
         let check =
             |value: &Value| check_text_json(value).map_err(|problem| invalid(id, field, problem));
-        let (value, write) = new_value(old, value, secret, backend, check)?;
+        let (value, write) = new_value(old, value, secret, store, check)?;
         let value = value.ok_or_else(|| rejected(id, field, ChangeProblem::SecretNeedsValue))?;
         let entry = NamedValue::new(name, value);
         match found {
@@ -447,7 +447,7 @@ impl<'a> Change<'a> {
     }
 
     fn set_field(&mut self, id: &InstanceId, key: String, value: ValueChange) -> Result {
-        let backend = self.host.config().secret_backend.kind();
+        let store = &self.host.config().secret_backend;
         let name = "driver_fields";
         let drivers = self.host.drivers();
         let (driver, instance) = self.instance(id)?;
@@ -467,7 +467,7 @@ impl<'a> Change<'a> {
             }
             Ok(())
         };
-        let (value, write) = new_value(old, value, field.secret, backend, check)?;
+        let (value, write) = new_value(old, value, field.secret, store, check)?;
         let value = value.ok_or_else(|| rejected(id, name, ChangeProblem::SecretNeedsValue))?;
         instance.driver_fields.insert(key.clone(), value);
         let checked = instance.check_field(&key, drivers);
@@ -494,7 +494,7 @@ fn new_value(
     old: Option<StoredValue>,
     change: ValueChange,
     secret: bool,
-    backend: SecretBackendKind,
+    store: &SecretBackendConfig,
     check: impl Fn(&Value) -> Result,
 ) -> Result<(Option<StoredValue>, Option<SecretWrite>)> {
     let value = match (change, old) {
@@ -509,7 +509,7 @@ fn new_value(
     let Value::String(text) = value else {
         return Err(MutationError::InvalidRequest);
     };
-    let reference = crate::secrets::new_reference(backend)?;
+    let reference = crate::secrets::new_reference(store)?;
     let stored = StoredValue::Secret {
         reference: reference.clone(),
     };

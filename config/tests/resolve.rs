@@ -33,6 +33,7 @@ fn secret(s: &str) -> StoredValue {
         reference: SecretRef {
             id: SecretId::new(s).unwrap(),
             backend: SecretBackendKind::OsKeychain,
+            store: None,
         },
     }
 }

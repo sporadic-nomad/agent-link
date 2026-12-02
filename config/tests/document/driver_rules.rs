@@ -78,6 +78,7 @@ fn secret() -> StoredValue {
         reference: SecretRef {
             id: SecretId::new("secret").unwrap(),
             backend: SecretBackendKind::OsKeychain,
+            store: None,
         },
     }
 }

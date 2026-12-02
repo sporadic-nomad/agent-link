@@ -81,7 +81,7 @@ fn reserve_write_and_commit_failures_keep_the_old_secret_and_remove_only_owned_w
         let mut app = App::new(file);
         let old = app.set(MARKER);
         let row = app.repo.row();
-        let other = reference("another-request");
+        let other = app.reference("another-request");
         drop(app.repo.reserve_secret(&other, app.clock.now()).unwrap());
         app.backend
             .put(&other.id, &SecretValue::new("other"))
@@ -210,7 +210,7 @@ fn two_cleanup_engines_and_a_late_commit_cannot_take_a_claimed_version() {
     for file in [false, true] {
         let mut app = App::new(file);
         let control = Controlled::install(&mut app);
-        let key = reference("orphan");
+        let key = app.reference("orphan");
         let (revision, json) = app.repo.row().unwrap();
         drop(app.repo.reserve_secret(&key, app.clock.now()).unwrap());
         app.backend.put(&key.id, &SecretValue::new(MARKER)).unwrap();
@@ -258,7 +258,7 @@ fn rechecks_after_claim_and_keeps_referenced_values_and_unreadable_documents() {
             let key = if fault == "used" {
                 app.set(MARKER)
             } else {
-                let key = reference("unreferenced");
+                let key = app.reference("unreferenced");
                 app.backend.put(&key.id, &SecretValue::new(MARKER)).unwrap();
                 key
             };
@@ -363,7 +363,7 @@ fn panicking_put_releases_its_guard_and_later_writes_still_work() {
 #[test]
 fn a_panicking_recovery_job_can_be_scheduled_again() {
     let app = App::new(false);
-    let orphan = reference("abandoned");
+    let orphan = app.reference("abandoned");
     drop(app.repo.reserve_secret(&orphan, app.clock.now()).unwrap());
     app.clock.advance(600);
     app.repo.before_load(1, || panic!("load fault"));

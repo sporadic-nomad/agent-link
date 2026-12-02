@@ -159,6 +159,7 @@ exec /bin/sh -c "$4"
                 reference: SecretRef {
                     backend: SecretBackendKind::OsKeychain,
                     id: SecretId::new("s_00000000000000000000000000000000").unwrap(),
+                    store: None,
                 },
             },
         ));
@@ -668,6 +669,7 @@ exec /bin/sh -c "$4"
         let reference = SecretRef {
             id: SecretId::new("cursor-key").unwrap(),
             backend: SecretBackendKind::OsKeychain,
+            store: None,
         };
         f.secrets
             .put(&reference.id, &SecretValue::new("secret-marker"))
@@ -1106,6 +1108,7 @@ exec /bin/sh -c "$4"
         let mut reference = SecretRef {
             id: SecretId::new("one").unwrap(),
             backend: SecretBackendKind::PlaintextFile,
+            store: None,
         };
         let mut set_key = |reference: &SecretRef| {
             f.edit("cursor").driver_fields.insert(

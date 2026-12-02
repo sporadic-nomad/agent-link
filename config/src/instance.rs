@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use crate::driver::{DriverDescriptor, DriverRegistry};
-use crate::id::{McpServerId, SecretId, is_id};
+use crate::id::{McpServerId, SecretId, SecretStoreId, is_id};
 
 /// A driver's built-in instance or an extra account, with the operator's choices.
 ///
@@ -207,8 +207,14 @@ impl fmt::Debug for StoredValue {
 pub struct SecretRef {
     /// Its ID in that store.
     pub id: SecretId,
-    /// The store that has it, even if the host now uses another one.
+    /// The kind of store that has it, even if the host now uses another one.
     pub backend: SecretBackendKind,
+    /// Which store of that kind has it ([`SecretBackendConfig::store_id`]). Only a store
+    /// that [`holds`](crate::SecretBackendConfig::holds) it can read or delete it. Secrets
+    /// saved before schema version 3 have none, so any store of their kind can.
+    ///
+    /// [`SecretBackendConfig::store_id`]: crate::SecretBackendConfig::store_id
+    pub store: Option<SecretStoreId>,
 }
 
 /// A kind of secret store. [`SecretBackendConfig`](crate::SecretBackendConfig) also says

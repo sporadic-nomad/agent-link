@@ -6,7 +6,7 @@ use std::fs;
 fn interrupted_file_publication_is_invisible_and_recovery_removes_staging_bytes() {
     let app = App::new(true);
     let active = app.set(MARKER);
-    let r = reference("interrupted");
+    let r = app.reference("interrupted");
     drop(app.repo.reserve_secret(&r, app.clock.now()).unwrap());
     let folder = app._dir.path().join("secrets");
     let staging = folder.join("secret-interrupted.pending");
@@ -72,7 +72,7 @@ fn plaintext_requires_private_modes_and_refuses_folder_staging_and_destination_l
         let backend = SecretBackendConfig::PlaintextFile { folder }.store();
         assert!(
             backend
-                .put(&reference("another").id, &SecretValue::new("other"))
+                .put(&legacy("another").id, &SecretValue::new("other"))
                 .is_err()
         );
     }
@@ -145,7 +145,7 @@ fn plaintext_refuses_a_directory_or_file_readable_by_everyone() {
     grant_read(&folder);
     assert_eq!(
         app.backend
-            .put(&reference("unused").id, &SecretValue::new(MARKER))
+            .put(&legacy("unused").id, &SecretValue::new(MARKER))
             .unwrap_err(),
         SecretError::Unavailable
     );

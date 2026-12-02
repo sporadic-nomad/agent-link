@@ -2,7 +2,8 @@
 #[cfg(all(target_os = "macos", feature = "keychain"))]
 mod keychain;
 mod plaintext;
-use crate::{SecretBackendConfig, SecretBackendKind, SecretId, SecretRef};
+use crate::{SecretBackendConfig, SecretBackendKind, SecretId, SecretRef, SecretStoreId};
+use sha2::{Digest, Sha256};
 use std::{fmt, sync::Arc};
 
 /// Sensitive text. Only code materializing a launch or persisting a secret needs the text.
@@ -60,6 +61,37 @@ impl SecretBackendConfig {
             Self::PlaintextFile { .. } => SecretBackendKind::PlaintextFile,
         }
     }
+
+    /// The exact store, recorded with each new secret: a SHA-256 fingerprint of the kind
+    /// and the service name or folder path, exactly as configured. It never holds them.
+    /// **Any other text is another store**, even a path to the same folder.
+    pub fn store_id(&self) -> SecretStoreId {
+        let mut hash = Sha256::new();
+        match self {
+            Self::OsKeychain { service } => {
+                hash.update(b"os_keychain\0");
+                hash.update(service.as_bytes());
+            }
+            Self::PlaintextFile { folder } => {
+                hash.update(b"plaintext_file\0");
+                hash.update(folder.as_os_str().as_encoded_bytes());
+            }
+        }
+        let digest: [u8; 16] = hash.finalize()[..16].try_into().expect("16 bytes");
+        let id = format!("st_{:032x}", u128::from_be_bytes(digest));
+        SecretStoreId::new(id).expect("hex store ID")
+    }
+
+    /// Whether this store has `reference`, so that it may read or delete it: the same kind,
+    /// and the same [`store_id`](Self::store_id). A reference without one, saved before
+    /// schema version 3, belongs to any store of its kind.
+    pub fn holds(&self, reference: &SecretRef) -> bool {
+        reference.backend == self.kind()
+            && reference
+                .store
+                .as_ref()
+                .is_none_or(|store| *store == self.store_id())
+    }
     /// Constructs only the selected backend. No credential or filesystem access yet.
     pub fn store(&self) -> Arc<dyn SecretStore> {
         match self {
@@ -89,10 +121,16 @@ impl SecretStore for Unavailable {
     }
 }
 
-pub(crate) fn new_reference(backend: SecretBackendKind) -> Result<SecretRef, crate::MutationError> {
+pub(crate) fn new_reference(
+    store: &SecretBackendConfig,
+) -> Result<SecretRef, crate::MutationError> {
     let mut bytes = [0; 16];
     getrandom::fill(&mut bytes).map_err(|_| crate::MutationError::RandomUnavailable)?;
     let id =
         SecretId::new(format!("s_{:032x}", u128::from_be_bytes(bytes))).expect("hex secret ID");
-    Ok(SecretRef { id, backend })
+    Ok(SecretRef {
+        id,
+        backend: store.kind(),
+        store: Some(store.store_id()),
+    })
 }

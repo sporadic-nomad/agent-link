@@ -132,7 +132,7 @@ fn plain(value: impl Into<Value>) -> Value {
 }
 
 fn secret(id: &str) -> Value {
-    json!({ "kind": "secret", "reference": { "id": id, "backend": "os_keychain" } })
+    json!({ "kind": "secret", "reference": { "id": id, "backend": "os_keychain", "store": null } })
 }
 
 /// Every file, folder and link in `folder`, with its permissions on Unix. Links aren't
@@ -943,7 +943,8 @@ fn locked_settings_are_never_changed() {
         ("not JSON", LockReason::InvalidJson),
         (r#"{ "schema_version": 1 }"#, LockReason::Invalid),
         (r#"{ "schema_version": 2 }"#, LockReason::Invalid),
-        (r#"{ "schema_version": 3 }"#, LockReason::NewerSchema),
+        (r#"{ "schema_version": 3 }"#, LockReason::Invalid),
+        (r#"{ "schema_version": 4 }"#, LockReason::NewerSchema),
     ] {
         let engine = Engine::without_accounts();
         engine.repository.put(7, json);

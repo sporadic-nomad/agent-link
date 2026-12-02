@@ -99,18 +99,31 @@ impl App {
         )
         .unwrap()
     }
+    /// A reference in this app's own store, as a new secret gets.
+    fn reference(&self, id: &str) -> SecretRef {
+        let store = &self.store.host().config().secret_backend;
+        SecretRef {
+            id: SecretId::new(id).unwrap(),
+            backend: store.kind(),
+            store: Some(store.store_id()),
+        }
+    }
     fn drain(&self) {
         // The read joins the same FIFO as already scheduled cleanup.
         assert_eq!(
-            self.store.read_secret(&reference("absent")).unwrap_err(),
+            self.store
+                .read_secret(&self.reference("absent"))
+                .unwrap_err(),
             SecretError::Missing
         );
     }
 }
-fn reference(id: &str) -> SecretRef {
+/// A reference saved before schema version 3, which any plaintext store holds.
+fn legacy(id: &str) -> SecretRef {
     SecretRef {
         id: SecretId::new(id).unwrap(),
         backend: SecretBackendKind::PlaintextFile,
+        store: None,
     }
 }
 fn env(name: &str, secret: bool, value: Value) -> Value {
@@ -164,8 +177,8 @@ fn failed_and_unknown_commits_clean_only_unreferenced_versions() {
 fn crash_recovery_observes_age_and_sweep_limits_and_excludes_live_writes() {
     for file in [false, true] {
         let app = App::new(file);
-        let lost = reference("lost");
-        let live = reference("live");
+        let lost = app.reference("lost");
+        let live = app.reference("live");
         let reserve = |r: &SecretRef| app.repo.reserve_secret(r, app.clock.now()).unwrap();
         drop(reserve(&lost)); // Crash after reserve.
         let writing = reserve(&live);
@@ -200,7 +213,7 @@ fn crash_recovery_observes_age_and_sweep_limits_and_excludes_live_writes() {
 fn corrupt_or_unreadable_settings_suspend_all_cleanup() {
     for file in [false, true] {
         let app = App::new(file);
-        let key = reference("pending");
+        let key = app.reference("pending");
         drop(app.repo.reserve_secret(&key, app.clock.now()).unwrap());
         app.backend.put(&key.id, &SecretValue::new(MARKER)).unwrap();
         app.clock.advance(601);
@@ -314,11 +327,191 @@ fn switching_backends_preserves_references_and_retries_deletion_only_in_their_st
     assert!(app.repo.journal_rows().is_empty());
 }
 
+/// Another engine that shares `repo` and the app's host, but uses `store` with `backend`.
+fn engine(
+    app: &App,
+    repo: &Arc<MemoryRepository>,
+    store: SecretBackendConfig,
+    backend: &Arc<dyn SecretStore>,
+) -> SettingsStore {
+    let mut config = app.store.host().config().clone();
+    config.secret_backend = store;
+    let host = Host::new(config, DriverRegistry::builtin()).unwrap();
+    SettingsStore::new(host, repo.clone()).with_secret_store(backend.clone(), app.clock.clone())
+}
+
+/// What the first variable of the `claude` instance refers to.
+fn first_variable(settings: &AgentSettings) -> SecretRef {
+    let instance = &settings.instances[&InstanceId::new("claude").unwrap()];
+    let StoredValue::Secret { reference } = &instance.environment[0].value else {
+        panic!("missing reference")
+    };
+    reference.clone()
+}
+
+/// Deleting an entry that isn't there succeeds. So if an engine with another folder or
+/// service of the same kind took the first engine's cleanup, it would only seem to delete
+/// the values, and drop the rows that keep them deletable.
+#[test]
+fn another_store_of_the_same_kind_never_takes_the_first_ones_cleanup() {
+    let app = App::new(true);
+    let root = app._dir.path().canonicalize().unwrap();
+    let files = |name: &str| SecretBackendConfig::PlaintextFile {
+        folder: root.join(name),
+    };
+    let keychain = |service: &str| SecretBackendConfig::OsKeychain {
+        service: service.into(),
+    };
+    for (first, second) in [
+        (files("first"), files("second")),
+        (keychain("first"), keychain("second")),
+    ] {
+        let kind = first.kind();
+        // Real files, but never the real keychain.
+        let backend = |store: &SecretBackendConfig| match store.kind() {
+            SecretBackendKind::PlaintextFile => store.store(),
+            SecretBackendKind::OsKeychain => memory(),
+        };
+        let (first_backend, second_backend) = (backend(&first), backend(&second));
+        let repo = MemoryRepository::empty();
+        let one = engine(&app, &repo, first, &first_backend);
+        let two = engine(&app, &repo, second, &second_backend);
+        one.load().unwrap();
+        let set = |engine: &SettingsStore, text: &str| {
+            let revision = repo.revision().unwrap().unwrap();
+            let mutation = env("API", true, json!({"op":"set","value":text}));
+            let request = json!({"expected_revision":revision,"mutation":mutation});
+            let request = MutationRequest::from_json(request).unwrap();
+            first_variable(&engine.mutate(request, &app.ctx).unwrap().settings)
+        };
+        // The read joins the same FIFO as already scheduled cleanup.
+        let drain = |engine: &SettingsStore| {
+            let absent = SecretRef {
+                id: SecretId::new("absent").unwrap(),
+                backend: kind,
+                store: None,
+            };
+            assert_eq!(
+                engine.read_secret(&absent).unwrap_err(),
+                SecretError::Missing
+            );
+        };
+
+        let original = set(&one, MARKER);
+        // And a write that stopped before its save.
+        let orphan = SecretRef {
+            id: SecretId::new("orphan").unwrap(),
+            ..original.clone()
+        };
+        drop(repo.reserve_secret(&orphan, app.clock.now()).unwrap());
+        first_backend
+            .put(&orphan.id, &SecretValue::new(MARKER))
+            .unwrap();
+        // The second engine can't read the first one's secret, but it can replace it.
+        assert_eq!(
+            two.read_secret(&original).unwrap_err(),
+            SecretError::WrongBackend(kind)
+        );
+        let new = set(&two, "second-private-value");
+        app.clock.advance(601);
+        two.start_secret_recovery();
+        drain(&two);
+        let mut journal = vec![original.clone(), orphan.clone()];
+        journal.sort();
+        assert_eq!(repo.journal_rows(), journal, "{kind:?}");
+        for kept in [&original, &orphan] {
+            assert_eq!(first_backend.get(&kept.id).unwrap().expose(), MARKER);
+        }
+
+        // Only the first engine deletes them.
+        one.start_secret_recovery();
+        drain(&one);
+        assert!(repo.journal_rows().is_empty());
+        for gone in [&original, &orphan] {
+            let deleted = first_backend.get(&gone.id).unwrap_err();
+            assert_eq!(deleted, SecretError::Missing);
+        }
+        let kept = two.read_secret(&new).unwrap();
+        assert_eq!(kept.expose(), "second-private-value");
+        assert_eq!(
+            one.read_secret(&new).unwrap_err(),
+            SecretError::WrongBackend(kind)
+        );
+    }
+}
+
+#[test]
+fn a_secret_saved_before_version_3_belongs_to_any_store_of_its_kind() {
+    let app = App::new(true);
+    let saved = app.set(MARKER);
+    // Version 2 saved no store, and its upgrade can't know it.
+    let (revision, json) = app.repo.row().unwrap();
+    let store = saved.store.as_ref().unwrap().as_str();
+    let json = json.replace(&format!(r#""store":"{store}""#), r#""store":null"#);
+    app.repo.put(revision + 1, json);
+    let old = SecretRef {
+        store: None,
+        ..saved
+    };
+    assert_eq!(app.store.read_secret(&old).unwrap().expose(), MARKER);
+    let new = app.set("replacement");
+    app.drain();
+    assert!(app.repo.journal_rows().is_empty());
+    assert_eq!(app.backend.get(&old.id).unwrap_err(), SecretError::Missing);
+    assert_eq!(
+        new.store,
+        Some(app.store.host().config().secret_backend.store_id())
+    );
+}
+
+#[test]
+fn a_store_id_names_the_exact_store_and_never_its_text() {
+    let keychain = |service: &str| SecretBackendConfig::OsKeychain {
+        service: service.into(),
+    };
+    let files = |folder: &str| SecretBackendConfig::PlaintextFile {
+        folder: folder.into(),
+    };
+    // It's saved, so it can never change.
+    assert_eq!(
+        keychain("example-service").store_id().as_str(),
+        "st_76a1685f3c12903be15971f0f5920e97"
+    );
+    assert_eq!(
+        files("/example/secrets").store_id().as_str(),
+        "st_be8670f8a2faffba774f86f58453d7a5"
+    );
+    let stores = [
+        keychain("private-service"),
+        keychain("private-service "),
+        keychain("/private-service"),
+        files("/private-service"),
+        files("/private-service/"),
+    ];
+    let ids: std::collections::BTreeSet<_> = stores.iter().map(|s| s.store_id()).collect();
+    assert_eq!(ids.len(), stores.len());
+    assert!(ids.iter().all(|id| !id.as_str().contains("private")));
+
+    let store = keychain("private-service");
+    let reference = |backend, store| SecretRef {
+        id: SecretId::new("key").unwrap(),
+        backend,
+        store,
+    };
+    let own = Some(store.store_id());
+    let other = Some(keychain("other").store_id());
+    assert!(store.holds(&reference(SecretBackendKind::OsKeychain, own.clone())));
+    assert!(store.holds(&reference(SecretBackendKind::OsKeychain, None)));
+    assert!(!store.holds(&reference(SecretBackendKind::OsKeychain, other)));
+    assert!(!store.holds(&reference(SecretBackendKind::PlaintextFile, own)));
+    assert!(!store.holds(&reference(SecretBackendKind::PlaintextFile, None)));
+}
+
 #[test]
 fn recovery_with_a_pre_epoch_cutoff_only_retries_deletions() {
     let app = App::new(false);
     let old = app.set(MARKER);
-    let orphan = reference("abandoned");
+    let orphan = app.reference("abandoned");
     let before_epoch = SystemTime::UNIX_EPOCH - Duration::from_secs(1_000);
     drop(app.repo.reserve_secret(&orphan, before_epoch).unwrap());
     app.repo

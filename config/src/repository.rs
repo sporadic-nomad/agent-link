@@ -1,6 +1,6 @@
 //! Where the host keeps the saved document. This crate never opens a database itself.
 
-use crate::{SecretBackendKind, SecretRef};
+use crate::{SecretBackendConfig, SecretRef};
 use std::{fmt, time::SystemTime};
 
 /// One row that holds the settings document, which several engines can share.
@@ -51,7 +51,8 @@ pub trait SettingsRepository: Send + Sync {
         Err(RepositoryError::Unavailable)
     }
 
-    /// Atomically inserts a fresh pending row for this ID. Report a lost insertion result as [`ReserveError::Unknown`].
+    /// Atomically inserts a fresh pending row for this reference, keeping all of its fields,
+    /// including its `store`. Report a lost insertion result as [`ReserveError::Unknown`].
     /// The guard excludes cleanup by *all* engines until the backend write has stopped.
     /// Process exit releases it. Never return an open database transaction or settings lock.
     fn reserve_secret(
@@ -63,7 +64,8 @@ pub trait SettingsRepository: Send + Sync {
     }
 
     /// In one transaction check the revision and all introduced pending IDs, write the
-    /// document, consume those IDs and mark the retired references deleting. A missing or
+    /// document, consume those IDs and mark the retired references deleting, each with its
+    /// own `store`, which can belong to another engine. A missing or
     /// claimed reservation is a conflict. An ambiguous transaction returns Unknown.
     /// Legacy hosts can still commit ordinary changes through `commit`.
     fn commit_secrets(
@@ -75,14 +77,19 @@ pub trait SettingsRepository: Send + Sync {
         Err(RepositoryError::Unavailable)
     }
 
-    /// At the checked revision, claim only eligible rows in the selected backend, skipping
-    /// active writes and existing owners. Transition them to deleting before returning.
+    /// At the checked revision, claim only eligible rows that `store`
+    /// [`holds`](SecretBackendConfig::holds), skipping active writes and existing owners.
+    /// **Match the exact store, not just its kind:** the reference's `backend` is
+    /// `store.kind()`, and its `store` is [`store.store_id()`](SecretBackendConfig::store_id)
+    /// or, for one saved before schema version 3, none. Another engine can use another
+    /// folder or service of the same kind, where the entry would only seem to be deleted.
+    /// Transition them to deleting before returning.
     /// A claim guard provides exclusive ownership across engines, independent of any DB
     /// transaction. Dropping it or a crash leaves unfinished deleting rows retryable.
     fn claim_secret_cleanup(
         &self,
         _revision: u64,
-        _backend: SecretBackendKind,
+        _store: &SecretBackendConfig,
         _scope: &CleanupScope,
     ) -> Result<Vec<CleanupClaim>, RepositoryError> {
         Ok(Vec::new())

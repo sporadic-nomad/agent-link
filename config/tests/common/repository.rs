@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use agent_link_config::ReserveError;
 use agent_link_config::{
-    CleanupClaim, CleanupScope, CommitOutcome, RepositoryError, SecretBackendKind, SecretRef,
+    CleanupClaim, CleanupScope, CommitOutcome, RepositoryError, SecretBackendConfig, SecretRef,
     SettingsCommit, SettingsRepository, StoredSettings,
 };
 use std::time::SystemTime;
@@ -397,7 +397,7 @@ impl SettingsRepository for MemoryRepository {
     fn claim_secret_cleanup(
         &self,
         revision: u64,
-        backend: SecretBackendKind,
+        store: &SecretBackendConfig,
         scope: &CleanupScope,
     ) -> Result<Vec<CleanupClaim>, RepositoryError> {
         let hook = self.state().before_claim.take();
@@ -414,7 +414,7 @@ impl SettingsRepository for MemoryRepository {
         }
         let mut claims = vec![];
         for (r, row) in &mut state.journal {
-            if r.backend != backend || row.owner.upgrade().is_some() {
+            if !store.holds(r) || row.owner.upgrade().is_some() {
                 continue;
             }
             let eligible = match scope {

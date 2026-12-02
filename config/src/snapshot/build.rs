@@ -438,12 +438,13 @@ impl Rows<'_> {
         status: Option<&CheckedStatus>,
         is_account: bool,
     ) -> Vec<InstanceErrorSnapshot> {
+        let store = &self.host.config().secret_backend;
+        let selected = store.kind();
         let mut errors: Vec<_> = status
-            .and_then(|status| check_error(status, is_account))
+            .and_then(|status| check_error(status, is_account, selected))
             .into_iter()
             .collect();
         // This needs no check, so it's also known for a disabled instance.
-        let selected = self.host.config().secret_backend.kind();
         let fields = driver.into_iter().flat_map(|driver| &driver.fields);
         let fields = fields.filter_map(|field| it.driver_fields.get(&field.key));
         let mut values = it
@@ -452,14 +453,12 @@ impl Rows<'_> {
             .map(|entry| &entry.value)
             .chain(fields);
         let other = values.find_map(|value| match value {
-            StoredValue::Secret { reference } if reference.backend != selected => {
-                Some(reference.backend)
-            }
+            StoredValue::Secret { reference } if !store.holds(reference) => Some(reference.backend),
             _ => None,
         });
         let is_known = |error: &InstanceErrorSnapshot| error.code == Code::SecretWrongStore;
         if let Some(other) = other.filter(|_| !errors.iter().any(is_known)) {
-            errors.push(wrong_store(other));
+            errors.push(wrong_store(other, selected));
         }
         errors
     }
@@ -607,7 +606,11 @@ impl InstanceErrorSnapshot {
     }
 }
 
-fn check_error(status: &CheckedStatus, is_account: bool) -> Option<InstanceErrorSnapshot> {
+fn check_error(
+    status: &CheckedStatus,
+    is_account: bool,
+    selected: SecretBackendKind,
+) -> Option<InstanceErrorSnapshot> {
     let error = InstanceErrorSnapshot::new;
     if let Some(failure) = failure(status) {
         return Some(match failure {
@@ -619,7 +622,7 @@ fn check_error(status: &CheckedStatus, is_account: bool) -> Option<InstanceError
             CheckFailure::Secret(secret) => match secret {
                 SecretError::Unavailable => error(Code::SecretUnavailable, &secret.to_string()),
                 SecretError::Missing => error(Code::SecretMissing, &secret.to_string()),
-                SecretError::WrongBackend(backend) => wrong_store(backend),
+                SecretError::WrongBackend(backend) => wrong_store(backend, selected),
             },
             CheckFailure::MissingProgram => error(Code::ProgramMissing, &failure.to_string()),
             CheckFailure::CannotStart => error(Code::ProgramCannotStart, &failure.to_string()),
@@ -669,13 +672,24 @@ fn lookup_message(error: Option<&ProgramError>) -> String {
     }
 }
 
-fn wrong_store(backend: SecretBackendKind) -> InstanceErrorSnapshot {
-    let store = match backend {
-        SecretBackendKind::OsKeychain => "the system keychain",
-        SecretBackendKind::PlaintextFile => "plain files",
+/// `backend` is the kind of store that has the secret, and `selected` the one in use. With
+/// the same kind, it's another Keychain service or folder.
+fn wrong_store(backend: SecretBackendKind, selected: SecretBackendKind) -> InstanceErrorSnapshot {
+    let message = match (backend, backend == selected) {
+        (SecretBackendKind::OsKeychain, false) => {
+            "a secret is in the system keychain, which isn't the store that's in use"
+        }
+        (SecretBackendKind::PlaintextFile, false) => {
+            "a secret is in plain files, which isn't the store that's in use"
+        }
+        (SecretBackendKind::OsKeychain, true) => {
+            "a secret is in another keychain service, which isn't the one that's in use"
+        }
+        (SecretBackendKind::PlaintextFile, true) => {
+            "a secret is in another folder of plain files, which isn't the one that's in use"
+        }
     };
-    let message = format!("a secret is in {store}, which isn't the store that's in use");
-    InstanceErrorSnapshot::new(Code::SecretWrongStore, &message)
+    InstanceErrorSnapshot::new(Code::SecretWrongStore, message)
 }
 
 fn driver_problem(

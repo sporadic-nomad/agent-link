@@ -128,7 +128,7 @@ pub use field::{
     VisibilityRule,
 };
 pub use host::{Host, HostConfig, HostError, RoleDefault, RoleDescriptor, SecretBackendConfig};
-pub use id::{InstanceId, InvalidId, MAX_DRIVER_ID, McpServerId, RoleId, SecretId};
+pub use id::{InstanceId, InvalidId, MAX_DRIVER_ID, McpServerId, RoleId, SecretId, SecretStoreId};
 pub use instance::{
     AgentInstanceConfig, ModelChoice, NamedValue, SecretBackendKind, SecretRef, StoredValue,
 };

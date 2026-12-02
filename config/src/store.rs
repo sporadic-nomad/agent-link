@@ -26,7 +26,7 @@ use crate::settings::AgentSettings;
 pub type UpgradeStep = fn(&mut Map<String, Value>);
 
 /// The steps, in order. The first one upgrades version 1.
-pub(crate) const UPGRADES: &[UpgradeStep] = &[join_model_choices];
+pub(crate) const UPGRADES: &[UpgradeStep] = &[join_model_choices, record_secret_stores];
 
 /// Version 1 had a `model`, and `model_options` with at most its `effort`. Version 2 has
 /// one `model_choice` instead, **which it needs.** An instance that version 1 doesn't
@@ -60,6 +60,72 @@ fn joined_choice(instance: &Map<String, Value>) -> Option<Value> {
             Some(json!({ "model": model, "effort": effort }))
         }
         _ => None,
+    }
+}
+
+/// Version 3 secret references name the exact store that has them, as `store`, **which
+/// they need.** A version 2 reference doesn't know its store, so it gets `null`, and any
+/// store of its kind can still read and delete it. One that already has a `store`, which
+/// version 2 doesn't allow, loses it, so its document still locks.
+///
+/// Only the places that hold a saved value are changed. A plain value can hold any JSON,
+/// even JSON that looks like a secret, so it's never searched.
+fn record_secret_stores(document: &mut Map<String, Value>) {
+    for (key, items) in document.iter_mut() {
+        let Value::Object(items) = items else {
+            continue;
+        };
+        for item in items.values_mut().filter_map(Value::as_object_mut) {
+            match key.as_str() {
+                "instances" => {
+                    for (field, values) in item.iter_mut() {
+                        match (field.as_str(), values) {
+                            ("environment", Value::Array(named)) => {
+                                named.iter_mut().for_each(record_named_store);
+                            }
+                            ("driver_fields", Value::Object(fields)) => {
+                                fields.values_mut().for_each(record_store);
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                "mcp_servers" => {
+                    let Some(Value::Object(transport)) = item.get_mut("transport") else {
+                        continue;
+                    };
+                    for (field, values) in transport.iter_mut() {
+                        if let ("environment" | "headers", Value::Array(named)) =
+                            (field.as_str(), values)
+                        {
+                            named.iter_mut().for_each(record_named_store);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+fn record_named_store(named: &mut Value) {
+    if let Some(value) = named.get_mut("value") {
+        record_store(value);
+    }
+}
+
+fn record_store(value: &mut Value) {
+    let Some(value) = value.as_object_mut() else {
+        return;
+    };
+    if value.get("kind").and_then(Value::as_str) != Some("secret") {
+        return;
+    }
+    let Some(Value::Object(reference)) = value.get_mut("reference") else {
+        return;
+    };
+    if reference.remove("store").is_none() {
+        reference.insert("store".into(), Value::Null);
     }
 }
 

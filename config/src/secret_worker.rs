@@ -159,7 +159,9 @@ impl SettingsStore {
         self.worker = Arc::new(Worker::new(backend, clock));
         self
     }
-    /// Read one version on the worker, only if its recorded store is currently selected.
+    /// Read one version on the worker, only if the selected store
+    /// [`holds`](crate::SecretBackendConfig::holds) it. Otherwise, it's
+    /// [`WrongBackend`](SecretError::WrongBackend), even with the same kind of store.
     pub fn read_secret(&self, reference: &SecretRef) -> Result<SecretValue, SecretError> {
         self.read_secret_until(reference, None)
     }
@@ -168,7 +170,7 @@ impl SettingsStore {
         reference: &SecretRef,
         deadline: Option<Instant>,
     ) -> Result<SecretValue, SecretError> {
-        if self.host().config().secret_backend.kind() != reference.backend {
+        if !self.host().config().secret_backend.holds(reference) {
             return Err(SecretError::WrongBackend(reference.backend));
         }
         let id = reference.id.clone();
@@ -261,15 +263,17 @@ impl SettingsStore {
 
     /// A claim fences a late commit. Check the current document again immediately
     /// before touching each backend entry, including ones left deleting by a crash.
+    /// Only the exact store may delete an entry: deleting a missing one succeeds, so
+    /// another folder or service of the same kind would drop the row and keep the value.
     fn cleanup(&self, scope: &CleanupScope) {
         let repo = &self.repository;
-        let backend = self.host().config().secret_backend.kind();
+        let store = &self.host().config().secret_backend;
         let claims = loop {
             let Ok(Some(row)) = repo.load() else { return };
             if self.settings_in(&row).is_none() {
                 return;
             }
-            let Ok(claims) = repo.claim_secret_cleanup(row.revision, backend, scope) else {
+            let Ok(claims) = repo.claim_secret_cleanup(row.revision, store, scope) else {
                 return;
             };
             // An intervening save can invalidate the revision checked by claim. Reload it
@@ -284,7 +288,7 @@ impl SettingsStore {
             let Some(settings) = self.settings_in(&row) else {
                 return;
             };
-            if reference.backend != backend || settings.secrets().contains(reference) {
+            if !store.holds(reference) || settings.secrets().contains(reference) {
                 continue;
             }
             if matches!(

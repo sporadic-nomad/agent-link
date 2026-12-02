@@ -101,3 +101,10 @@ id_type! {
     /// A secret in its store, but never its value. Each new value gets a new random ID.
     SecretId
 }
+
+id_type! {
+    /// Which store of its kind has a secret: a fingerprint of the Keychain service or
+    /// plaintext folder, from [`SecretBackendConfig::store_id`](crate::SecretBackendConfig::store_id).
+    /// It never holds that name or path.
+    SecretStoreId
+}
