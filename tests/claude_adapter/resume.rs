@@ -252,6 +252,22 @@ fn both_checks_add_the_id_last_and_refuse_conflicting_arguments() {
         }
         let refused = spawn(&["--claude-peer", "report-launch"], "", check);
         assert!(matches!(refused, Err(Error::InvalidInput(_))));
+        // A caller-built launch never passes through `launch_with_options`. After `--`, the
+        // resume argument would be a prompt for another session, which the first message
+        // could reach before the wrong ID arrives.
+        for args in [
+            &["--claude-peer", "report-launch", "--"][..],
+            &["--claude-peer", "report-launch", "--", "s3cret"],
+        ] {
+            let refused = spawn(args, ID, check);
+            let Err(Error::InvalidInput(message)) = refused else {
+                panic!("{args:?}: {:?}", refused.map(drop))
+            };
+            assert!(
+                message.contains("--") && !message.contains("s3cret"),
+                "{message}"
+            );
+        }
         assert!(!temp.path().join("claude-launch.json").exists());
     }
     for check in [ResumeCheck::BeforeInput, ResumeCheck::AfterFirstInput] {

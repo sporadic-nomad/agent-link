@@ -339,6 +339,7 @@ Enable `claude` (implies `rpc`, adds `serde_json`). Implements Claude's persiste
 2. `ClaudeSession::spawn(spec, Limits::default(), resume)` or `spawn_with_options(spec, Options, resume)` -> `(session, events)`:
    - Rejects conflicting CLI resume flags (`--resume`, `--continue`, `-r`, `-c`, etc.) in `spec.launch.args`.
    - When `resume: Some(id)` is passed, appends `--resume=<id>` and blocks `send`/`interrupt` until `initialize` succeeds and matching `session_id` is observed. If Claude reports its ID only after the first message, this strict check never lets one through. [The other check](#checking-a-resumed-sessions-id-resumecheck) does.
+   - With a resume ID, it also refuses a `--` anywhere in `spec.launch.args` with `Error::InvalidInput`, before starting anything. After `--`, Claude would read the resume argument as a prompt for a new session. This applies to `spawn_resumed` too, and to launches that a host builds itself rather than with `launch_with_options`.
 3. `session.initialize(deadline)`, `session.send(text, uuid, deadline)`, `session.interrupt(deadline)`.
    - Turn `result` envelopes never close stdin (`Snapshot::last_result` commits before event publication).
    - `Limits` defaults: `frame_bytes` 8 MiB, `pending` 16 / 32 MiB, `control_pending` 4 / 32 MiB, `approvals` 8 / 16 MiB, `events` 64 / 32 MiB, `tasks` 16 / 1 MiB, **`approval_timeout` 60 s**.

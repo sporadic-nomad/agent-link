@@ -479,7 +479,8 @@ pub struct ClaudeSession {
 impl ClaudeSession {
     /// Spawn explicit owned stdio from an [`RpcSpawnSpec`](crate::rpc::RpcSpawnSpec), or
     /// an [`RpcSpawn`] with a final environment step. For resume, supply an exact nonempty provider ID;
-    /// appends `--resume=ID` and rejects conflicting resume/continue/session flags. Its ID
+    /// appends `--resume=ID` and rejects conflicting resume/continue/session flags, and any
+    /// `--` in the launch's arguments, before starting anything. Its ID
     /// is checked with [`ResumeCheck::BeforeInput`]; [`Self::spawn_resumed`] has a choice.
     /// Forces strict UTF-8 and bounded frame/write limits. Does not initialize yet.
     /// The supplied launch controls permissions; built-in profiles default unattended.
@@ -581,6 +582,14 @@ impl ClaudeSession {
         if let Some(id) = &resume {
             if id.is_empty() || id.len() >= limits.frame_bytes {
                 return Err(Error::InvalidInput("invalid Claude resume ID".into()));
+            }
+            // A caller-built launch skips `launch_with_options`. After `--`, Claude would
+            // read the resume argument as a prompt and start another session.
+            if has_end_of_options(&spec.launch.args) {
+                return Err(Error::InvalidInput(
+                    "Claude launch arguments cannot contain -- with a resume ID: it would hide the resume ID"
+                        .into(),
+                ));
             }
             spec.launch.args.push(format!("--resume={id}"));
         }

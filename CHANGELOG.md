@@ -351,6 +351,13 @@ format. Versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### Fixed
 
+- **`ClaudeSession::spawn`, `spawn_with_options` and `spawn_resumed` now refuse a `--` in
+  the launch's arguments when they're given a resume ID**, with `Error::InvalidInput` and
+  before starting anything. They add `--resume=ID` last, so after a `--`, Claude read it as
+  a prompt and started a new session. With `ResumeCheck::AfterFirstInput`, the first
+  message could reach that session before the wrong ID ended it. `launch_with_options`
+  already refused this, but a host's own launch never went through it.
+  [Launch & lifecycle](docs/rpc-and-native-adapters.md#launch--lifecycle-claudesession)
 - **On Windows, a direct launch that fails to start no longer logs or returns its
   arguments.** portable-pty did both, without opt-in. Direct launches now use the crate's
   own ConPTY code, with the same program search, quoting and environment. An invalid
