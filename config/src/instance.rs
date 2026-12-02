@@ -211,7 +211,8 @@ pub struct SecretRef {
     pub backend: SecretBackendKind,
     /// Which store of that kind has it ([`SecretBackendConfig::store_id`]). Only a store
     /// that [`holds`](crate::SecretBackendConfig::holds) it can read or delete it. Secrets
-    /// saved before schema version 3 have none, so any store of their kind can.
+    /// saved before schema version 3 have none, so any store of their kind can, but their
+    /// cleanup only finishes in a store that had them.
     ///
     /// [`SecretBackendConfig::store_id`]: crate::SecretBackendConfig::store_id
     pub store: Option<SecretStoreId>,

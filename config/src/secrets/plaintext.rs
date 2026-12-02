@@ -200,23 +200,28 @@ impl SecretStore for Plaintext {
         }
         Ok(SecretValue::new(text))
     }
-    fn delete(&self, id: &SecretId) -> Result<(), SecretError> {
+    fn delete(&self, id: &SecretId) -> Result<SecretDeletion, SecretError> {
         let dir = match self.directory(false) {
-            Err(SecretError::Missing) => return Ok(()),
+            Err(SecretError::Missing) => return Ok(SecretDeletion::Absent),
             result => result?,
         };
+        let mut found = SecretDeletion::Absent;
         for path in paths(&dir, id) {
             // Unlink only this name in the checked private directory. Restores can change
             // a regular file's access rules or link count without changing journal ownership.
             match fs::symlink_metadata(&path) {
-                Ok(meta) if !linked(&meta) && meta.is_file() => {
-                    fs::remove_file(path).map_err(io_error)?
-                }
+                Ok(meta) if !linked(&meta) && meta.is_file() => match fs::remove_file(path) {
+                    // If another process removed it first, it was still here.
+                    Ok(()) => found = SecretDeletion::Removed,
+                    Err(e) if e.kind() == ErrorKind::NotFound => found = SecretDeletion::Removed,
+                    Err(e) => return Err(io_error(e)),
+                },
                 Ok(_) => return Err(SecretError::Unavailable),
                 Err(e) if e.kind() == ErrorKind::NotFound => {}
                 Err(e) => return Err(io_error(e)),
             }
         }
-        sync_dir(&dir)
+        sync_dir(&dir)?;
+        Ok(found)
     }
 }

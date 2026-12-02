@@ -1,6 +1,8 @@
 //! Serialized backend I/O. Admission reserves room for a save's follow-up cleanup even
 //! when the write times out and every other caller has filled the queue.
-use crate::{CleanupScope, SecretError, SecretRef, SecretStore, SecretValue, SettingsStore};
+use crate::{
+    CleanupScope, SecretDeletion, SecretError, SecretRef, SecretStore, SecretValue, SettingsStore,
+};
 use std::collections::BTreeSet;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -265,6 +267,10 @@ impl SettingsStore {
     /// before touching each backend entry, including ones left deleting by a crash.
     /// Only the exact store may delete an entry: deleting a missing one succeeds, so
     /// another folder or service of the same kind would drop the row and keep the value.
+    ///
+    /// A reference saved before schema version 3 names no store, so any store of its kind
+    /// deletes it. Only a store that removed something proves that it had it, so only then
+    /// does its row go. Otherwise the row stays for the engine whose store has it.
     fn cleanup(&self, scope: &CleanupScope) {
         let repo = &self.repository;
         let store = &self.host().config().secret_backend;
@@ -291,9 +297,12 @@ impl SettingsStore {
             if !store.holds(reference) || settings.secrets().contains(reference) {
                 continue;
             }
+            let deleted = self.worker.backend.delete(&reference.id);
+            let exact = reference.store.is_some();
             if matches!(
-                self.worker.backend.delete(&reference.id),
-                Ok(()) | Err(SecretError::Missing)
+                (deleted, exact),
+                (Ok(SecretDeletion::Removed), _)
+                    | (Ok(SecretDeletion::Absent) | Err(SecretError::Missing), true)
             ) {
                 let _ = repo.finish_secret_cleanup(&claim);
             }

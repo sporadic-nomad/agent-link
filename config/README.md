@@ -36,7 +36,8 @@ settings and versioned secrets, resolves launch choices and prepares the selecte
   and overrides to continue a conversation after role reassignment.
 - **`SettingsStore::materialize`** takes one resolution, action and launch context. It
   checks the account folder and version decision, reads its secrets and finds the program
-  on the launch PATH. Hand its RPC or direct PTY spec to the corresponding adapter. For a
+  on the launch PATH. An extra account only starts the file whose version was checked
+  (`LaunchStatus::checked_program`). Hand its RPC or direct PTY spec to the corresponding adapter. For a
   status or model check, consume the prepared check with `run()`.
 - **`account_decision`** decides which CLI versions allow extra accounts, using the
   profile's test results. It never affects main accounts.

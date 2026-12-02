@@ -478,6 +478,8 @@ impl Rows<'_> {
         let status = LaunchStatus {
             installed: None,
             cli_version: version.map(String::from),
+            // Previews start nothing.
+            checked_program: None,
             model_efforts: efforts.collect(),
         };
         let status = BTreeMap::from([(id.clone(), status)]);

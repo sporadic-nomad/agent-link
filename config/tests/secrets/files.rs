@@ -21,6 +21,27 @@ fn interrupted_file_publication_is_invisible_and_recovery_removes_staging_bytes(
     assert_eq!(fs::read_to_string(final_path).unwrap(), MARKER);
     app.backend.delete(&r.id).unwrap();
 }
+/// Cleanup of a reference saved before version 3 only finishes after a store removed
+/// something, so the files must say whether they did. A partly written value counts.
+#[test]
+fn plaintext_deletion_reports_whether_anything_was_there() {
+    let app = App::new(true);
+    let root = app._dir.path().canonicalize().unwrap();
+    let r = app.set(MARKER);
+    assert_eq!(app.backend.delete(&r.id).unwrap(), SecretDeletion::Removed);
+    assert_eq!(app.backend.delete(&r.id).unwrap(), SecretDeletion::Absent);
+    let staging = root.join("secrets").join("secret-staged.pending");
+    fs::write(&staging, MARKER).unwrap();
+    let staged = SecretId::new("staged").unwrap();
+    assert_eq!(
+        app.backend.delete(&staged).unwrap(),
+        SecretDeletion::Removed
+    );
+    assert!(!staging.exists());
+    let folder = root.join("missing");
+    let missing = SecretBackendConfig::PlaintextFile { folder }.store();
+    assert_eq!(missing.delete(&r.id).unwrap(), SecretDeletion::Absent);
+}
 #[cfg(unix)]
 #[test]
 fn plaintext_requires_private_modes_and_refuses_folder_staging_and_destination_links() {

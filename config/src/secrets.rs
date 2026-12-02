@@ -38,6 +38,15 @@ pub enum SecretError {
     WrongBackend(SecretBackendKind),
 }
 
+/// What a [`SecretStore::delete`] that worked found.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SecretDeletion {
+    /// It removed the value or a partly written one, so this store had the ID.
+    Removed,
+    /// Nothing was there.
+    Absent,
+}
+
 /// Synchronous operations on a single backend. A write uses a freshly reserved ID.
 /// After a failed write, delete must also remove any partially written value.
 pub trait SecretStore: Send + Sync {
@@ -49,8 +58,11 @@ pub trait SecretStore: Send + Sync {
     fn put(&self, id: &SecretId, value: &SecretValue) -> Result<(), SecretError>;
     /// Reads the exact ID or reports that it is missing.
     fn get(&self, id: &SecretId) -> Result<SecretValue, SecretError>;
-    /// Deletes the secret and its staging file, if any. Missing is success.
-    fn delete(&self, id: &SecretId) -> Result<(), SecretError>;
+    /// Deletes the secret and its staging file, if any. Missing is success, as
+    /// [`Absent`](SecretDeletion::Absent). **Return [`Removed`](SecretDeletion::Removed)
+    /// only if something was there**: for a reference saved before schema version 3, that's
+    /// the only evidence that this store had it, so its cleanup can finish.
+    fn delete(&self, id: &SecretId) -> Result<SecretDeletion, SecretError>;
 }
 
 impl SecretBackendConfig {
@@ -84,7 +96,8 @@ impl SecretBackendConfig {
 
     /// Whether this store has `reference`, so that it may read or delete it: the same kind,
     /// and the same [`store_id`](Self::store_id). A reference without one, saved before
-    /// schema version 3, belongs to any store of its kind.
+    /// schema version 3, belongs to any store of its kind. **Its cleanup only finishes in
+    /// a store that [removed](SecretDeletion::Removed) it**, because it can be in another.
     pub fn holds(&self, reference: &SecretRef) -> bool {
         reference.backend == self.kind()
             && reference
@@ -116,7 +129,7 @@ impl SecretStore for Unavailable {
     fn get(&self, _: &SecretId) -> Result<SecretValue, SecretError> {
         Err(SecretError::Unavailable)
     }
-    fn delete(&self, _: &SecretId) -> Result<(), SecretError> {
+    fn delete(&self, _: &SecretId) -> Result<SecretDeletion, SecretError> {
         Err(SecretError::Unavailable)
     }
 }

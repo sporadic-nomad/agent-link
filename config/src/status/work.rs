@@ -190,17 +190,18 @@ impl Shared {
         let settings = state.settings.clone().unwrap();
         match job.kind {
             Kind::Status => {
-                let version = state.slots[&job.id]
+                let checked = state.slots[&job.id]
                     .status
                     .as_ref()
                     .and_then(|s| s.result.as_ref().ok())
-                    .and_then(|e| e.cli_version.clone());
+                    .map(Checked::of)
+                    .unwrap_or_default();
                 drop(state);
-                let result = self.status_action(job, &settings, version);
+                let result = self.status_action(job, &settings, checked);
                 let folder_problem = match &result {
                     // This is only shown, so a panic here must not replace the block.
                     Err(CheckFailure::MissingFolder) => catch_unwind(AssertUnwindSafe(|| {
-                        let launch = self.resolve(&job.id, &settings, None).ok()?;
+                        let launch = self.resolve(&job.id, &settings, Checked::default()).ok()?;
                         self.runner.folder_problem(&launch)
                     }))
                     .unwrap_or_default(),
@@ -231,14 +232,15 @@ impl Shared {
         &self,
         id: &InstanceId,
         settings: &AgentSettings,
-        version: Option<String>,
+        checked: Checked,
     ) -> Result<ResolvedLaunch, CheckFailure> {
         let instance = &settings.instances[id];
         let driver = instance
             .driver(self.store.host().drivers())
             .ok_or(CheckFailure::Unavailable)?;
         let status = LaunchStatus {
-            cli_version: version,
+            cli_version: checked.version,
+            checked_program: checked.program,
             ..Default::default()
         };
         let status = BTreeMap::from([(id.clone(), status)]);
@@ -259,9 +261,9 @@ impl Shared {
         &self,
         job: &Job,
         settings: &AgentSettings,
-        version: Option<String>,
+        checked: Checked,
     ) -> Result<CheckEvidence, CheckFailure> {
-        let launch = self.resolve(&job.id, settings, version)?;
+        let launch = self.resolve(&job.id, settings, checked)?;
         let version_only = matches!(launch.account_decision(), Some(AccountDecision::Blocked(_)));
         let observed = self
             .runner
@@ -273,7 +275,7 @@ impl Shared {
             if !self.valid(job) {
                 return Err(CheckFailure::Unavailable);
             }
-            let launch = self.resolve(&job.id, settings, observed.cli_version)?;
+            let launch = self.resolve(&job.id, settings, Checked::of(&observed))?;
             return self.runner.status(&launch, false, &|| self.valid(job));
         }
         Ok(observed)
@@ -300,7 +302,7 @@ impl Shared {
             slot.checks_login = checks_login;
             let mut intent = slot.check.take().unwrap().intent;
             let evidence = result.as_ref().ok();
-            let version = evidence.and_then(|e| e.cli_version.clone());
+            let checked = evidence.map(Checked::of).unwrap_or_default();
             let program = evidence.and_then(|e| e.program_key.clone());
             let inconclusive = block.is_none()
                 && (matches!(
@@ -354,7 +356,7 @@ impl Shared {
             slot.announcing_status = Some(job.serial);
             match (key, program) {
                 (Some(key), Some(program)) if intent.wants_lookup() => {
-                    state.lookup(&job.id, key, program, version, intent)
+                    state.lookup(&job.id, key, program, checked, intent)
                 }
                 _ if inconclusive => slot.defer_lookup(intent),
                 _ => {
@@ -438,7 +440,7 @@ impl Shared {
         let budget = Duration::from_secs(30);
         let start = (self.now)();
         let outcome = self
-            .resolve(&job.id, settings, lookup.version)
+            .resolve(&job.id, settings, lookup.checked)
             .map_err(|_| LookupFailure::Probe(ModelProbeError::InvalidCommand))
             .and_then(|launch| {
                 self.runner

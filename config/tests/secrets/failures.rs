@@ -47,7 +47,7 @@ impl SecretStore for Controlled {
         self.inner.put(id, v)?;
         Self::fire(&self.after_put)
     }
-    fn delete(&self, id: &SecretId) -> Result<(), SecretError> {
+    fn delete(&self, id: &SecretId) -> Result<SecretDeletion, SecretError> {
         self.deletes.fetch_add(1, Ordering::SeqCst);
         Self::fire(&self.before_delete)?;
         self.inner.delete(id)

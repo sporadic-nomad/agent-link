@@ -464,6 +464,85 @@ fn a_secret_saved_before_version_3_belongs_to_any_store_of_its_kind() {
     );
 }
 
+/// A reference saved before version 3 doesn't know its store, so any store of its kind can
+/// read and delete it. Deleting it from a store that doesn't have it only seems to work, so
+/// only a store that removed it may drop its row. Otherwise the value would stay for good.
+#[test]
+fn a_secret_saved_before_version_3_stays_journaled_until_a_store_that_had_it_deletes_it() {
+    let app = App::new(true);
+    let root = app._dir.path().canonicalize().unwrap();
+    let files = |name: &str| SecretBackendConfig::PlaintextFile {
+        folder: root.join(name),
+    };
+    let keychain = |service: &str| SecretBackendConfig::OsKeychain {
+        service: service.into(),
+    };
+    for (first, second) in [
+        (files("first"), files("second")),
+        (keychain("first"), keychain("second")),
+    ] {
+        let kind = first.kind();
+        // Real files, but never the real keychain.
+        let backend = |store: &SecretBackendConfig| match store.kind() {
+            SecretBackendKind::PlaintextFile => store.store(),
+            SecretBackendKind::OsKeychain => memory(),
+        };
+        let (first_backend, second_backend) = (backend(&first), backend(&second));
+        let repo = MemoryRepository::empty();
+        let one = engine(&app, &repo, first, &first_backend);
+        let two = engine(&app, &repo, second, &second_backend);
+        one.load().unwrap();
+        let set = |engine: &SettingsStore, text: &str| {
+            let revision = repo.revision().unwrap().unwrap();
+            let mutation = env("API", true, json!({"op":"set","value":text}));
+            let request = json!({"expected_revision":revision,"mutation":mutation});
+            let request = MutationRequest::from_json(request).unwrap();
+            first_variable(&engine.mutate(request, &app.ctx).unwrap().settings)
+        };
+        // The read joins the same FIFO as already scheduled cleanup.
+        let drain = |engine: &SettingsStore| {
+            let absent = SecretRef {
+                id: SecretId::new("absent").unwrap(),
+                backend: kind,
+                store: None,
+            };
+            let missing = engine.read_secret(&absent).unwrap_err();
+            assert_eq!(missing, SecretError::Missing);
+        };
+
+        let saved = set(&one, MARKER);
+        // Version 2 saved no store, and its upgrade can't know it.
+        let (revision, json) = repo.row().unwrap();
+        let store = saved.store.as_ref().unwrap().as_str();
+        let json = json.replace(&format!(r#""store":"{store}""#), r#""store":null"#);
+        repo.put(revision + 1, json);
+        let old = SecretRef {
+            store: None,
+            ..saved
+        };
+        // Either store may read it, but only the first one has it.
+        assert_eq!(one.read_secret(&old).unwrap().expose(), MARKER);
+        assert_eq!(two.read_secret(&old).unwrap_err(), SecretError::Missing);
+
+        // The second engine retires it, and neither its cleanup nor its sweep drops the row.
+        let new = set(&two, "second-private-value");
+        drain(&two);
+        two.start_secret_recovery();
+        drain(&two);
+        assert_eq!(repo.journal_rows(), vec![old.clone()], "{kind:?}");
+        assert_eq!(first_backend.get(&old.id).unwrap().expose(), MARKER);
+
+        // The first engine's sweep deletes the value, and only then the row.
+        one.start_secret_recovery();
+        drain(&one);
+        assert!(repo.journal_rows().is_empty(), "{kind:?}");
+        let deleted = first_backend.get(&old.id).unwrap_err();
+        assert_eq!(deleted, SecretError::Missing);
+        let kept = two.read_secret(&new).unwrap();
+        assert_eq!(kept.expose(), "second-private-value");
+    }
+}
+
 #[test]
 fn a_store_id_names_the_exact_store_and_never_its_text() {
     let keychain = |service: &str| SecretBackendConfig::OsKeychain {

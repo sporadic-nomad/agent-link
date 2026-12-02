@@ -41,6 +41,12 @@ pub struct LaunchStatus {
     pub installed: Option<bool>,
     /// Parsed CLI version, never a command's raw output.
     pub cli_version: Option<String>,
+    /// The file that `cli_version` came from, from the same check
+    /// ([`CheckEvidence::checked_program`](crate::CheckEvidence::checked_program)). **An extra
+    /// account needs it** for every action except finding its program and checking its
+    /// version or status. A launch whose lookup finds any other file fails with
+    /// [`UncheckedProgram`](crate::MaterializeError::UncheckedProgram).
+    pub checked_program: Option<crate::ProgramIdentity>,
     /// Saved model-to-effort data specific to this instance.
     pub model_efforts: BTreeMap<String, Vec<String>>,
 }
@@ -177,6 +183,8 @@ struct ResolvedInputs {
 pub struct ResolvedLaunch {
     pub(crate) version_line: Option<crate::version::VersionLine>,
     pub(crate) platform: crate::Platform,
+    /// The file whose version decided `account_decision`. Only used for extra accounts.
+    pub(crate) checked_program: Option<crate::ProgramIdentity>,
     profile: Arc<dyn AgentProfile>,
     inputs: ResolvedInputs,
     record: LaunchRecord,
@@ -245,8 +253,17 @@ impl ResolvedLaunch {
     }
     /// None for main accounts. Untested is a warning; consult
     /// [`AccountDecision::allows`] before every action, including after a version refresh.
+    /// It's only for the file in
+    /// [`LaunchStatus::checked_program`], which materialization compares.
     pub fn account_decision(&self) -> Option<AccountDecision> {
         self.account_decision
+    }
+    /// The file whose version decided [`account_decision`](Self::account_decision), from
+    /// [`LaunchStatus::checked_program`]. `None` without a readable version. A
+    /// [`CheckRunner`](crate::CheckRunner) of its own must only start this file for an
+    /// extra account's model lookup.
+    pub fn checked_program(&self) -> Option<&crate::ProgramIdentity> {
+        self.checked_program.as_ref()
     }
     /// Only for an extra account: exact folders of every other instance of the same
     /// driver (even disabled ones). None means compare with the built-in default at
@@ -469,6 +486,8 @@ fn resolve_for(
     Ok(ResolvedLaunch {
         version_line: driver.version_line,
         platform: drivers.platform(),
+        // Without a readable version, nothing is admitted, so the file can't matter.
+        checked_program: version.and(status.checked_program.clone()),
         profile: profile.clone(),
         inputs,
         record,

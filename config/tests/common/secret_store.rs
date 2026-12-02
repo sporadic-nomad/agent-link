@@ -1,5 +1,5 @@
 //! A controllable substitute for the configured backend. It never opens a keychain.
-use agent_link_config::{SecretError, SecretId, SecretStore, SecretValue};
+use agent_link_config::{SecretDeletion, SecretError, SecretId, SecretStore, SecretValue};
 use std::collections::BTreeMap;
 use std::sync::{
     Arc, Mutex,
@@ -34,9 +34,11 @@ impl SecretStore for MemorySecrets {
             .map(SecretValue::new)
             .ok_or(SecretError::Missing)
     }
-    fn delete(&self, id: &SecretId) -> Result<(), SecretError> {
-        self.values.lock().unwrap().remove(id);
-        Ok(())
+    fn delete(&self, id: &SecretId) -> Result<SecretDeletion, SecretError> {
+        Ok(match self.values.lock().unwrap().remove(id) {
+            Some(_) => SecretDeletion::Removed,
+            None => SecretDeletion::Absent,
+        })
     }
 }
 pub fn memory() -> Arc<dyn SecretStore> {

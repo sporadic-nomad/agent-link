@@ -134,7 +134,7 @@ pub use instance::{
 };
 pub use materialize::{
     LaunchAction, LaunchContext, MaterializeError, MaterializedLaunch, PreparedModels,
-    PreparedStatus, StatusResult, TerminalLaunch, TerminalTrust,
+    PreparedStatus, ProgramIdentity, StatusResult, TerminalLaunch, TerminalTrust,
 };
 pub use mutation::{
     ChangeProblem, McpTransportChange, McpValueChange, MissingItem, MutationContext, MutationError,
@@ -156,7 +156,7 @@ pub use store::{
 };
 
 pub use secret_worker::{SecretClock, SystemSecretClock};
-pub use secrets::{SecretError, SecretStore, SecretValue};
+pub use secrets::{SecretDeletion, SecretError, SecretStore, SecretValue};
 
 pub use reconcile::{InstanceChanges, reconcile, reconcile_with_drivers};
 pub use status::*;

@@ -185,6 +185,7 @@ impl CheckRunner for ProductionRunner {
             executable,
             lookup_error: None,
             cli_version: result.cli_version,
+            checked_program: result.checked_program,
             blocked: result.blocked,
             signed_in: report.result.signed_in,
             method: report.sign_in_method,
@@ -211,12 +212,14 @@ impl CheckRunner for ProductionRunner {
             )
             .map_err(|e| match e {
                 MaterializeError::Program(ProgramError::NotFound) => {
-                    ModelProbeError::ProgramMissing
+                    ModelProbeError::ProgramMissing.into()
                 }
-                MaterializeError::Program(_) => ModelProbeError::ProgramLookupFailed,
-                MaterializeError::Models(e) => e,
-                MaterializeError::Environment => ModelProbeError::InvalidEnvironment,
-                _ => ModelProbeError::StartFailed,
+                MaterializeError::Program(_) => ModelProbeError::ProgramLookupFailed.into(),
+                MaterializeError::Models(e) => e.into(),
+                MaterializeError::Environment => ModelProbeError::InvalidEnvironment.into(),
+                // Another file than the one whose version admitted this account.
+                MaterializeError::UncheckedProgram => LookupFailure::Changed,
+                _ => ModelProbeError::StartFailed.into(),
             })?;
         let MaterializedLaunch::Models(mut ready) = ready else {
             return Err(ModelProbeError::InvalidCommand.into());
@@ -230,13 +233,11 @@ impl CheckRunner for ProductionRunner {
                 .filter(|t| !t.is_zero())
                 .ok_or(ModelProbeError::TimedOut)?,
         );
-        ready
-            .run()
-            .map_err(|e| match e {
-                MaterializeError::Models(e) => e,
-                _ => ModelProbeError::StartFailed,
-            })
-            .map_err(Into::into)
+        ready.run().map_err(|e| match e {
+            MaterializeError::Models(e) => e.into(),
+            MaterializeError::UncheckedProgram => LookupFailure::Changed,
+            _ => ModelProbeError::StartFailed.into(),
+        })
     }
 }
 fn failure(e: MaterializeError) -> CheckFailure {

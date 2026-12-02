@@ -534,7 +534,7 @@ impl SecretStore for NeverSecrets {
         self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         panic!("unexpected secret write")
     }
-    fn delete(&self, _: &SecretId) -> Result<(), SecretError> {
+    fn delete(&self, _: &SecretId) -> Result<SecretDeletion, SecretError> {
         self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         panic!("unexpected secret deletion")
     }

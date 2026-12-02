@@ -129,12 +129,24 @@ exec /bin/sh -c "$4"
                 .get_mut(&InstanceId::new(id).unwrap())
                 .unwrap()
         }
+        /// As after a status check of the fixture's program that read `version`.
         fn resolve(&self, id: &str, transport: Transport, version: &str) -> ResolvedLaunch {
+            let program = ProgramIdentity::of(&self.root.path().join("fixture-agent"));
+            self.resolve_checked(id, transport, version, program)
+        }
+        fn resolve_checked(
+            &self,
+            id: &str,
+            transport: Transport,
+            version: &str,
+            checked_program: Option<ProgramIdentity>,
+        ) -> ResolvedLaunch {
             let id = InstanceId::new(id).unwrap();
             let status = BTreeMap::from([(
                 id.clone(),
                 LaunchStatus {
                     cli_version: Some(version.into()),
+                    checked_program,
                     ..Default::default()
                 },
             )]);
@@ -1255,5 +1267,144 @@ exec /bin/sh -c "$4"
         std::os::unix::fs::symlink(&root, link).unwrap();
         assert_folder_blocked(&f, &first);
         assert_folder_blocked(&f, &second);
+    }
+
+    /// The version that admitted an extra account only counts for its own file. A later
+    /// lookup can find another one, through `PATH` or a link, or the file can be replaced.
+    #[test]
+    fn an_extra_account_only_starts_the_file_whose_version_was_checked() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let mut f = Fixture::new();
+        let id = SecretId::new("s_0123456789abcdef0123456789abcdef").unwrap();
+        let backend = &f.store.host().config().secret_backend;
+        let reference = SecretRef {
+            id: id.clone(),
+            backend: backend.kind(),
+            store: Some(backend.store_id()),
+        };
+        f.secrets.put(&id, &SecretValue::new("private")).unwrap();
+        f.edit(EXTRA)
+            .environment
+            .push(NamedValue::new("TOKEN", StoredValue::Secret { reference }));
+        let root = f.root.path();
+        let agent = root.join("fixture-agent");
+        let check = || {
+            let unchecked = f.resolve_checked(EXTRA, Transport::Terminal, "2.0.0", None);
+            let MaterializedLaunch::Status(probe) = f
+                .store
+                .materialize(&unchecked, LaunchAction::Version, &f.context)
+                .unwrap()
+            else {
+                panic!()
+            };
+            let result = probe.run().unwrap();
+            assert_eq!(result.cli_version.as_deref(), Some("2.0.0"));
+            assert_eq!(f.capture().len(), 1);
+            Some(result.checked_program.expect("an unchanged file"))
+        };
+        let admitted = [
+            (
+                Transport::Terminal,
+                LaunchAction::Terminal(TerminalTrust::AnswerAll, SIZE),
+            ),
+            (Transport::Terminal, LaunchAction::SignIn(None, SIZE)),
+            (Transport::AppSession, LaunchAction::Session),
+            (Transport::Terminal, LaunchAction::Models),
+        ];
+        let materialize = |checked: &Option<ProgramIdentity>| {
+            admitted.map(|(transport, action)| {
+                let resolved = f.resolve_checked(EXTRA, transport, "2.0.0", checked.clone());
+                f.store.materialize(&resolved, action, &f.context)
+            })
+        };
+        let allowed = |checked: &Option<ProgramIdentity>| {
+            for result in materialize(checked) {
+                assert!(result.is_ok(), "{:?}", result.err());
+            }
+        };
+        let refused = |checked: &Option<ProgramIdentity>| {
+            for result in materialize(checked) {
+                assert!(matches!(result, Err(MaterializeError::UncheckedProgram)));
+            }
+            assert!(f.capture().is_empty());
+        };
+        let lookups = || fs::read_to_string(root.join("shell-starts")).unwrap().len();
+
+        let checked = check();
+        allowed(&checked);
+        // Without a checked file, nothing is looked up or read.
+        let before = (lookups(), f.secrets.reads.load(SeqCst));
+        refused(&None);
+        assert_eq!((lookups(), f.secrets.reads.load(SeqCst)), before);
+
+        // `PATH` now leads to another file, even with the same version.
+        let other = root.join("other");
+        fs::create_dir(&other).unwrap();
+        fs::copy(&agent, other.join("fixture-agent")).unwrap();
+        let startup = root.join("startup");
+        let original = fs::read_to_string(&startup).unwrap();
+        let moved = original.replace(r#"PATH="$HOME""#, r#"PATH="$HOME/other""#);
+        assert_ne!(moved, original);
+        fs::write(&startup, moved).unwrap();
+        refused(&checked);
+        fs::write(&startup, &original).unwrap();
+        // The launcher is now a link to it.
+        fs::rename(&agent, root.join("previous")).unwrap();
+        std::os::unix::fs::symlink(other.join("fixture-agent"), &agent).unwrap();
+        refused(&checked);
+        fs::remove_file(&agent).unwrap();
+        fs::rename(root.join("previous"), &agent).unwrap();
+        allowed(&checked);
+        // The file itself was rebuilt, even after a lookup was prepared.
+        let resolved = f.resolve_checked(EXTRA, Transport::Terminal, "2.0.0", checked.clone());
+        let prepared = f
+            .store
+            .materialize(&resolved, LaunchAction::Models, &f.context)
+            .unwrap();
+        let script = fs::read_to_string(&agent).unwrap() + "# rebuilt\n";
+        fs::write(&agent, script).unwrap();
+        let MaterializedLaunch::Models(lookup) = prepared else {
+            panic!()
+        };
+        assert!(matches!(
+            lookup.run(),
+            Err(MaterializeError::UncheckedProgram)
+        ));
+        refused(&checked);
+        // A new check admits it again.
+        allowed(&check());
+    }
+
+    /// A status check reads the version first. If the file is replaced before its sign-in
+    /// command, that command doesn't run, and the version belongs to no file.
+    #[test]
+    fn an_extra_accounts_sign_in_check_only_runs_the_file_whose_version_it_read() {
+        let mut f = Fixture::new();
+        let resolved = f.resolve_checked(EXTRA, Transport::Terminal, "2.0.0", None);
+        let after = f.root.path().join("after");
+        // Like an update: a new file takes the old one's name.
+        fs::write(
+            &after,
+            r#"/bin/cp -p "$HOME/fixture-agent" "$HOME/next"
+echo '# rebuilt' >> "$HOME/next"
+/bin/mv "$HOME/next" "$HOME/fixture-agent"
+"#,
+        )
+        .unwrap();
+        f.context.env.set("AFTER_VERSION", &after);
+        let MaterializedLaunch::Status(probe) = f
+            .store
+            .materialize(&resolved, LaunchAction::Status, &f.context)
+            .unwrap()
+        else {
+            panic!()
+        };
+        let result = probe.run().unwrap();
+        assert_eq!(result.cli_version.as_deref(), Some("2.0.0"));
+        assert!(result.checked_program.is_none());
+        assert_eq!(result.report.result.signed_in, None);
+        let calls = f.capture();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].args, ["--version"]);
     }
 }

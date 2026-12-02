@@ -79,7 +79,8 @@ pub(super) struct Lookup {
     pub key: String,
     pub program: String,
     // Admission evidence belongs to this job even when a later status is inconclusive.
-    pub version: Option<String>,
+    // The version only counts for the file that it came from.
+    pub checked: Checked,
     pub intent: Intent,
 }
 #[derive(Default)]
@@ -258,7 +259,7 @@ impl State {
         id: &InstanceId,
         key: String,
         program: String,
-        version: Option<String>,
+        checked: Checked,
         mut intent: Intent,
     ) {
         let slot = self.slots.get_mut(id).unwrap();
@@ -274,13 +275,13 @@ impl State {
         if !intent.wants_lookup() {
             return;
         }
-        if version.is_some() {
+        if checked.version.is_some() {
             slot.owed_readable_key = Some(key.clone());
         }
         if let Some(lookup) = slot.models.as_mut() {
             if lookup.key == key {
-                if version.is_some() {
-                    lookup.version = version;
+                if checked.version.is_some() {
+                    lookup.checked = checked;
                 }
                 lookup.intent.merge(intent);
                 return;
@@ -295,7 +296,7 @@ impl State {
             serial,
             key,
             program,
-            version,
+            checked,
             intent,
         });
     }

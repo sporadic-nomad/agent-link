@@ -19,6 +19,8 @@ fn available() -> CheckEvidence {
         cli_version: Some("2.0.0".into()),
         blocked: None,
         program_key: Some("fixture-path".into()),
+        // Any file that stays the same during the test.
+        checked_program: ProgramIdentity::of(&std::env::current_exe().unwrap()),
         ..Default::default()
     }
 }
@@ -72,6 +74,11 @@ impl CheckRunner for Runner {
         assert!(
             !matches!(launch.account_decision(), Some(AccountDecision::Blocked(_))),
             "model action was given a blocked account"
+        );
+        // The version that admitted an extra account only counts for its own file.
+        assert!(
+            launch.account_decision().is_none() || launch.checked_program().is_some(),
+            "model action was given an extra account without its checked program"
         );
         self.0
             .send(Call::Models(

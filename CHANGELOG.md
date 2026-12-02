@@ -261,14 +261,22 @@ format. Versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   secret, which launches treat as missing. It creates
   a private folder for each new account, and keeps it even if the save fails. On Unix, it
   refuses an accounts folder that other users can change, or replace through its path.
-  `account_decision` decides which CLI versions allow extra accounts. Versioned secrets use
+  `account_decision` decides which CLI versions allow extra accounts. A version only
+  admits an extra account for the file that it came from: status checks report it as a
+  `ProgramIdentity` (`checked_program`), and a launch, sign-in or model lookup whose program
+  lookup finds another file, or has none, fails with `MaterializeError::UncheckedProgram`.
+  A status check also skips its sign-in command if the file changed after its version
+  command. Versioned secrets use
   macOS Keychain with the optional `keychain` feature or an explicitly configured
   private plaintext directory. The repository journal supports crash recovery, timed-out
   writes and cleanup of retired versions. Each reference records which Keychain service or
   plaintext folder has it (schema version 3), and only that store reads or deletes it.
   `claim_secret_cleanup` gets the exact store, so engines that share the settings but use
   different folders or services never drop each other's rows while the values stay behind.
-  References saved before version 3 belong to any store of their kind. A saturated worker still accepts removals, and
+  References saved before version 3 belong to any store of their kind, but their cleanup
+  only finishes after a store reports that it removed something (`SecretStore::delete`
+  returns `SecretDeletion`), so another store of that kind can't drop their rows while the
+  values stay. A saturated worker still accepts removals, and
   unsupported Keychain builds reject new credentials before reserving journal entries. **It can't be published until an `agent-link` release has the APIs it uses.**
   [Guide](docs/workspace-crates.md#agent-link-config-config)
 - `AgentProfile::default_config_dir` gives the config folder that the CLI uses if

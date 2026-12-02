@@ -22,7 +22,7 @@ use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 /// Working directory, lookup shell and environment before instance settings are applied.
 pub struct LaunchContext {
@@ -91,6 +91,12 @@ pub enum MaterializeError {
     /// Current version evidence blocks the requested action.
     #[error(transparent)]
     Account(#[from] AccountBlock),
+    /// An extra account's program isn't the file whose version allowed it: the lookup
+    /// found another one, the file changed, or the resolution has no
+    /// [`checked_program`](crate::LaunchStatus::checked_program). Check the version again,
+    /// and resolve with that check's version and program.
+    #[error("the program isn't the one whose version was checked")]
+    UncheckedProgram,
     /// The referenced secret could not be read from its selected store.
     #[error(transparent)]
     Secret(#[from] SecretError),
@@ -207,12 +213,55 @@ pub(crate) fn folder_problem(
     AccountFolder::new(resolved, &context.env).ok()??.problem()
 }
 
+/// The exact file that a program lookup led to, so that an extra account only starts the
+/// file whose version allowed it. A later lookup can find another file, because `PATH` or
+/// a link changed, and a file can be replaced where it is.
+///
+/// It's the real path, after links, with the file's size and modification time, and on
+/// Unix its device and inode. **A program that loads other files can still change without
+/// it**, and nothing stops the file from changing between a check and the start of the
+/// process. `Debug` hides the path.
+#[derive(Clone, PartialEq, Eq)]
+pub struct ProgramIdentity {
+    path: PathBuf,
+    len: u64,
+    modified: Option<SystemTime>,
+    #[cfg(unix)]
+    file: (u64, u64),
+}
+impl ProgramIdentity {
+    /// The file that `program` leads to now, or `None` if it can't be read. Take it just
+    /// before a version check and again after it, and only use it if both are the same.
+    pub fn of(program: &Path) -> Option<Self> {
+        let path = program.canonicalize().ok()?;
+        let about = path.metadata().ok()?;
+        Some(Self {
+            #[cfg(unix)]
+            file: {
+                use std::os::unix::fs::MetadataExt;
+                (about.dev(), about.ino())
+            },
+            path,
+            len: about.len(),
+            modified: about.modified().ok(),
+        })
+    }
+}
+impl fmt::Debug for ProgramIdentity {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("ProgramIdentity([redacted])")
+    }
+}
+
 /// Result of a checked probe. Its raw version output has already been discarded.
 pub struct StatusResult {
     /// Observations and readiness, with `version_output` cleared.
     pub report: ProbeReport,
     /// Number extracted from exactly one complete driver version line.
     pub cli_version: Option<String>,
+    /// The file that the version came from. `None` if it can't be read, or if it changed
+    /// during the check. Keep it with `cli_version`: an extra account needs both.
+    pub checked_program: Option<ProgramIdentity>,
     /// Version evidence that blocks further extra-account actions, including sign-in.
     pub blocked: Option<AccountBlock>,
 }
@@ -233,7 +282,8 @@ impl PreparedStatus {
             .expect("materialized checks have a resolved program")
     }
     /// Recheck the account before each subprocess. The version just observed decides
-    /// whether a login-status command may follow. Never expose raw startup text.
+    /// whether a login-status command may follow, and for an extra account, only while the
+    /// file is still the one that it came from. Never expose raw startup text.
     pub fn run(self) -> Result<StatusResult, MaterializeError> {
         self.run_while(&|| true)
     }
@@ -260,19 +310,30 @@ impl PreparedStatus {
             }
         };
         let mut folder_check = Ok(());
+        let before = ProgramIdentity::of(&self.program().program);
+        // An extra account's sign-in command only runs the file whose version was just read.
+        let same_file = || {
+            self.account.is_none()
+                || before.is_some() && ProgramIdentity::of(&self.program().program) == before
+        };
         let mut report =
             probe_profile_guarded(self.profile.as_ref(), &self.target, &self.options, |r| {
                 if let Some(account) = &self.account {
                     folder_check = account.check();
                 }
-                current() && folder_check.is_ok() && block(version(r).as_deref()).is_none()
+                current()
+                    && folder_check.is_ok()
+                    && same_file()
+                    && block(version(r).as_deref()).is_none()
             });
         folder_check?;
+        let after = ProgramIdentity::of(&self.program().program);
         let cli_version = version(&report);
         report.version_output = None;
         Ok(StatusResult {
             blocked: block(cli_version.as_deref()),
             report,
+            checked_program: before.filter(|before| after.as_ref() == Some(before)),
             cli_version,
         })
     }
@@ -284,6 +345,8 @@ pub struct PreparedModels {
     target: ProbeTarget,
     options: ModelProbeOptions,
     account: Option<AccountFolder>,
+    /// For an extra account, the file whose version admitted it.
+    checked: Option<ProgramIdentity>,
 }
 impl PreparedModels {
     pub(crate) fn set_timeout(&mut self, timeout: Duration) {
@@ -295,10 +358,16 @@ impl PreparedModels {
             .as_ref()
             .expect("materialized checks have a resolved program")
     }
-    /// Run the driver's bounded model lookup. Check the folder again before starting it.
+    /// Run the driver's bounded model lookup. Check the folder again before starting it,
+    /// and for an extra account, that the file is still the one whose version was checked.
     pub fn run(self) -> Result<ModelList, MaterializeError> {
         if let Some(account) = &self.account {
             account.check()?;
+        }
+        if let Some(checked) = &self.checked {
+            if ProgramIdentity::of(&self.program().program).as_ref() != Some(checked) {
+                return Err(MaterializeError::UncheckedProgram);
+            }
         }
         probe_models(self.profile.as_ref(), &self.target, &self.options)
             .map_err(MaterializeError::Models)
@@ -337,11 +406,20 @@ impl SettingsStore {
         } else {
             AccountFolder::new(resolved, &context.env)?
         };
+        // A status check reads the version of the file that it runs, before its sign-in
+        // command. Every other admitted action runs a file that an earlier check read.
+        let checked = account.as_ref().and(match action {
+            LaunchAction::FindProgram | LaunchAction::Version | LaunchAction::Status => None,
+            _ => Some(resolved.checked_program.as_ref()),
+        });
         if let Some(account) = &account {
             account.check()?;
             if !matches!(action, LaunchAction::Version) {
                 admit(resolved.account_decision())?;
             }
+        }
+        if checked.is_some_and(|checked| checked.is_none()) {
+            return Err(MaterializeError::UncheckedProgram);
         }
         let profile = resolved.profile();
         let command = CommandPlan::new(resolved, action, &context.cwd)?;
@@ -376,6 +454,11 @@ impl SettingsStore {
         }
         if let Some(account) = &account {
             account.check()?;
+        }
+        if let Some(checked) = checked {
+            if checked != ProgramIdentity::of(&found.program).as_ref() {
+                return Err(MaterializeError::UncheckedProgram);
+            }
         }
         let program = || {
             found
@@ -466,6 +549,7 @@ impl SettingsStore {
                     target: ProbeTarget::new(Ok(found), env).without_inherited(without_inherited),
                     options,
                     account,
+                    checked: checked.flatten().cloned(),
                 })
             }
         })

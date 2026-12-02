@@ -85,7 +85,10 @@ pub trait SettingsRepository: Send + Sync {
     /// folder or service of the same kind, where the entry would only seem to be deleted.
     /// Transition them to deleting before returning.
     /// A claim guard provides exclusive ownership across engines, independent of any DB
-    /// transaction. Dropping it or a crash leaves unfinished deleting rows retryable.
+    /// transaction. Dropping it or a crash leaves unfinished deleting rows retryable. **A row
+    /// without a store stays until a store reports that it
+    /// [removed](crate::SecretDeletion::Removed) the entry**, so another engine's sweep can
+    /// claim it again.
     fn claim_secret_cleanup(
         &self,
         _revision: u64,

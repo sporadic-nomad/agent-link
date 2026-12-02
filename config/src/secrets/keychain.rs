@@ -33,9 +33,10 @@ fn write(entry: &Entry, value: &SecretValue) -> Result<(), SecretError> {
         .set_password(value.expose())
         .map_err(|_| SecretError::Unavailable)
 }
-fn delete(entry: &Entry) -> Result<(), SecretError> {
+fn delete(entry: &Entry) -> Result<SecretDeletion, SecretError> {
     match entry.delete_credential() {
-        Ok(()) | Err(Error::NoEntry) => Ok(()),
+        Ok(()) => Ok(SecretDeletion::Removed),
+        Err(Error::NoEntry) => Ok(SecretDeletion::Absent),
         Err(_) => Err(SecretError::Unavailable),
     }
 }
@@ -46,7 +47,7 @@ impl SecretStore for Keychain {
     fn get(&self, id: &SecretId) -> Result<SecretValue, SecretError> {
         read(&self.entry(id)?)
     }
-    fn delete(&self, id: &SecretId) -> Result<(), SecretError> {
+    fn delete(&self, id: &SecretId) -> Result<SecretDeletion, SecretError> {
         delete(&self.entry(id)?)
     }
 }
@@ -80,8 +81,8 @@ mod tests {
         fail();
         assert_eq!(delete(&entry).unwrap_err(), SecretError::Unavailable);
         assert_eq!(read(&entry).unwrap().expose(), "private");
-        delete(&entry).unwrap();
-        delete(&entry).unwrap();
+        assert_eq!(delete(&entry).unwrap(), SecretDeletion::Removed);
+        assert_eq!(delete(&entry).unwrap(), SecretDeletion::Absent);
         assert_eq!(read(&entry).unwrap_err(), SecretError::Missing);
     }
 }

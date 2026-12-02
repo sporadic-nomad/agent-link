@@ -44,10 +44,28 @@ pub struct CheckEvidence {
     pub method: SignInMethod,
     /// Only the shared parser's version number.
     pub cli_version: Option<String>,
+    /// The file that `cli_version` came from, if it stayed the same during the check. Pass
+    /// both in [`LaunchStatus`]: an extra account only launches this file.
+    pub checked_program: Option<ProgramIdentity>,
     /// Current separation evidence, including unreadable versions.
     pub blocked: Option<AccountBlock>,
     /// Opaque digest of the canonical executable and stable launch context.
     pub program_key: Option<String>,
+}
+
+/// A version and the file that it came from, from one check. They're only used together.
+#[derive(Clone, Default)]
+struct Checked {
+    version: Option<String>,
+    program: Option<ProgramIdentity>,
+}
+impl Checked {
+    fn of(evidence: &CheckEvidence) -> Self {
+        Self {
+            version: evidence.cli_version.clone(),
+            program: evidence.checked_program.clone(),
+        }
+    }
 }
 
 impl std::fmt::Debug for CheckEvidence {
