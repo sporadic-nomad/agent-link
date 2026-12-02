@@ -389,6 +389,65 @@ exec /bin/sh -c "$line"
     assert_eq!(p.calls(), ["--version", "models", "--version"]);
 }
 
+/// Engines with the same program, home and settings can still give it other providers'
+/// credentials, and then it can list other models. Each one only uses its own list.
+#[test]
+fn engines_with_other_inherited_credentials_never_share_a_model_list() {
+    let mut p = Programs::new();
+    p.program(
+        "opencode",
+        r#"#!/bin/sh
+echo "$1" >> "$CALLS"
+case $1 in
+--version) echo 'opencode v2.4.2';;
+models) echo "fixture/${OPENAI_API_KEY:-none}-${ANTHROPIC_API_KEY:-none}";;
+esac
+"#,
+    );
+    p.save(1);
+    let path = p.root.path().to_owned();
+    let which = id("opencode");
+    let check = |variables: &[(&str, &str)]| {
+        let mut ctx = LaunchContext::new(&path);
+        ctx.shell = Some("/bin/sh".into());
+        ctx.env.inherit = false;
+        ctx.env
+            .set("HOME", &path)
+            .set("PATH", "/usr/bin:/bin")
+            .set("CALLS", path.join("calls"));
+        for (name, value) in variables {
+            ctx.env.set(name, value);
+        }
+        let c = StatusCoordinator::new(p.store.clone(), ctx, Instant::now, |_| {}).unwrap();
+        c.start().unwrap();
+        c.wait_idle(WAIT).unwrap();
+        let row = p.repo.load_model_cache(&which).unwrap().unwrap();
+        row.result.unwrap().models[0].id.clone()
+    };
+    assert_eq!(check(&[("OPENAI_API_KEY", "one")]), "fixture/one-none");
+    // The same values, or other variables, use the same list.
+    let same = [("OPENAI_API_KEY", "one"), ("TERM_SESSION_ID", "other")];
+    assert_eq!(check(&same), "fixture/one-none");
+    assert_eq!(check(&[("ANTHROPIC_API_KEY", "two")]), "fixture/none-two");
+    assert_eq!(check(&[("OPENAI_API_KEY", "three")]), "fixture/three-none");
+    // A routing variable chooses where requests go.
+    let routed = [("OPENAI_API_KEY", "three"), ("AWS_REGION", "elsewhere")];
+    assert_eq!(check(&routed), "fixture/three-none");
+    // Only the second engine reuses a list.
+    let expected = [
+        "--version",
+        "models",
+        "--version",
+        "--version",
+        "models",
+        "--version",
+        "models",
+        "--version",
+        "models",
+    ];
+    assert_eq!(p.calls(), expected);
+}
+
 #[test]
 fn queued_extra_account_lookup_keeps_its_admitting_version_after_discovery_fails() {
     let mut p = Programs::new();

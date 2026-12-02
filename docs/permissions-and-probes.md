@@ -630,7 +630,8 @@ organisation or any other login output:
   `ProbeResult::signed_in` for that.
 - The login check must exit with code 0, and its whole output must be read. A cut-off line
   or JSON object doesn't count, and neither does output over the limit or that isn't UTF-8.
-- JSON fields must be at the top level of the last object in stdout, and appear only once.
+- The last object in stdout must be valid JSON as a whole, or none of its fields count.
+  JSON fields must be at its top level, and appear only once.
   If any name there has an escape, such as `\u004d`, the object doesn't count, because it
   could repeat a field. Text before the object is ignored, because startup files can print.
   An error line counts only if it matches exactly.

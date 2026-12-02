@@ -436,14 +436,11 @@
           "status": "ready",
           "program": "claude",
           "args": [
-            "--print",
-            "--input-format",
-            "stream-json",
             "--output-format",
             "stream-json",
+            "--input-format",
+            "stream-json",
             "--verbose",
-            "--include-partial-messages",
-            "--replay-user-messages",
             "--permission-mode",
             "bypassPermissions",
             "--model",
@@ -454,6 +451,7 @@
             "300000"
           ],
           "env_keys": [
+            "CLAUDE_CODE_SDK_READS_SESSION_STATE",
             "EXAMPLE_REGION",
             "EXAMPLE_TOKEN"
           ],

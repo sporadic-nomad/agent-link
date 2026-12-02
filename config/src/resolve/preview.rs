@@ -1,6 +1,6 @@
 //! Display-only output. Operator arguments never enter a command used to build a preview.
 use super::*;
-use agent_link::agent::{Permissions, RpcLaunch, RpcLaunchOptions, ShellKind, TrustPolicy};
+use agent_link::agent::{Permissions, RpcLaunchOptions, ShellKind, TrustPolicy};
 use std::path::Path;
 
 /// A model or effort chip. Send its removal mutation with the current settings revision.
@@ -64,7 +64,7 @@ pub(super) fn preview(
             if !launch.extra_args.is_empty() || !launch.field_args.is_empty() {
                 options.extra_args.extend_from_slice(&launch.field_args);
                 options.extra_args.extend_from_slice(&launch.extra_args);
-                RpcLaunch::for_profile(profile, &options).map_err(|error| match error {
+                super::rpc_launch(profile, &options).map_err(|error| match error {
                     agent_link::Error::ManagedArgument(name) => {
                         ArgumentProblem::Reserved(name.into()).into()
                     }
@@ -72,8 +72,9 @@ pub(super) fn preview(
                 })?;
                 options.extra_args.clear();
             }
-            let rpc = RpcLaunch::for_profile(profile, &options)
-                .map_err(|_| ResolveError::ProfileChoice)?;
+            // The same builder as the launch, so the preview shows the command that runs.
+            let rpc =
+                super::rpc_launch(profile, &options).map_err(|_| ResolveError::ProfileChoice)?;
             (rpc.args, rpc.env, rpc.env_defaults)
         }
         Transport::Terminal => {

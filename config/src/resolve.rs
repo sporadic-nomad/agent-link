@@ -4,7 +4,7 @@ mod keys;
 mod layers;
 mod preview;
 
-use agent_link::agent::AgentProfile;
+use agent_link::agent::{AgentProfile, RpcLaunch, RpcLaunchOptions};
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -15,8 +15,23 @@ use crate::{
     DriverSetting, FieldTarget, Host, InstanceId, McpServerId, ModelChoice, RoleId, StoredValue,
     Transport, TransportSupport,
 };
+pub(crate) use layers::is_launchable_model;
 pub use layers::{LaunchOverrides, LaunchPatch, LaunchTarget};
 pub use preview::{ArgvChip, ChipRemoval, LaunchPreview};
+
+/// The command of an app session. Claude's sessions use the persistent adapter, not the
+/// profile's own RPC launch. **Driver support, previews and launches must all use this**, so
+/// that a preview shows the command that runs.
+pub(crate) fn rpc_launch(
+    profile: &dyn AgentProfile,
+    options: &RpcLaunchOptions,
+) -> agent_link::Result<RpcLaunch> {
+    if profile.id() == "claude" {
+        agent_link::claude::launch_with_options(options, false)
+    } else {
+        RpcLaunch::for_profile(profile, options)
+    }
+}
 
 /// Facts already known about one instance's configured program. An absent model entry
 /// means unknown effort support. An empty entry means known to support none.

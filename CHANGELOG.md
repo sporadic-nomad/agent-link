@@ -48,7 +48,9 @@ format. Versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   settings changes and sign-in exits. Manual and sign-in requests survive replacement
   and temporary status failures. Their lookups can update a competing cache row.
   A conflict with an unchanged row reports a cache error. Host working directory changes,
-  shell PATH churn and inconclusive version checks preserve matching cached models. Targeted probes expose `ProbeObservation::start_failed`
+  shell PATH churn and inconclusive version checks preserve matching cached models. Engines
+  whose inherited provider credentials, routing or login variables differ never share a
+  model list. The cache keeps only a digest of those values. Targeted probes expose `ProbeObservation::start_failed`
   for a confirmed start failure. [Coordinator integration](docs/workspace-crates.md#status-and-model-checks)
 
 - Profiles expose `managed_launch_env` and `excluded_model_env` for inherited launch settings.
@@ -66,7 +68,8 @@ format. Versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   conversation bindings without accessing a CLI or a secret store. Extra-argument edits
   and launches share quoting and conflict checks. `resolve_pinned` replays the original
   selections on follow-up turns. Registered profiles can report a
-  displayable conflict using `Error::ManagedArgument`.
+  displayable conflict using `Error::ManagedArgument`. An app session's preview comes from
+  the same builder as its launch, so Claude's shows the persistent stream-json command.
   [Launch resolution](docs/workspace-crates.md#launch-resolution)
 
 - Built-in Google Antigravity CLI profile (`antigravity`, launcher `agy`). Use
@@ -206,7 +209,8 @@ format. Versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   `SignInMethod` has only the types that a recorded check has confirmed: Claude with
   claude.ai, and Codex with ChatGPT. Everything else is `Unknown`, which never means signed
   out. Profiles list exact output in the new `AgentProfile::sign_in_markers`
-  (`SignInMarker`), which is empty by default, and never see login output. **No email
+  (`SignInMarker`), which is empty by default, and never see login output. A JSON marker
+  counts only if the whole object is valid JSON. **No email
   address, plan, organisation or other login output is kept.**
   [Types and rules](docs/permissions-and-probes.md#sign-in-types-signinmethod)
 - `ProbeOptions::version_only` runs only `--version`, for an account that mustn't be used.
@@ -252,7 +256,9 @@ format. Versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   and form fields. `Host` checks the host's roles, accounts folder and secret store.
   `SettingsStore` loads the settings from the host's `SettingsRepository`, creates or
   upgrades them, and locks ones that are damaged or from a newer release. Its `mutate`
-  makes one change from JSON, and saves it only if the revision hasn't changed. It creates
+  makes one change from JSON, and saves it only if the revision hasn't changed. It refuses
+  a model name that launches can't pass (`ChangeProblem::UnsupportedModel`) and an empty
+  secret, which launches treat as missing. It creates
   a private folder for each new account, and keeps it even if the save fails. On Unix, it
   refuses an accounts folder that other users can change, or replace through its path.
   `account_decision` decides which CLI versions allow extra accounts. Versioned secrets use

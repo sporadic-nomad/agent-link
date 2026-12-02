@@ -504,6 +504,45 @@ fn a_model_needs_a_launch_that_can_use_it() {
     assert_eq!(engine.instance("opencode"), new_instance("opencode"));
 }
 
+/// Launches refuse these names, so saving one would stop every launch and check of the
+/// instance. The saved choice stays as it was.
+#[test]
+fn a_model_must_be_a_name_that_launches_can_use() {
+    let engine = Engine::with(|saved| {
+        saved["instances"]["robot"]["model_choice"] = choice("saved", "deep");
+    });
+    let unsupported = |field| rejected("robot", field, ChangeProblem::UnsupportedModel);
+    for model in [
+        "-draft",
+        " -draft ",
+        "--model=x",
+        "-",
+        "model\u{7}",
+        "a\u{1b}[0m",
+    ] {
+        for effort in [Value::Null, json!("deep")] {
+            let error = engine.refuse(choose("robot", model, effort));
+            assert_eq!(error, unsupported("model_choice"), "{model:?}");
+        }
+        let add = json!({ "type": "add_custom_model", "instance_id": "robot", "model": model });
+        assert_eq!(
+            engine.refuse(add),
+            unsupported("custom_models"),
+            "{model:?}"
+        );
+    }
+    assert_eq!(
+        engine.instance("robot")["model_choice"],
+        choice("saved", "deep")
+    );
+    // Only a name that starts with `-` looks like an option.
+    for model in ["a-b", "vendor/-x", "model -fast"] {
+        engine.change(choose("robot", model, Value::Null));
+        let add = json!({ "type": "add_custom_model", "instance_id": "robot", "model": model });
+        engine.change(add);
+    }
+}
+
 #[test]
 fn custom_models_can_be_added_and_removed_without_changing_the_model() {
     let engine = Engine::new();

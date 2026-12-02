@@ -14,8 +14,8 @@ use super::{
 };
 use crate::accounts::{self, AccountDecision, FolderProblem};
 use crate::check::{
-    InvalidSettings, SettingsPlace, SettingsProblem, check_json, check_text_json, check_value,
-    is_variable, variable_key,
+    InvalidSettings, SettingsPlace, SettingsProblem, check_json, check_text, check_text_json,
+    check_value, is_variable, variable_key,
 };
 use crate::driver::DriverDescriptor;
 use crate::driver_check::DriverProblem;
@@ -146,7 +146,9 @@ impl<'a> Change<'a> {
             } => {
                 let (driver, instance) = self.instance(&id)?;
                 check_model_choice(driver, &id, "custom_models")?;
-                instance.custom_models.push(trim(model));
+                let model = trim(model);
+                check_model_name(&id, "custom_models", &model)?;
+                instance.custom_models.push(model);
             }
             M::RemoveCustomModel {
                 instance_id: id,
@@ -392,6 +394,7 @@ impl<'a> Change<'a> {
             if !effort.as_ref().is_none_or(is_supported) {
                 return Err(rejected(id, field, ChangeProblem::UnsupportedEffort));
             }
+            check_model_name(id, field, model)?;
         }
         instance.model_choice = choice;
         Ok(())
@@ -435,7 +438,8 @@ impl<'a> Change<'a> {
 
         let check =
             |value: &Value| check_text_json(value).map_err(|problem| invalid(id, field, problem));
-        let (value, write) = new_value(old, value, secret, store, check)?;
+        let blank = || invalid(id, field, SettingsProblem::Blank);
+        let (value, write) = new_value(old, value, secret, store, check, blank)?;
         let value = value.ok_or_else(|| rejected(id, field, ChangeProblem::SecretNeedsValue))?;
         let entry = NamedValue::new(name, value);
         match found {
@@ -467,7 +471,8 @@ impl<'a> Change<'a> {
             }
             Ok(())
         };
-        let (value, write) = new_value(old, value, field.secret, store, check)?;
+        let blank = || invalid(id, name, SettingsProblem::Blank);
+        let (value, write) = new_value(old, value, field.secret, store, check, blank)?;
         let value = value.ok_or_else(|| rejected(id, name, ChangeProblem::SecretNeedsValue))?;
         instance.driver_fields.insert(key.clone(), value);
         let checked = instance.check_field(&key, drivers);
@@ -490,12 +495,14 @@ pub(super) struct SecretWrite {
 }
 
 /// Prepare the reference in memory so the whole document can be checked before I/O.
+/// `blank` is the error for an empty secret.
 fn new_value(
     old: Option<StoredValue>,
     change: ValueChange,
     secret: bool,
     store: &SecretBackendConfig,
     check: impl Fn(&Value) -> Result,
+    blank: impl FnOnce() -> MutationError,
 ) -> Result<(Option<StoredValue>, Option<SecretWrite>)> {
     let value = match (change, old) {
         (ValueChange::Set { value }, _)
@@ -509,6 +516,11 @@ fn new_value(
     let Value::String(text) = value else {
         return Err(MutationError::InvalidRequest);
     };
+    // A launch can't tell an empty secret from a missing one, so it would never work.
+    // Before a new ID, so that the old secret is kept.
+    if text.is_empty() {
+        return Err(blank());
+    }
     let reference = crate::secrets::new_reference(store)?;
     let stored = StoredValue::Secret {
         reference: reference.clone(),
@@ -528,5 +540,16 @@ fn check_model_choice(driver: &DriverDescriptor, id: &InstanceId, field: &'stati
         Ok(())
     } else {
         Err(rejected(id, field, ChangeProblem::NoModelChoice))
+    }
+}
+
+/// A saved model must be one that launches can pass. Otherwise, choosing it would stop every
+/// launch and check of its instance. The document's own rules come first.
+fn check_model_name(id: &InstanceId, field: &'static str, model: &str) -> Result {
+    check_text(model).map_err(|problem| invalid(id, field, problem))?;
+    if crate::resolve::is_launchable_model(model) {
+        Ok(())
+    } else {
+        Err(rejected(id, field, ChangeProblem::UnsupportedModel))
     }
 }

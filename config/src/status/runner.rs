@@ -1,6 +1,7 @@
 //! Materialize each action at the worker boundary. Only fixed diagnostics and path
 //! digests leave this module. T-018 owns version parsing and folder checks.
 use super::*;
+use agent_link::env::same_key;
 use agent_link::probe::RuntimeReadiness;
 use agent_link::program::ProgramError;
 use sha2::{Digest, Sha256};
@@ -49,7 +50,9 @@ pub(super) struct ProductionRunner {
 
 impl ProductionRunner {
     /// Identify the selected executable across shell sessions. Launch settings already
-    /// encode configured environment and secret references without expanding them.
+    /// encode configured environment and secret references without expanding them. The
+    /// engine's own credentials and routing choose providers, and so the models, so their
+    /// inherited values are in it too. Only this digest is saved.
     fn program_key(
         &self,
         launch: &ResolvedLaunch,
@@ -61,7 +64,8 @@ impl ProductionRunner {
             hash.update((bytes.len() as u64).to_be_bytes());
             hash.update(bytes);
         };
-        add(OsStr::new("probe-program-v2"));
+        // v3 adds inherited provider values. Rows from v2 never had them.
+        add(OsStr::new("probe-program-v3"));
         let profile = launch.profile();
         let driver_inputs = crate::reconcile::digest((
             launch.launch_key(),
@@ -97,6 +101,28 @@ impl ProductionRunner {
         {
             if let Some(value) = self.context.env.child_var(OsStr::new(name)) {
                 add(OsStr::new(name));
+                add(&value);
+            }
+        }
+        // The same names that `launch_env` lets a child inherit. A configured value always
+        // replaces the inherited one, and the launch key already has it.
+        let credentials = profile
+            .api_key_env()
+            .iter()
+            .chain(profile.routing_env())
+            .filter(|_| launch.inherit_credentials());
+        let logins = profile
+            .login_storage_env()
+            .iter()
+            .filter(|_| launch.account_decision().is_none());
+        for &name in credentials.chain(logins) {
+            let name = OsStr::new(name);
+            let mut configured = launch.environment().keys();
+            if configured.any(|key| same_key(key.as_ref(), name)) {
+                continue;
+            }
+            if let Some(value) = self.context.env.child_var(name) {
+                add(name);
                 add(&value);
             }
         }

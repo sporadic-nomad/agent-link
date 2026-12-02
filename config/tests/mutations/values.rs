@@ -334,6 +334,53 @@ fn a_kept_secret_stays_the_same_and_never_becomes_plain() {
     assert_eq!(engine.instance("robot")["environment"], expected);
 }
 
+/// A launch can't tell an empty secret from a missing one, so saving one would retire a
+/// working value and stop every launch. It's refused before anything is written.
+#[test]
+fn an_empty_secret_is_refused_and_the_old_one_is_kept() {
+    let mut engine = Engine::with(|saved| {
+        let robot = &mut saved["instances"]["robot"];
+        robot["environment"] = json!([
+            entry("SECRET", secret("secret-1")),
+            entry("EMPTY", plain("")),
+        ]);
+        robot["driver_fields"] = json!({ "token": secret("secret-2") });
+    });
+    let backend = Arc::new(common::secret_store::MemorySecrets::default());
+    let clock = Arc::new(SystemSecretClock);
+    engine.store = engine
+        .store
+        .clone()
+        .with_secret_store(backend.clone(), clock);
+    for id in ["secret-1", "secret-2"] {
+        let r: SecretRef = serde_json::from_value(secret(id)["reference"].clone()).unwrap();
+        backend.values.lock().unwrap().insert(r.id, PRIVATE.into());
+    }
+    let before = backend.values.lock().unwrap().clone();
+    let saved = engine.instance("robot");
+    let blank = invalid("robot", "environment", SettingsProblem::Blank);
+    for (mutation, expected) in [
+        (env("robot", "SECRET", true, to("")), blank.clone()),
+        (rename_env("SECRET", "OTHER", true, to("")), blank.clone()),
+        (env("robot", "NEW", true, to("")), blank.clone()),
+        (env("robot", "EMPTY", true, to("")), blank.clone()),
+        // An empty plain value can't move to the store either.
+        (env("robot", "EMPTY", true, keep()), blank),
+        // A password field's own rule refuses it first.
+        (
+            field("robot", "token", to("")),
+            rejected("robot", "driver_fields", DriverProblem::NotAccepted),
+        ),
+    ] {
+        assert_eq!(engine.refuse(mutation.clone()), expected, "{mutation}");
+        assert_eq!(*backend.values.lock().unwrap(), before, "{mutation}");
+    }
+    assert_eq!(engine.instance("robot"), saved);
+    // An empty plain value is still allowed, and so is a secret with a value.
+    engine.change(env("robot", "EMPTY", false, to("")));
+    engine.change(env("robot", "SECRET", true, to("new")));
+}
+
 #[test]
 fn a_secret_that_is_still_used_elsewhere_is_not_removed() {
     // One is used by an MCP server, one by an unknown driver, and one by another instance.

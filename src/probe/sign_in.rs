@@ -1,7 +1,8 @@
 //! Finds the fixed sign-in type in a login check's output. **Anything that isn't an exact
 //! match is unknown**, and nothing from the output is returned.
 //!
-//! `probe` has no JSON dependency, so this reads only an object's top-level fields.
+//! `probe` has no JSON dependency, so this checks that a whole object is valid JSON, and
+//! then reads only its top-level fields.
 
 use super::run::Output;
 use crate::agent::{SignInMarker, SignInMethod};
@@ -67,8 +68,9 @@ fn last_object(text: &str) -> Option<(&str, Vec<(&str, &str)>)> {
     None
 }
 
-/// Reads an object that only whitespace follows. Its own names can't have escapes, because
-/// one could be an expected name written in another way. None of the expected ones do.
+/// Reads an object that only whitespace follows. **All of it must be valid JSON**, or its
+/// fields can't be trusted. Its own names can't have escapes, because one could be an
+/// expected name written in another way. None of the expected ones do.
 fn object(text: &str) -> Option<Vec<(&str, &str)>> {
     let mut rest = skip_space(text.strip_prefix('{')?);
     let mut fields = Vec::new();
@@ -96,15 +98,24 @@ fn skip_space(text: &str) -> &str {
     text.trim_start_matches([' ', '\t', '\n', '\r'])
 }
 
-/// Where the string that `text` starts with ends, after its closing quote.
+/// Where the string that `text` starts with ends, after its closing quote. Only JSON's own
+/// escapes are allowed.
 fn string_end(text: &str) -> Option<usize> {
     let mut chars = text.strip_prefix('"')?.char_indices();
     while let Some((i, c)) = chars.next() {
         match c {
             '"' => return Some(i + 2),
-            '\\' => {
-                chars.next()?;
-            }
+            '\\' => match chars.next()?.1 {
+                '"' | '\\' | '/' | 'b' | 'f' | 'n' | 'r' | 't' => {}
+                'u' => {
+                    for _ in 0..4 {
+                        if !chars.next()?.1.is_ascii_hexdigit() {
+                            return None;
+                        }
+                    }
+                }
+                _ => return None,
+            },
             c if c.is_control() => return None,
             _ => {}
         }
@@ -112,41 +123,103 @@ fn string_end(text: &str) -> Option<usize> {
     None
 }
 
-/// Where the value that `text` starts with ends. Inside arrays and objects, this only
-/// matches brackets and skips strings. It doesn't recurse, so nesting can't overflow the
-/// stack.
+/// Where the JSON value that `text` starts with ends. The whole value must be valid,
+/// including everything in its arrays and objects. It doesn't recurse, so nesting can't
+/// overflow the stack.
 fn value_end(text: &str) -> Option<usize> {
-    if text.starts_with('"') {
-        return string_end(text);
-    }
-    if !text.starts_with(['{', '[']) {
-        let is_plain = |c: char| c.is_ascii_alphanumeric() || "+-.".contains(c);
-        let end = text.find(|c| !is_plain(c)).unwrap_or(text.len());
-        return (end > 0).then_some(end);
-    }
+    let at = |rest: &str| text.len() - rest.len();
+    // The closing bracket of each array and object that's open.
     let mut open = Vec::new();
     let mut i = 0;
-    while let Some(c) = text[i..].chars().next() {
-        match c {
-            '"' => {
-                i += string_end(&text[i..])?;
-                continue;
-            }
-            '{' => open.push('}'),
-            '[' => open.push(']'),
-            '}' | ']' => {
-                if open.pop() != Some(c) {
-                    return None;
+    loop {
+        // A value starts at `i`.
+        let rest = &text[i..];
+        match rest.as_bytes().first()? {
+            b'"' => i += string_end(rest)?,
+            &start @ (b'{' | b'[') => {
+                let close = if start == b'{' { b'}' } else { b']' };
+                let inside = skip_space(&rest[1..]);
+                if inside.as_bytes().first() == Some(&close) {
+                    i = at(inside) + 1;
+                } else {
+                    open.push(close);
+                    i = if close == b'}' {
+                        member_value(text, at(inside))?
+                    } else {
+                        at(inside)
+                    };
+                    continue;
                 }
-                if open.is_empty() {
-                    return Some(i + 1);
-                }
             }
-            _ => {}
+            _ => i += scalar_end(rest)?,
         }
-        i += c.len_utf8();
+        // After a value, close arrays and objects until another item follows.
+        loop {
+            let Some(&close) = open.last() else {
+                return Some(i);
+            };
+            let rest = skip_space(&text[i..]);
+            match rest.as_bytes().first()? {
+                b',' => {
+                    let next = at(skip_space(&rest[1..]));
+                    i = if close == b'}' {
+                        member_value(text, next)?
+                    } else {
+                        next
+                    };
+                    break;
+                }
+                &c if c == close => {
+                    open.pop();
+                    i = at(rest) + 1;
+                }
+                _ => return None,
+            }
+        }
     }
-    None
+}
+
+/// Reads an object member's name and colon at `i`, and returns where its value starts.
+fn member_value(text: &str, i: usize) -> Option<usize> {
+    let rest = &text[i..];
+    let after = skip_space(&rest[string_end(rest)?..]);
+    let value = skip_space(after.strip_prefix(':')?);
+    Some(text.len() - value.len())
+}
+
+/// Where the `true`, `false`, `null` or number that `text` starts with ends.
+fn scalar_end(text: &str) -> Option<usize> {
+    if let Some(word) = ["true", "false", "null"]
+        .iter()
+        .find(|w| text.starts_with(*w))
+    {
+        return Some(word.len());
+    }
+    let bytes = text.as_bytes();
+    let digits = |from: usize| {
+        from + bytes[from..]
+            .iter()
+            .take_while(|b| b.is_ascii_digit())
+            .count()
+    };
+    let some_digits = |from: usize| Some(digits(from)).filter(|&end| end > from);
+    let mut i = usize::from(bytes.first() == Some(&b'-'));
+    i = match bytes.get(i)? {
+        b'0' => i + 1,
+        b'1'..=b'9' => digits(i),
+        _ => return None,
+    };
+    if bytes.get(i) == Some(&b'.') {
+        i = some_digits(i + 1)?;
+    }
+    if matches!(bytes.get(i), Some(b'e' | b'E')) {
+        i += 1;
+        if matches!(bytes.get(i), Some(b'+' | b'-')) {
+            i += 1;
+        }
+        i = some_digits(i)?;
+    }
+    Some(i)
 }
 
 #[cfg(test)]
@@ -227,15 +300,101 @@ mod tests {
         assert!(!shows(&FIELDS, &stderr, None));
     }
 
+    /// A command that succeeds can still print something broken. Then its fields could
+    /// mean anything, so even the expected ones don't count.
+    #[test]
+    fn every_other_value_must_be_valid_json_too() {
+        let with = |value: &str| {
+            let text = format!(r#"{{"loggedIn":true,"other":{value},"authMethod":"claude.ai"}}"#);
+            shows(&FIELDS, &output(&text, ""), None)
+        };
+        for value in [
+            "true",
+            "false",
+            "null",
+            "0",
+            "-0",
+            "12",
+            "-1.5",
+            "0.25e10",
+            "1E+2",
+            "-3e-0",
+            r#""""#,
+            r#""\"\\\/\b\f\n\r\té😀""#,
+            "[]",
+            "{}",
+            "[ ]",
+            "{ }",
+            r#"[1, "a", true, null, [], {}, {"x": [false]}]"#,
+            "{\n \"x\" : { \"y\" : [ 1 , 2 ] } ,\r\n\t\"z\":null }",
+            r#"{"xA":1,"x\"y":"}","":[]}"#,
+        ] {
+            assert!(with(value), "{value}");
+        }
+        for value in [
+            "broken",
+            "True",
+            "nul",
+            "nullx",
+            "truefalse",
+            "NaN",
+            "Infinity",
+            "-Infinity",
+            "undefined",
+            "+1",
+            "-",
+            "01",
+            "-01",
+            "1.",
+            ".5",
+            "1.e3",
+            "1e",
+            "1e+",
+            "0x10",
+            "1_000",
+            "1..2",
+            r#"'a'"#,
+            r#""\q""#,
+            r#""\u12""#,
+            r#""\u12G4""#,
+            r#""\x41""#,
+            "\"a\tb\"",
+            "[broken]",
+            "[1 2]",
+            "[1,]",
+            "[,1]",
+            "[,]",
+            "{1:2}",
+            "{x:1}",
+            r#"{"x"}"#,
+            r#"{"x":}"#,
+            r#"{"x" 1}"#,
+            r#"{"x":1,}"#,
+            r#"{"x":1 "y":2}"#,
+            r#"{"x":[}"#,
+            r#"{"x":{]}"#,
+            r#"[{"x":nope}]"#,
+            r#"{"x":{"y":{"z":tru}}}"#,
+            r#"[[[[]]]"#,
+        ] {
+            assert!(!with(value), "{value}");
+        }
+    }
+
     /// The most that a check keeps, and more.
     #[test]
     fn deep_nesting_is_read_without_recursion() {
+        let fields = r#""loggedIn":true,"authMethod":"claude.ai""#;
         for depth in [4_000, 100_000] {
             let (open, close) = ("[".repeat(depth), "]".repeat(depth));
-            let fields = r#""loggedIn":true,"authMethod":"claude.ai""#;
             let text = format!("{{{fields},\"x\":{open}{close}}}");
             assert!(shows(&FIELDS, &output(&text, ""), None));
             let text = format!("{{{fields},\"x\":{open}");
+            assert!(!shows(&FIELDS, &output(&text, ""), None));
+            let (open, close) = (r#"{"a":"#.repeat(depth), "}".repeat(depth));
+            let text = format!("{{{fields},\"x\":{open}1{close}}}");
+            assert!(shows(&FIELDS, &output(&text, ""), None));
+            let text = format!("{{{fields},\"x\":{open}bad{close}}}");
             assert!(!shows(&FIELDS, &output(&text, ""), None));
         }
     }

@@ -283,7 +283,7 @@ pub(crate) fn check_value(text: &str) -> Result {
 }
 
 /// Checks text that can't be blank.
-fn check_text(text: &str) -> Result {
+pub(crate) fn check_text(text: &str) -> Result {
     if text.trim().is_empty() {
         // NUL isn't whitespace, so this hides no other problem.
         return Err(Problem::Blank);

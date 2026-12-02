@@ -591,6 +591,9 @@ pub enum ChangeProblem {
     /// No launch can choose this agent's model.
     #[error("this agent's model can't be chosen")]
     NoModelChoice,
+    /// No launch can pass this model name, such as one that starts with `-`.
+    #[error("no launch can use this model name")]
+    UnsupportedModel,
     /// No launch can use this effort, or the model is known not to support it.
     #[error("this effort isn't supported")]
     UnsupportedEffort,

@@ -605,12 +605,7 @@ fn rpc_launch(resolved: &ResolvedLaunch, program: &str) -> Result<RpcLaunch, Mat
     let mut options = RpcLaunchOptions::default().with_launcher_override(program);
     options.model = model(resolved);
     options.extra_args.extend(words(resolved));
-    if resolved.profile().id() == "claude" {
-        agent_link::claude::launch_with_options(&options, false)
-    } else {
-        RpcLaunch::for_profile(resolved.profile().as_ref(), &options)
-    }
-    .map_err(launch_error)
+    crate::resolve::rpc_launch(resolved.profile().as_ref(), &options).map_err(launch_error)
 }
 
 /// Collect profile environment before the single lookup. The direct builder performs

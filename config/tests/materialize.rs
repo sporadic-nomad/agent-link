@@ -480,6 +480,15 @@ exec /bin/sh -c "$4"
                         assert_eq!(call.var("OPENCODE_PERMISSION"), r#"{"*":"allow"}"#);
                     }
                 }
+                // A session's preview shows the command that ran, and the names it set.
+                if matches!(action, LaunchAction::Session) {
+                    let resolved = f.resolve(case.id, Transport::AppSession, "2.0.0");
+                    let preview = resolved.preview();
+                    assert_eq!(calls[0].args, preview.args, "{} preview", case.id);
+                    for name in &preview.env_keys {
+                        assert_ne!(calls[0].var(name), "unset", "{} {name}", case.id);
+                    }
+                }
             }
         }
     }
@@ -665,6 +674,15 @@ exec /bin/sh -c "$4"
                 )
             );
             assert_eq!(call.var("CLAUDE_CODE_SUBPROCESS_ENV_SCRUB"), "unset");
+            if matches!(action, LaunchAction::Session) {
+                // The same command without the operator's words.
+                let resolved = f.resolve("claude", Transport::AppSession, "2.0.0");
+                let (shown, words) = call.args.split_at(call.args.len() - 1);
+                assert_eq!(
+                    (shown, words),
+                    (&resolved.preview().args[..], &["--verbose".to_owned()][..])
+                );
+            }
         }
         let reference = SecretRef {
             id: SecretId::new("cursor-key").unwrap(),

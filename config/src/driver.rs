@@ -7,8 +7,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use agent_link::agent::{
-    AgentProfile, DirectLaunchBuilder, ModelChoice, RpcLaunch, RpcLaunchOptions,
-    SeparationEvidence, profiles,
+    AgentProfile, DirectLaunchBuilder, ModelChoice, RpcLaunchOptions, SeparationEvidence, profiles,
 };
 use serde::Serialize;
 
@@ -285,7 +284,7 @@ impl Driver {
             // Launches always choose the program, so this needs `overrides.launcher`.
             let mut options = RpcLaunchOptions::default().with_launcher_override("program");
             options.model = model;
-            let launch = RpcLaunch::for_profile(profile, &options).ok()?;
+            let launch = crate::resolve::rpc_launch(profile, &options).ok()?;
             Some(launch.env)
         };
         let terminal = |model: Option<ModelChoice>| {

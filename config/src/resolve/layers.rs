@@ -111,12 +111,7 @@ pub(super) fn choices(
         choice = None;
     }
     if let Some(ModelChoice { model, .. }) = &choice {
-        if !support.model
-            || crate::check::check_value(model).is_err()
-            || model.trim().is_empty()
-            || model.starts_with('-')
-            || model.chars().any(char::is_control)
-        {
+        if !support.model || !is_launchable_model(model) {
             return Err(ResolveError::UnsupportedModel);
         }
     }
@@ -124,4 +119,13 @@ pub(super) fn choices(
         model: choice.map(Into::into),
         is_instance,
     })
+}
+
+/// Whether a launch can pass this model name. Changes that save a model check it too, so
+/// that a saved choice can't stop every launch of its instance.
+pub(crate) fn is_launchable_model(model: &str) -> bool {
+    crate::check::check_value(model).is_ok()
+        && !model.trim().is_empty()
+        && !model.starts_with('-')
+        && !model.chars().any(char::is_control)
 }

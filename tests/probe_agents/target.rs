@@ -238,6 +238,9 @@ fn every_other_type_is_unknown_and_still_signed_in() {
         print_to(1, &sample("codex-0.172.0.txt")),
         print_to(1, "\"authMethod\": \"claude.ai\", \"loggedIn\": true\n"),
         print_to(1, &format!("[{recorded}]")),
+        // Both fields, in an object that isn't valid JSON.
+        print_to(1, &recorded.replacen('{', "{\"other\":broken,", 1)),
+        print_to(1, &recorded.replacen('{', "{\"other\":[1,],", 1)),
         String::new(),
     ] {
         let body = body + &print_to(2, &SECRETS.join("\n"));
