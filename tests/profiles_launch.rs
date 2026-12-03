@@ -782,6 +782,26 @@ fn rpc_launches_default_to_unattended_and_preserve_resume_and_probe_flags() {
     assert_eq!(claude::CLAUDE_RPC_FLAGS.len(), 8);
 }
 
+/// T-004: OpenCode 2.4.2 and Antigravity 1.5.20 restore a session over ACP, so a launch
+/// never resumes. Both offered model and effort config options, but no test changed one,
+/// so a launch still refuses a model.
+#[test]
+fn acp_launches_resume_in_the_protocol_and_refuse_a_model() {
+    for id in ["opencode", "antigravity"] {
+        let p = profile(id);
+        assert_eq!(rpc(id, true, false), rpc(id, false, false), "{id}");
+        assert!(!p.rpc_overrides().model, "{id}");
+        let options = RpcLaunchOptions::default().with_model(ModelChoice::new("m"));
+        let refused = RpcLaunch::for_profile(p.as_ref(), &options).unwrap_err();
+        assert!(
+            matches!(refused, Error::Unsupported(_)),
+            "{id}: {refused:?}"
+        );
+        let direct = p.rpc_launch_with_options(&options).unwrap_err();
+        assert!(matches!(direct, Error::Unsupported(_)), "{id}: {direct:?}");
+    }
+}
+
 #[test]
 fn rpc_native_and_custom_policies_replace_all_unattended_overrides() {
     use agent_link::agent::profiles::{codex, pi};

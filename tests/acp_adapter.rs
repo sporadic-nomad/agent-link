@@ -210,6 +210,57 @@ fn permissions_are_explicit_and_cancellation_awaits_prompt_result() {
         app.close();
     }
 }
+/// The shapes that T-004 recorded for OpenCode 2.4.2: a made-up ID is rejected, a resume
+/// replays nothing, a subagent's updates and requests have the main session's ID and a
+/// mark, and options come as `allow_once`, `allow_always`, `reject_once`.
+#[test]
+fn recorded_opencode_sessions_restore_exactly_and_keep_subagent_marks() {
+    let (temp, app, events) = spawn("opencode-2.4.2");
+    let cwd = temp.path().to_str().unwrap();
+    result(app.initialize("fixture", "1", deadline()).unwrap());
+    let refused = app.session_resume("made-up", cwd, deadline()).unwrap();
+    let refused = refused.wait_until(deadline()).unwrap();
+    assert!(matches!(&*refused, RequestOutcome::RemoteError(_)));
+    assert_eq!(app.snapshot().session_id, None);
+    result(app.session_resume("s", cwd, deadline()).unwrap());
+    assert_eq!(app.snapshot().session_id.as_deref(), Some("s"));
+
+    let prompt = app.prompt("hello", deadline()).unwrap();
+    let mut texts = Vec::new();
+    let mut completed = false;
+    while !completed {
+        let event = events.recv_until(deadline()).expect("ordered observations");
+        let session = event.portable.context.session_id.clone();
+        let mark = |native: &serde_json::Value| native["opencode/child-session"]["parentID"] == "s";
+        match &event.portable.kind {
+            EventKind::Text { text, .. } => {
+                assert_eq!(session.as_deref(), Some("s"));
+                let native = event.native.unwrap();
+                texts.push((text.clone(), mark(&native["params"]["update"]["_meta"])));
+            }
+            EventKind::ApprovalRequested => {
+                assert_eq!(session.as_deref(), Some("s"));
+                let permission = event.permission.unwrap();
+                let request = permission.request();
+                assert!(mark(&request["toolCall"]["_meta"]));
+                let kinds = request["options"].as_array().unwrap().iter();
+                let kinds: Vec<_> = kinds.map(|option| option["kind"].clone()).collect();
+                assert_eq!(kinds, ["allow_once", "allow_always", "reject_once"]);
+                // The peer checks that it got the broadest one.
+                let _write = permission.select("o2").unwrap();
+            }
+            EventKind::TurnCompleted { status } => {
+                assert_eq!(*status, CompletionStatus::Completed);
+                assert!(event.portable.context.request_id.is_some());
+                completed = true;
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(texts, [("child".into(), true), ("done".into(), false)]);
+    result(prompt);
+    app.close();
+}
 #[test]
 fn eof_and_deadline_keep_execution_unknown_and_events_do_not_own_tickets() {
     for scene in ["eof", "silent"] {

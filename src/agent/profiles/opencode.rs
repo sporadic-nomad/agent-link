@@ -29,6 +29,16 @@ use crate::agent::{
 };
 use crate::screen::normalize;
 
+/// Live ACP results for 2.4.2, recorded in `docs/agent-launch-validation.md`.
+const OPENCODE_2_4_2: crate::agent::compatibility::Evidence =
+    crate::agent::compatibility::Evidence {
+        operation: "",
+        kind: crate::agent::compatibility::EvidenceKind::LiveCheck,
+        cli_version: Some("2.4.2"),
+        platform: Some("macos-aarch64"),
+        source: "docs/agent-launch-validation.md",
+    };
+
 /// opencode's headless stdio subcommand: Agent Client Protocol (`acp`).
 pub const OPENCODE_RPC_FLAGS: &[&str] = &["acp"];
 
@@ -299,6 +309,23 @@ impl AgentProfile for OpencodeProfile {
                     source: "docs/agents-and-delivery.md",
                 },
                 super::MODEL_ARGV_EVIDENCE,
+                Evidence {
+                    operation: "ACP initialize advertises session/resume and session/load; both \
+                                restore the exact session without a prompt, and a made-up ID is \
+                                rejected",
+                    ..OPENCODE_2_4_2
+                },
+                Evidence {
+                    operation: "ACP permission requests offer allow_once, allow_always and \
+                                reject_once, in that order",
+                    ..OPENCODE_2_4_2
+                },
+                // The rule is added by `agent-link-config`, not by this profile's launches.
+                Evidence {
+                    operation: "ACP full access with the V2 rule in OPENCODE_CONFIG_CONTENT, for \
+                                file reads in the main session and a direct subagent",
+                    ..OPENCODE_2_4_2
+                },
             ],
         }
     }
@@ -480,8 +507,9 @@ impl AgentProfile for OpencodeProfile {
         }
     }
 
-    /// No resume flag: ACP resumes with `session/load` (the `initialize` reply advertises
-    /// `loadSession`), and `acp` takes no `--continue`. `probe` changes nothing.
+    /// No resume flag: `acp` takes no `--continue`. Restore the exact session after
+    /// `initialize` instead, with `session/resume` or `session/load`. 2.4.2 advertised and
+    /// accepted both (`docs/agent-launch-validation.md`). `probe` changes nothing.
     fn rpc_launch_with_options(&self, options: &RpcLaunchOptions) -> crate::Result<RpcLaunch> {
         RpcLaunch::new("opencode", OPENCODE_RPC_FLAGS)
             .with_permissions(

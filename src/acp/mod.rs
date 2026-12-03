@@ -8,8 +8,8 @@
 //! No SDK, async runtime, callbacks, persistence or automatic permission policy.
 //! Use the built-in `opencode` or `antigravity` profile for ACP launch options.
 //! Profile-based launches use unattended permission settings by default.
-//! Antigravity restores using the exact session ID with [`AcpClient::session_load`]
-//! or [`AcpClient::session_resume`] after initialization.
+//! OpenCode and Antigravity restore using the exact session ID with
+//! [`AcpClient::session_load`] or [`AcpClient::session_resume`] after initialization.
 //! A session's model, effort and mode are set with
 //! [`AcpClient::session_set_config_option`] and [`AcpClient::session_set_mode`], and only
 //! to values that it offers.

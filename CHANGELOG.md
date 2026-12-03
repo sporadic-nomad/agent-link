@@ -379,9 +379,20 @@ format. Versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   With `modelProvider: "gemini"` in a temporary home, Antigravity started a session with a
   dummy `GEMINI_API_KEY` but not without one. No real key was tested. The opt-in tests are
   in `tests/evidence_live.rs`, and each runs only when `AGENT_LINK_EVIDENCE_CHECK` names
-  it. Only Claude's resume order with `--safe-mode` is also in a profile's compatibility
-  metadata.
+  it. Claude's resume order with `--safe-mode`, and the ACP results below, are also in the
+  profiles' compatibility metadata.
   [Results and limits](docs/agent-launch-validation.md)
+- The OpenCode and Antigravity profiles' compatibility metadata has these ACP results from
+  the same live checks. OpenCode 2.4.2 advertised `session/resume` and `session/load`,
+  restored the exact session with both and rejected a made-up ID. Its permission requests
+  offered `allow_once`, `allow_always` and `reject_once`, in that order, and the V2 rule
+  that `agent-link-config` adds gave full access for file reads in the main session and a
+  direct subagent. Antigravity 1.5.20 advertised both methods, but restored nothing. **Both
+  offered model and effort config options, but no check changed one,** so launches still
+  refuse a model. A synthetic ACP peer scene plays OpenCode's recorded shapes, including a
+  subagent's updates and requests, which have the main session's ID and an
+  `_meta["opencode/child-session"]` mark.
+  [ACP sessions for OpenCode](docs/rpc-and-native-adapters.md#opencode)
 
 ### Fixed
 

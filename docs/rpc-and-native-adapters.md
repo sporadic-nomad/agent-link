@@ -263,6 +263,30 @@ cargo run -p agent-link --example acp_prompt --features acp -- antigravity
 
 [Antigravity 1.5.17 local-peer evidence and reproduction](antigravity-validation.md)
 
+### OpenCode
+
+`opencode acp` starts OpenCode's ACP server, with its own private server in a separate
+process. Build the launch from `ProfileRegistry::builtin().get("opencode")`. **2.4.2 ignores
+the profile's `OPENCODE_PERMISSION`,** so for full access `agent-link-config` adds a V2 rule
+to `OPENCODE_CONFIG_CONTENT` ([starting an instance](workspace-crates.md#starting-an-instance)).
+Other rules can still override it.
+
+What OpenCode 2.4.2 did on macOS arm64 ([results](agent-launch-validation.md#opencode-sessions)):
+
+- **Restoring:** it advertised both `session/resume` and `session/load`, restored the exact
+  session with each, and rejected a made-up ID. Its docs require the session's own folder.
+  The launch's `resume` option adds nothing.
+- **Permissions:** requests offered `allow_once`, `allow_always` and `reject_once`, in that
+  order. Choose by `kind`, never by ID, label or position. After a `cancelled` answer, the
+  main session's turn ended as `cancelled`, but a subagent's turn still ended with
+  `end_turn`, **so a completed turn can include a refused request.**
+- **Subagents:** a subagent's own updates and requests have the main session's ID and an
+  `_meta["opencode/child-session"]` mark (on the update, or on the request's `toolCall`).
+  The adapter keeps native messages by default, so a host can tell them apart. Older
+  versions didn't forward a subagent's request at all, so always keep a turn deadline.
+- **Models:** model and effort config options were offered, but no check changed one. Leave
+  them alone until a check shows that a turn uses the change.
+
 ### Lifecycle & Methods (`AcpClient`)
 
 1. `AcpClient::spawn(spec, AcpLimits::default())` or `spawn_with_options(spec, AcpOptions)` -> `(client, events)`.

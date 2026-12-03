@@ -164,6 +164,12 @@ impl AgentProfile for AntigravityProfile {
                     cli_version: Some("1.5.20"),
                     ..LOCAL_CHECK
                 },
+                Evidence {
+                    operation: "ACP initialize advertises session/resume and session/load, without a prompt",
+                    cli_version: Some("1.5.20"),
+                    source: "docs/agent-launch-validation.md",
+                    ..LOCAL_CHECK
+                },
             ],
         }
     }

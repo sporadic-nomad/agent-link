@@ -56,14 +56,98 @@ fn antigravity_distinguishes_the_raw_pty_from_managed_delivery() {
             && record.cli_version == Some("1.5.17")
             && record.platform == Some("macos-aarch64")
     }));
-    // This check sent no prompt, so the record must not claim that a turn uses the change.
+    // Neither 1.5.20 check sent a prompt, so no record may claim that a turn uses a change.
     let changes = metadata.evidence.iter();
-    let mut changes = changes.filter(|record| record.cli_version == Some("1.5.20"));
-    let record = changes.next().unwrap();
-    assert!(record.operation.contains("model, effort and mode"));
-    assert!(record.operation.ends_with("without a prompt"));
-    assert_eq!(record.kind, EvidenceKind::LiveCheck);
-    assert!(changes.next().is_none());
+    let changes: Vec<_> = changes
+        .filter(|record| record.cli_version == Some("1.5.20"))
+        .collect();
+    assert_eq!(changes.len(), 2);
+    for record in changes {
+        assert!(record.operation.ends_with("without a prompt"), "{record:?}");
+        assert_eq!(record.kind, EvidenceKind::LiveCheck);
+    }
+    let record = metadata.evidence.iter();
+    let mut record = record.filter(|record| record.operation.contains("model, effort and mode"));
+    assert_eq!(record.next().unwrap().cli_version, Some("1.5.20"));
+    assert!(record.next().is_none());
+}
+
+/// T-004's ACP results for each agent and version, each in one row of the report. They
+/// name only what was run: neither changed a model, and Antigravity restored nothing.
+#[test]
+fn acp_session_evidence_names_each_recorded_version_and_row() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let registry = ProfileRegistry::builtin();
+    for (id, version, operation, rows) in [
+        (
+            "opencode",
+            "2.4.2",
+            "ACP initialize advertises session/resume and session/load; both restore the \
+             exact session without a prompt, and a made-up ID is rejected",
+            &[
+                "`session-resume: advertised`, `session-load: advertised`",
+                "`resume-without-turn: passed`, `load-same-session: passed`, \
+                 `resume-made-up-id: rejected`",
+            ][..],
+        ),
+        (
+            "opencode",
+            "2.4.2",
+            "ACP permission requests offer allow_once, allow_always and reject_once, \
+             in that order",
+            &["`allow_once`, `allow_always`, `reject_once`, in that order"],
+        ),
+        (
+            "opencode",
+            "2.4.2",
+            "ACP full access with the V2 rule in OPENCODE_CONFIG_CONTENT, for file reads \
+             in the main session and a direct subagent",
+            &[
+                "`full-access-reader: main-session`",
+                "`full-access-reader: subagent`",
+            ],
+        ),
+        (
+            "antigravity",
+            "1.5.20",
+            "ACP initialize advertises session/resume and session/load, without a prompt",
+            &["`session-resume: advertised`, `session-load: advertised`"],
+        ),
+    ] {
+        let metadata = registry.get(id).unwrap().compatibility();
+        let record = metadata.evidence.iter().find(|e| e.operation == operation);
+        let record = record.unwrap_or_else(|| panic!("{id}: {operation}"));
+        assert_eq!(record.kind, EvidenceKind::LiveCheck);
+        assert_eq!(record.cli_version, Some(version));
+        assert_eq!(record.platform, Some("macos-aarch64"));
+        assert_eq!(record.source, "docs/agent-launch-validation.md");
+        let report = std::fs::read_to_string(root.join(record.source)).unwrap();
+        let name = if id == "opencode" {
+            "OpenCode"
+        } else {
+            "Antigravity"
+        };
+        let prefix = format!("| {name} {version} | macos-aarch64 |");
+        for part in rows {
+            let found = report
+                .lines()
+                .any(|row| row.starts_with(&prefix) && row.contains(part));
+            assert!(found, "{id}: {part}");
+        }
+    }
+    // Neither profile has evidence that an ACP model or effort change works.
+    for id in ["opencode", "antigravity"] {
+        let metadata = registry.get(id).unwrap().compatibility();
+        let changes = metadata
+            .evidence
+            .iter()
+            .filter(|e| e.operation.contains("ACP model"));
+        assert!(
+            changes
+                .into_iter()
+                .all(|e| e.operation.ends_with("without a prompt"))
+        );
+    }
 }
 
 #[test]

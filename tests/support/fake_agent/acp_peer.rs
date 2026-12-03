@@ -47,6 +47,17 @@ pub(super) fn run(scene: &str) {
                     response(&request, json!({"sessionId":"s"}));
                 }
             }
+            // OpenCode 2.4.2's recorded results: it rejects a made-up ID, and a resume
+            // doesn't replay anything.
+            Some("session/resume") if scene == "opencode-2.4.2" => {
+                if request["params"]["sessionId"] == "s" {
+                    response(&request, json!({}));
+                } else {
+                    emit(
+                        json!({"jsonrpc":"2.0","id":request["id"],"error":{"code":-32602,"message":"synthetic: no such session"}}),
+                    );
+                }
+            }
             Some("session/load" | "session/resume") => {
                 assert_eq!(request["params"]["sessionId"], "s");
                 update("history");
@@ -92,6 +103,20 @@ pub(super) fn run(scene: &str) {
                     );
                     continue;
                 }
+                if scene == "opencode-2.4.2" {
+                    // A subagent's own updates and requests have the main session's ID and
+                    // a mark, and its options come in the recorded order.
+                    let mark =
+                        json!({"opencode/child-session":{"id":"c","parentID":"s","depth":1}});
+                    emit(
+                        json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"child"},"_meta":mark}}}),
+                    );
+                    prompt = Some(request);
+                    emit(
+                        json!({"jsonrpc":"2.0","id":18,"method":"session/request_permission","params":{"sessionId":"s","toolCall":{"toolCallId":"c:a","kind":"read","_meta":mark},"options":[{"optionId":"o1","name":"Allow once","kind":"allow_once"},{"optionId":"o2","name":"Always allow","kind":"allow_always"},{"optionId":"o3","name":"Reject","kind":"reject_once"}]}}),
+                    );
+                    continue;
+                }
                 update("hello");
                 if scene == "permission" || scene == "cancel" {
                     prompt = Some(request);
@@ -118,6 +143,11 @@ pub(super) fn run(scene: &str) {
                     &prompt.take().unwrap(),
                     json!({"stopReason":if scene=="cancel"{"cancelled"}else{"end_turn"}}),
                 );
+            }
+            None if request["id"] == 18 => {
+                assert_eq!(request["result"]["outcome"]["optionId"], "o2");
+                update("done");
+                response(&prompt.take().unwrap(), json!({"stopReason":"end_turn"}));
             }
             None if request["id"] == 91 => {
                 assert_eq!(request["error"]["code"], -32601);
