@@ -475,9 +475,15 @@ impl<'a> Change<'a> {
         let (value, write) = new_value(old, value, field.secret, store, check, blank)?;
         let value = value.ok_or_else(|| rejected(id, name, ChangeProblem::SecretNeedsValue))?;
         instance.driver_fields.insert(key.clone(), value);
-        let checked = instance.check_field(&key, drivers);
+        let profile = drivers.profile(&driver.id).expect("registered driver");
+        let checked = match instance.check_field(&key, drivers) {
+            Err(problem) => Err(rejected(id, name, problem)),
+            // As an extra-argument edit checks its words against the saved fields.
+            Ok(()) => crate::resolve::check_field_edit(driver, profile.as_ref(), instance, &key)
+                .map_err(|problem| rejected(id, name, problem)),
+        };
         self.write = write;
-        checked.map_err(|problem| rejected(id, name, problem))
+        checked
     }
 }
 

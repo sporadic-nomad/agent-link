@@ -27,7 +27,9 @@ format. Versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   Snapshots never have a known secret's value, and locked ones have no settings.
   `MutationResponse`, `AgentSettingsError` and `RefreshRequest` complete the contract. Its
   JSON examples cover every variant. `CheckedStatus::folder_problem` says why an
-  account's folder is blocked, including when it's shared. Changes to MCP servers have
+  account's folder is blocked, including when it's shared. A driver's `new_accounts` uses
+  the built-in instance's version only if none of its settings that reach the program
+  lookup, including its folder and variable fields, are set. Changes to MCP servers have
   their final form, but fail with `McpUnavailable` for now. If a change's error has a
   code, that change wasn't saved. If a snapshot showed a check or lookup, a notice says
   when it ends. If the settings couldn't be read or were locked, that's
@@ -50,7 +52,9 @@ format. Versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   A conflict with an unchanged row reports a cache error. Host working directory changes,
   shell PATH churn and inconclusive version checks preserve matching cached models. Engines
   whose inherited provider credentials, routing, login or `model_list_env` variables,
-  such as OpenCode's `OPENCODE_CONFIG_CONTENT`, differ never share a model list. The
+  such as OpenCode's `OPENCODE_CONFIG_CONTENT`, differ never share a model list, and
+  neither do engines with other login shells. On Unix, a context without a shell gets the
+  process's login shell once, when the coordinator is created. The
   cache keeps only a digest of those values. If the host's repository panics during a
   check or lookup, that is reported as `CheckFailure::Worker`, and later calls, including
   `shutdown`, still work. Targeted probes expose `ProbeObservation::start_failed`
@@ -77,7 +81,8 @@ format. Versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 - `agent-link-config::resolve` resolves layered launch settings, account decisions and
   conversation bindings without accessing a CLI or a secret store. Extra-argument edits
-  and launches share quoting and conflict checks. `resolve_pinned` replays the original
+  and launches share quoting and conflict checks, and an argument field's edit is checked
+  with the saved extra arguments too. `resolve_pinned` replays the original
   selections on follow-up turns. Registered profiles can report a
   displayable conflict using `Error::ManagedArgument`. An app session's preview comes from
   the same builder as its launch, so Claude's shows the persistent stream-json command.

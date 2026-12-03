@@ -460,6 +460,22 @@ fn new_accounts_use_only_the_default_programs_version() {
         it.environment = vec![NamedValue::new("PATH", StoredValue::plain("/other"))];
     };
     assert_eq!(support(other_path, Some("3.0.0"))["status"], "unknown");
+    // So could the login shell's startup files, which see its folder and variable fields.
+    let folder = |it: &mut AgentInstanceConfig| it.config_dir = Some("/accounts/main".into());
+    assert_eq!(support(folder, Some("3.0.0"))["status"], "unknown");
+    let note = |it: &mut AgentInstanceConfig| {
+        let note = StoredValue::plain("private");
+        it.driver_fields.insert("note".into(), note);
+    };
+    assert_eq!(support(note, Some("3.0.0"))["status"], "unknown");
+    // Argument fields never reach the lookup.
+    let arguments = |it: &mut AgentInstanceConfig| {
+        it.driver_fields
+            .insert("fast".into(), StoredValue::plain(true));
+        it.driver_fields
+            .insert("region".into(), StoredValue::plain("eu"));
+    };
+    assert_eq!(support(arguments, Some("3.0.0"))["reason"], "known_problem");
 }
 
 #[test]

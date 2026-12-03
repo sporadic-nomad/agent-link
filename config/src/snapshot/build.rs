@@ -19,7 +19,8 @@ use crate::host::{Host, RoleDefault, RoleDescriptor};
 use crate::id::{InstanceId, McpServerId};
 use crate::instance::{AgentInstanceConfig, NamedValue, SecretBackendKind, StoredValue};
 use crate::resolve::{
-    ChipRemoval, LaunchOverrides, LaunchPreview, LaunchStatus, LaunchTarget, ResolveError, resolve,
+    ChipRemoval, LaunchOverrides, LaunchPreview, LaunchStatus, LaunchTarget, ResolveError,
+    active_field, resolve,
 };
 use crate::secrets::SecretError;
 use crate::settings::{AgentSettings, McpServerConfig, McpTransport};
@@ -181,7 +182,7 @@ fn new_accounts(
     let mut instances = settings.instances.iter();
     let found = instances
         .find(|(id, _)| id.as_str() == driver.id)
-        .filter(|(_, it)| it.program.is_none() && it.environment.is_empty())
+        .filter(|(_, it)| finds_default_program(driver, it))
         .and_then(|(id, _)| checks.get(id)?.status.as_ref())
         .and_then(|status| status.result.as_ref().ok());
     let version = found.and_then(cli_version);
@@ -193,6 +194,20 @@ fn new_accounts(
         }
         decision => account_decision(decision),
     }
+}
+
+/// Whether none of the instance's own settings reach the program lookup. Its program,
+/// variables, config folder and variable fields all do, and the login shell's startup
+/// files can then choose another `PATH`. Argument fields don't.
+fn finds_default_program(driver: &DriverDescriptor, instance: &AgentInstanceConfig) -> bool {
+    let mut variables = driver.fields.iter().filter(|field| {
+        matches!(field.target, FieldTarget::Environment { .. })
+            && active_field(instance, &field.key).is_some()
+    });
+    instance.program.is_none()
+        && instance.environment.is_empty()
+        && instance.config_dir.is_none()
+        && variables.next().is_none()
 }
 
 fn transport_kind(transport: Transport) -> TransportKind {

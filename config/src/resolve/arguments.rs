@@ -82,6 +82,50 @@ pub(crate) fn check_extra_args_edit(
     Ok(())
 }
 
+/// Check a changed argument field together with the saved extra arguments on each
+/// transport that takes both. Only a conflict that needs this field is refused, so saved
+/// extra arguments, fields or combinations that are already invalid stay independently
+/// repairable.
+pub(crate) fn check_field_edit(
+    driver: &DriverDescriptor,
+    profile: &dyn AgentProfile,
+    instance: &AgentInstanceConfig,
+    key: &str,
+) -> Result<(), ArgumentProblem> {
+    let mut fields = driver.fields.iter();
+    let Some(field) = fields.find(|field| field.key == key) else {
+        return Ok(());
+    };
+    if !matches!(field.target, FieldTarget::Argument { .. }) {
+        return Ok(());
+    }
+    let Ok(extra) = extra_args(driver, profile, instance.extra_args.as_deref(), None) else {
+        return Ok(());
+    };
+    if extra.is_empty() || active_field(instance, key).is_none() {
+        return Ok(());
+    }
+    let mut without = instance.clone();
+    without.driver_fields.remove(key);
+    for (&transport, support) in &driver.transports {
+        if !support.extra_args || !field.transports.contains(&transport) {
+            continue;
+        }
+        // Resolution reports a field-only error by its key.
+        let Ok(words) = field_args(driver, profile, instance, transport) else {
+            continue;
+        };
+        let Err(problem) = check_combined(driver, profile, &words, &extra) else {
+            continue;
+        };
+        let others = field_args(driver, profile, &without, transport);
+        if others.is_ok_and(|others| check_combined(driver, profile, &others, &extra).is_ok()) {
+            return Err(problem);
+        }
+    }
+    Ok(())
+}
+
 /// Build registered argument fields in launch order and check their actual values.
 pub(super) fn field_args(
     driver: &DriverDescriptor,

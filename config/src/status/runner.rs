@@ -130,6 +130,8 @@ impl ProductionRunner {
                 add(&value);
             }
         }
+        // `StatusCoordinator::new` has already chosen the shell on Unix, so this is the
+        // one that the probes run. Windows has no login shell.
         add(OsStr::new(self.context.shell.as_deref().unwrap_or("")));
         format!("{:x}", hash.finalize())
     }

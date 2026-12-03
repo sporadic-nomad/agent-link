@@ -100,8 +100,8 @@ pub enum ArgumentProblem {
     Conflict(String),
 }
 
-pub(crate) use arguments::check_extra_args_edit;
 use arguments::extra_args;
+pub(crate) use arguments::{check_extra_args_edit, check_field_edit};
 
 /// Local admission failures. Only the requested instance is examined.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -503,7 +503,10 @@ fn resolve_for(
 }
 
 /// An off switch has the same launch and routing identity as an unset switch.
-fn active_field<'a>(instance: &'a AgentInstanceConfig, key: &str) -> Option<&'a StoredValue> {
+pub(crate) fn active_field<'a>(
+    instance: &'a AgentInstanceConfig,
+    key: &str,
+) -> Option<&'a StoredValue> {
     instance
         .driver_fields
         .get(key)

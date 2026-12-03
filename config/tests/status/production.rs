@@ -600,6 +600,88 @@ esac
     assert_eq!(p.calls(), expected);
 }
 
+/// Tells the test below that it's an engine's own process, and which folder it shares.
+const SHELL_ROOT: &str = "AGENT_LINK_CONFIG_TEST_SHELL_ROOT";
+
+/// An engine without its own shell runs its process's `SHELL`, whose startup files can
+/// give the agent other credentials. So engines whose processes have other shells never
+/// share a list. Each engine runs itself again with its own `SHELL`, and starts from the
+/// row that the last one saved.
+#[test]
+fn engines_with_other_default_shells_never_share_a_model_list() {
+    let row = |root: &Path| root.join("row.json");
+    if let Some(root) = std::env::var_os(SHELL_ROOT) {
+        let root = Path::new(&root);
+        let mut p = Programs::new();
+        let it = p.settings.instances.get_mut(&id("opencode")).unwrap();
+        it.enabled = true;
+        it.program = Some(root.join("stub-agent").to_str().unwrap().into());
+        p.save(1);
+        if let Ok(saved) = fs::read_to_string(row(root)) {
+            let saved = serde_json::from_str(&saved).unwrap();
+            p.repo.put_models(&id("opencode"), Some(saved));
+        }
+        let mut ctx = LaunchContext::new(root);
+        assert_eq!(ctx.shell, None);
+        ctx.env.inherit = false;
+        ctx.env
+            .set("HOME", root)
+            .set("PATH", "/usr/bin:/bin")
+            .set("CALLS", root.join("calls"));
+        let c = StatusCoordinator::new(p.store.clone(), ctx, Instant::now, |_| {}).unwrap();
+        c.start().unwrap();
+        c.wait_idle(WAIT).unwrap();
+        let saved = p.repo.load_model_cache(&id("opencode")).unwrap().unwrap();
+        fs::write(row(root), serde_json::to_string(&saved).unwrap()).unwrap();
+        return;
+    }
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path();
+    executable(
+        &path.join("stub-agent"),
+        r#"#!/bin/sh
+echo "$1" >> "$CALLS"
+case $1 in
+--version) echo 'opencode v2.4.2';;
+models) echo "fixture/${OPENAI_API_KEY:-none}";;
+esac
+"#,
+    );
+    fs::write(path.join("calls"), "").unwrap();
+    for (shell, key) in [("first-sh", "one"), ("second-sh", "two")] {
+        let body = format!(
+            "#!/bin/sh\nexport OPENAI_API_KEY={key}\nfor line do :; done\nexec /bin/sh -c \"$line\"\n"
+        );
+        executable(&path.join(shell), &body);
+    }
+    let engine = |shell: &str| {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "production::engines_with_other_default_shells_never_share_a_model_list",
+            ])
+            .env(SHELL_ROOT, path)
+            .env("SHELL", path.join(shell))
+            .output()
+            .unwrap();
+        let shown = String::from_utf8_lossy(&output.stdout);
+        let errors = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{shown}{errors}");
+        assert!(shown.contains("1 passed"), "{shown}");
+        let saved: StoredModelCache =
+            serde_json::from_str(&fs::read_to_string(row(path)).unwrap()).unwrap();
+        saved.result.unwrap().models[0].id.clone()
+    };
+    assert_eq!(engine("first-sh"), "fixture/one");
+    // The same shell reuses the list, and another one never does.
+    assert_eq!(engine("first-sh"), "fixture/one");
+    assert_eq!(engine("second-sh"), "fixture/two");
+    let calls = fs::read_to_string(path.join("calls")).unwrap();
+    let calls: Vec<_> = calls.lines().collect();
+    let expected = ["--version", "models", "--version", "--version", "models"];
+    assert_eq!(calls, expected);
+}
+
 #[test]
 fn queued_extra_account_lookup_keeps_its_admitting_version_after_discovery_fails() {
     let mut p = Programs::new();

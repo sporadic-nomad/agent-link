@@ -1195,6 +1195,51 @@ fn combined_field_and_operator_args_obey_the_profile_on_both_transports() {
     }
 }
 
+/// The other order: a field can't be set to arguments that the saved extra arguments
+/// conflict with. A conflict that's already saved doesn't stop other field edits.
+#[test]
+fn field_edits_obey_the_profile_with_saved_operator_args() {
+    let mut f = Fixture::new();
+    f.settings = edit_extra(&f, "robot", Some("--alternate"))
+        .unwrap()
+        .settings;
+    let err = edit_field(&f, "robot", "detail", json!(PRIVATE)).unwrap_err();
+    let MutationError::Rejected { place, problem } = &err else {
+        panic!("{err:?}");
+    };
+    let field = SettingsPlace::Instance {
+        id: id("robot"),
+        field: "driver_fields",
+    };
+    assert_eq!(*place, field);
+    assert!(matches!(
+        problem,
+        ChangeProblem::Arguments(ArgumentProblem::Conflict(_))
+    ));
+    assert!(!format!("{err:?}{err}").contains(PRIVATE));
+    // Fields that don't conflict, and a switch that's off, are still saved.
+    f.settings = edit_field(&f, "robot", "number", json!("5"))
+        .unwrap()
+        .settings;
+    f.settings = edit_field(&f, "robot", "flag", json!(false))
+        .unwrap()
+        .settings;
+    assert!(f.get(direct("robot"), Terminal, &[], None).is_ok());
+    // Saved anyway, the conflict is for the extra arguments or that field to fix.
+    f.edit("robot")
+        .driver_fields
+        .insert("detail".into(), StoredValue::plain(PRIVATE));
+    f.settings = edit_field(&f, "robot", "number", json!("6"))
+        .unwrap()
+        .settings;
+    assert!(edit_field(&f, "robot", "detail", json!("other")).is_err());
+    f.settings = edit_extra(&f, "robot", None).unwrap().settings;
+    f.settings = edit_field(&f, "robot", "detail", json!("other"))
+        .unwrap()
+        .settings;
+    assert!(f.get(direct("robot"), Terminal, &[], None).is_ok());
+}
+
 #[test]
 fn transport_specific_instance_defaults_apply_only_where_supported() {
     let mut f = Fixture::new();
@@ -1297,17 +1342,36 @@ fn null_saved_selection_choice_and_servers_inherit() {
     );
 }
 
-/// Exercise the public editor against the current fixture at revision 9.
 fn edit_extra(
     f: &Fixture,
     agent: &str,
     value: Option<&str>,
 ) -> Result<MutationOutcome, MutationError> {
+    edit(
+        f,
+        json!({"type":"set_instance_extra_args","instance_id":agent,"value":value}),
+    )
+}
+
+fn edit_field(
+    f: &Fixture,
+    agent: &str,
+    key: &str,
+    value: Value,
+) -> Result<MutationOutcome, MutationError> {
+    edit(
+        f,
+        json!({"type":"set_instance_driver_field","instance_id":agent,"key":key,
+            "value":{"op":"set","value":value}}),
+    )
+}
+
+/// Exercise the public editor against the current fixture at revision 9.
+fn edit(f: &Fixture, mutation: Value) -> Result<MutationOutcome, MutationError> {
     let repo = MemoryRepository::with_row(9, serde_json::to_string(&f.settings).unwrap());
     let before = repo.row();
-    let change = MutationRequest::from_json(json!({"expected_revision":9,"mutation":{
-        "type":"set_instance_extra_args","instance_id":agent,"value":value}}))
-    .unwrap();
+    let change =
+        MutationRequest::from_json(json!({"expected_revision":9,"mutation":mutation})).unwrap();
     let outcome = SettingsStore::new(f.host.clone(), repo.clone()).mutate(
         change,
         &MutationContext::new(f.host.drivers(), None, |_| None),

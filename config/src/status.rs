@@ -199,6 +199,11 @@ struct Shared {
 }
 impl StatusCoordinator {
     /// Create a production coordinator with the launch context for this host.
+    ///
+    /// On Unix, a context without a `shell` gets the process's
+    /// [login shell](agent_link::shell::login_shell) here, once. Every check and lookup
+    /// then runs that shell, and its saved model lists are only for engines that use the
+    /// same one, because its startup files can give the agent other credentials.
     pub fn new(
         store: SettingsStore,
         mut context: LaunchContext,
@@ -206,6 +211,11 @@ impl StatusCoordinator {
         notify: impl Fn(CheckChange) + Send + Sync + 'static,
     ) -> Result<Self, CheckFailure> {
         context.timeout = context.timeout.min(Duration::from_secs(8));
+        // The cache key hashes this shell, so it must be the one that the probes run.
+        #[cfg(unix)]
+        if context.shell.is_none() {
+            context.shell = Some(agent_link::shell::login_shell());
+        }
         let runner = runner::ProductionRunner {
             store: store.clone(),
             context,
