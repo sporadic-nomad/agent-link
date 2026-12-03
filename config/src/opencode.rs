@@ -12,11 +12,17 @@ pub(crate) const CONFIG_CONTENT_ENV: &str = "OPENCODE_CONFIG_CONTENT";
 /// The first version that reads V2 permission rules and ignores `OPENCODE_PERMISSION`.
 const FIRST_V2: &str = "2.0.0";
 
+/// Whether the setting that gives an app session of the driver `driver_id` full access
+/// depends on the CLI version. Only the built-in OpenCode driver's does. Such a session
+/// needs a version, and only starts the file that it came from.
+pub(crate) fn depends_on_version(driver_id: &str) -> bool {
+    driver_id == "opencode"
+}
+
 /// Whether an app session of the driver `driver_id` at `version` needs the rule. Only the
-/// built-in OpenCode driver does, from 2.0. Its sessions need a version, because the
-/// setting that gives full access depends on it.
+/// built-in OpenCode driver does, from 2.0.
 pub(crate) fn needs_rule(driver_id: &str, version: Option<&str>) -> Result<bool, MaterializeError> {
-    if driver_id != "opencode" {
+    if !depends_on_version(driver_id) {
         return Ok(false);
     }
     let version = version.ok_or(MaterializeError::UnknownVersion)?;

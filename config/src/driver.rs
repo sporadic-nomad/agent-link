@@ -237,7 +237,10 @@ impl Driver {
         driver = match id.as_str() {
             "claude" => driver.with_version_line("", " (Claude Code)"),
             "codex" => driver.with_version_line("codex-cli ", ""),
-            "opencode" => driver.with_version_line("opencode v", ""),
+            "opencode" => {
+                driver.version_line = Some(VersionLine::OpenCode);
+                driver
+            }
             "pi" | "antigravity" => driver.with_version_line("", ""),
             "cursor" => {
                 driver.version_line = Some(VersionLine::CursorBuild);

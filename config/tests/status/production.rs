@@ -173,6 +173,115 @@ esac
     );
 }
 
+/// An OpenCode app session starts from the coordinator's evidence. 1.18.25 prints only its
+/// number and 2.4.2 prints `opencode v2.4.2`, and the session's full-access setting depends
+/// on which one runs. After an upgrade, the old evidence starts nothing until a new check
+/// reads the new file.
+#[test]
+fn opencode_sessions_start_only_the_file_whose_checked_version_chose_their_access() {
+    use agent_link::rpc::{RpcChild, RpcEvent};
+    let mut p = Programs::new();
+    let path = p.root.path().to_owned();
+    let stub = |version: &str| {
+        format!(
+            r#"#!/bin/sh
+echo "$1" >> "$CALLS"
+case "$1" in
+--version) echo '{version}';;
+models) echo fixture/model;;
+acp) printf '%s\n%s\n' "${{OPENCODE_PERMISSION-unset}}" "${{OPENCODE_CONFIG_CONTENT-unset}}" > "$FIXTURE/session";;
+esac
+"#
+        )
+    };
+    p.program("opencode", &stub("1.18.25"));
+    p.save(1);
+    let which = id("opencode");
+    let mut context = LaunchContext::new(&path);
+    context.shell = Some("/bin/sh".into());
+    context.env.inherit = false;
+    context
+        .env
+        .set("HOME", &path)
+        .set("PATH", "/usr/bin:/bin")
+        .set("CALLS", path.join("calls"))
+        .set("FIXTURE", &path);
+    let resolved = |cli_version: Option<String>, checked_program| {
+        let status = LaunchStatus {
+            cli_version,
+            checked_program,
+            ..Default::default()
+        };
+        let target = LaunchTarget::Instance(which.clone());
+        let status = std::collections::BTreeMap::from([(which.clone(), status)]);
+        let host = p.store.host();
+        resolve(
+            host,
+            &p.settings,
+            target,
+            Transport::AppSession,
+            Default::default(),
+            &status,
+        )
+        .unwrap()
+    };
+    let checked = |e: &CheckEvidence| resolved(e.cli_version.clone(), e.checked_program.clone());
+    // The values of `OPENCODE_PERMISSION` and `OPENCODE_CONFIG_CONTENT` the session got.
+    let session = |launch: &ResolvedLaunch| {
+        let ready = p
+            .store
+            .materialize(launch, LaunchAction::Session, &context)?;
+        let MaterializedLaunch::Session(spawn) = ready else {
+            panic!("expected an app session")
+        };
+        let (_child, events) = RpcChild::spawn(spawn).unwrap();
+        while !matches!(events.recv_timeout(WAIT).unwrap(), RpcEvent::Exit { .. }) {}
+        let text = fs::read_to_string(path.join("session")).unwrap();
+        fs::remove_file(path.join("session")).unwrap();
+        let (permission, config) = text.trim_end().split_once('\n').unwrap();
+        Ok::<_, MaterializeError>((permission.to_owned(), config.to_owned()))
+    };
+    let allow_all = r#"{"*":"allow"}"#.to_owned();
+
+    let first = p.refresh(&which).result.unwrap();
+    assert_eq!(first.cli_version.as_deref(), Some("1.18.25"));
+    assert!(first.checked_program.is_some());
+    let old = checked(&first);
+    assert_eq!(session(&old).unwrap(), (allow_all.clone(), "unset".into()));
+    // A version without the file it came from starts nothing.
+    let unchecked = resolved(first.cli_version.clone(), None);
+    assert!(matches!(
+        session(&unchecked),
+        Err(MaterializeError::UncheckedProgram)
+    ));
+
+    // An upgrade replaces the file. The 1.x evidence would give it only a setting that
+    // 2.4.2 ignores, so it starts nothing.
+    let next = path.join("next");
+    fs::write(&next, stub("opencode v2.4.2")).unwrap();
+    fs::set_permissions(&next, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::rename(&next, path.join("stub-agent")).unwrap();
+    assert!(matches!(
+        session(&old),
+        Err(MaterializeError::UncheckedProgram)
+    ));
+    assert!(!path.join("session").exists());
+
+    // A new check reads the new file, and the session gets the 2.x rule as well.
+    let second = p.refresh(&which).result.unwrap();
+    assert_eq!(second.cli_version.as_deref(), Some("2.4.2"));
+    let (permission, config) = session(&checked(&second)).unwrap();
+    assert_eq!(permission, allow_all);
+    let config: serde_json::Value = serde_json::from_str(&config).unwrap();
+    assert_eq!(
+        config,
+        serde_json::json!({"permissions": [{"action": "*", "resource": "*", "effect": "allow"}]})
+    );
+    let calls = p.calls();
+    assert_eq!(calls.iter().filter(|call| *call == "acp").count(), 2);
+    assert_eq!(calls.iter().filter(|call| *call == "--version").count(), 2);
+}
+
 #[test]
 fn a_real_exit_127_is_inconclusive_and_only_a_confirmed_start_failure_blocks() {
     let mut p = Programs::new();

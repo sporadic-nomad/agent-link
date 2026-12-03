@@ -8,6 +8,8 @@ pub(crate) enum VersionLine {
         prefix: &'static str,
         suffix: &'static str,
     },
+    /// OpenCode 1.18.25 prints only the number. 2.4.2 prints `opencode v2.4.2`.
+    OpenCode,
     CursorBuild,
 }
 
@@ -15,6 +17,7 @@ impl VersionLine {
     fn number(self, line: &str) -> Option<&str> {
         let number = match self {
             Self::Number { prefix, suffix } => line.strip_prefix(prefix)?.strip_suffix(suffix)?,
+            Self::OpenCode => line.strip_prefix("opencode v").unwrap_or(line),
             Self::CursorBuild => {
                 let (date, hash) = line.split_once('-')?;
                 if hash.len() != 7
@@ -67,6 +70,7 @@ fn only_one_complete_driver_version_line_counts() {
         ("codex", "codex-cli 0.172.0", "0.172.0"),
         ("pi", "1.7.0", "1.7.0"),
         ("opencode", "opencode v2.4.2", "2.4.2"),
+        ("opencode", "1.18.25", "1.18.25"),
         ("antigravity", "1.5.20", "1.5.20"),
         ("cursor", "2026.11.13-eacade1", "2026.11.13"),
     ] {
@@ -83,4 +87,9 @@ fn only_one_complete_driver_version_line_counts() {
         }
         assert_eq!(format.parse("other 5.6.7"), None);
     }
+    // Each OpenCode format names one release, so one line of each is two releases.
+    let opencode = drivers.get("opencode").unwrap().version_line.unwrap();
+    assert_eq!(opencode.parse("1.18.25\nopencode v2.4.2"), None);
+    assert_eq!(opencode.parse("opencode 2.4.2"), None);
+    assert_eq!(opencode.parse("v2.4.2"), None);
 }

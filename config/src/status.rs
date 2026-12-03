@@ -45,7 +45,8 @@ pub struct CheckEvidence {
     /// Only the shared parser's version number.
     pub cli_version: Option<String>,
     /// The file that `cli_version` came from, if it stayed the same during the check. Pass
-    /// both in [`LaunchStatus`]: an extra account only launches this file.
+    /// both in [`LaunchStatus`]: an extra account and an OpenCode app session only launch
+    /// this file.
     pub checked_program: Option<ProgramIdentity>,
     /// Current separation evidence, including unreadable versions.
     pub blocked: Option<AccountBlock>,

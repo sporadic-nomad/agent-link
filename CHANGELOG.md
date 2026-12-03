@@ -67,10 +67,12 @@ format. Versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   status and model lookups using the resolved instance's executable, PATH and credentials.
   Extra-account probes check folder identity before each command and version evidence
   before checking sign-in. **OpenCode app sessions need a known CLI version**, or fail with
-  `MaterializeError::UnknownVersion`. OpenCode 2.4.2 ignores the profile's
-  `OPENCODE_PERMISSION`, so from 2.0 they add an allow-all V2 rule to the end of the
-  inherited `OPENCODE_CONFIG_CONTENT`, keeping its other settings. That rule was tested
-  live only for file reads. Config that can't take it fails with
+  `MaterializeError::UnknownVersion`, and like an extra account they only start the file
+  that it came from, or fail with `MaterializeError::UncheckedProgram`. Version checks read
+  both OpenCode 1.18.25's bare `1.18.25` and 2.4.2's `opencode v2.4.2`. OpenCode 2.4.2
+  ignores the profile's `OPENCODE_PERMISSION`, so from 2.0 they add an allow-all V2 rule to
+  the end of the inherited `OPENCODE_CONFIG_CONTENT`, keeping its other settings. That rule
+  was tested live only for file reads. Config that can't take it fails with
   `MaterializeError::Environment`. [Starting an instance](docs/workspace-crates.md#starting-an-instance)
 
 - `agent-link-config::resolve` resolves layered launch settings, account decisions and

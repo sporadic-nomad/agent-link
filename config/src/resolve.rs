@@ -44,8 +44,9 @@ pub struct LaunchStatus {
     /// The file that `cli_version` came from, from the same check
     /// ([`CheckEvidence::checked_program`](crate::CheckEvidence::checked_program)). **An extra
     /// account needs it** for every action except finding its program and checking its
-    /// version or status. A launch whose lookup finds any other file fails with
-    /// [`UncheckedProgram`](crate::MaterializeError::UncheckedProgram).
+    /// version or status, and **an OpenCode app session needs it**, because the version
+    /// decides its full-access setting. A launch whose lookup finds any other file fails
+    /// with [`UncheckedProgram`](crate::MaterializeError::UncheckedProgram).
     pub checked_program: Option<crate::ProgramIdentity>,
     /// Saved model-to-effort data specific to this instance.
     pub model_efforts: BTreeMap<String, Vec<String>>,
@@ -183,7 +184,8 @@ struct ResolvedInputs {
 pub struct ResolvedLaunch {
     pub(crate) version_line: Option<crate::version::VersionLine>,
     pub(crate) platform: crate::Platform,
-    /// The file whose version decided `account_decision`. Only used for extra accounts.
+    /// The file whose version decided `account_decision`, or an OpenCode app session's
+    /// full-access setting. Other launches don't use it.
     pub(crate) checked_program: Option<crate::ProgramIdentity>,
     profile: Arc<dyn AgentProfile>,
     inputs: ResolvedInputs,
@@ -258,7 +260,8 @@ impl ResolvedLaunch {
     pub fn account_decision(&self) -> Option<AccountDecision> {
         self.account_decision
     }
-    /// The file whose version decided [`account_decision`](Self::account_decision), from
+    /// The file whose version decided [`account_decision`](Self::account_decision), or an
+    /// OpenCode app session's full-access setting, from
     /// [`LaunchStatus::checked_program`]. `None` without a readable version. A
     /// [`CheckRunner`](crate::CheckRunner) of its own must only start this file for an
     /// extra account's model lookup.

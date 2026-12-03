@@ -91,10 +91,11 @@ pub enum MaterializeError {
     /// Current version evidence blocks the requested action.
     #[error(transparent)]
     Account(#[from] AccountBlock),
-    /// An extra account's program isn't the file whose version allowed it: the lookup
-    /// found another one, the file changed, or the resolution has no
+    /// The program isn't the file whose version allowed an extra account, or decided an
+    /// OpenCode app session's full-access setting: the lookup found another one, the file
+    /// changed, or the resolution has no
     /// [`checked_program`](crate::LaunchStatus::checked_program). Check the version again,
-    /// and resolve with that check's version and program.
+    /// and resolve with that check's version and program. Nothing was started.
     #[error("the program isn't the one whose version was checked")]
     UncheckedProgram,
     /// The referenced secret could not be read from its selected store.
@@ -219,9 +220,10 @@ pub(crate) fn folder_problem(
     AccountFolder::new(resolved, &context.env).ok()??.problem()
 }
 
-/// The exact file that a program lookup led to, so that an extra account only starts the
-/// file whose version allowed it. A later lookup can find another file, because `PATH` or
-/// a link changed, and a file can be replaced where it is.
+/// The exact file that a program lookup led to, so that an extra account, or an OpenCode
+/// app session, only starts the file whose version allowed it or decided its full-access
+/// setting. A later lookup can find another file, because `PATH` or a link changed, and a
+/// file can be replaced where it is.
 ///
 /// It's the real path, after links, with the file's size and modification time, and on
 /// Unix its device and inode. **A program that loads other files can still change without
@@ -266,7 +268,8 @@ pub struct StatusResult {
     /// Number extracted from exactly one complete driver version line.
     pub cli_version: Option<String>,
     /// The file that the version came from. `None` if it can't be read, or if it changed
-    /// during the check. Keep it with `cli_version`: an extra account needs both.
+    /// during the check. Keep it with `cli_version`: an extra account and an OpenCode app
+    /// session need both.
     pub checked_program: Option<ProgramIdentity>,
     /// Version evidence that blocks further extra-account actions, including sign-in.
     pub blocked: Option<AccountBlock>,
@@ -424,11 +427,18 @@ impl SettingsStore {
                 admit(resolved.account_decision())?;
             }
         }
+        let profile = resolved.profile();
+        let command = CommandPlan::new(resolved, action, &context.cwd)?;
+        // The setting that gives an OpenCode app session full access depends on the
+        // version, so like an extra account, it only starts the file that version came from.
+        let checked = checked.or_else(|| {
+            (matches!(command, CommandPlan::Rpc(_))
+                && crate::opencode::depends_on_version(&resolved.record().driver_id))
+            .then_some(resolved.checked_program.as_ref())
+        });
         if checked.is_some_and(|checked| checked.is_none()) {
             return Err(MaterializeError::UncheckedProgram);
         }
-        let profile = resolved.profile();
-        let command = CommandPlan::new(resolved, action, &context.cwd)?;
         let (mut env, without_inherited) =
             self.launch_env(resolved, context, &command, deadline)?;
         let mut options = ProgramOptions::default();

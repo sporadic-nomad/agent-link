@@ -568,6 +568,50 @@ exec /bin/sh -c "$4"
         assert!(!resolved.preview().env_keys.iter().any(|name| name == NAME));
     }
 
+    /// The version chooses an OpenCode app session's full-access setting, so like an extra
+    /// account, a main OpenCode session only starts the file that the version came from.
+    /// Other drivers' main sessions don't need one.
+    #[test]
+    fn opencode_sessions_only_start_the_file_whose_version_was_checked() {
+        let f = Fixture::new();
+        let root = f.root.path();
+        let checked = ProgramIdentity::of(&root.join("fixture-agent"));
+        assert!(checked.is_some());
+        let session = |id: &str, checked: &Option<ProgramIdentity>| {
+            let resolved = f.resolve_checked(id, Transport::AppSession, "1.18.25", checked.clone());
+            f.store
+                .materialize(&resolved, LaunchAction::Session, &f.context)
+        };
+        let unchecked = |result: Result<MaterializedLaunch, MaterializeError>| {
+            matches!(result, Err(MaterializeError::UncheckedProgram))
+        };
+        let lookups = || fs::read_to_string(root.join("shell-starts")).map_or(0, |s| s.len());
+
+        assert!(session("opencode", &checked).is_ok());
+        // Without a checked file, nothing is looked up.
+        let before = lookups();
+        assert!(unchecked(session("opencode", &None)));
+        assert_eq!(lookups(), before);
+        assert!(session("codex", &None).is_ok());
+
+        // `PATH` now leads to another file, as after installing another release elsewhere.
+        let other = root.join("other");
+        fs::create_dir(&other).unwrap();
+        fs::copy(root.join("fixture-agent"), other.join("fixture-agent")).unwrap();
+        let startup = root.join("startup");
+        let original = fs::read_to_string(&startup).unwrap();
+        let moved = original.replace(r#"PATH="$HOME""#, r#"PATH="$HOME/other""#);
+        assert_ne!(moved, original);
+        fs::write(&startup, moved).unwrap();
+        assert!(unchecked(session("opencode", &checked)));
+        assert!(session("codex", &checked).is_ok());
+        // Terminals don't choose their setting by version.
+        let terminal = f.resolve_checked("opencode", Transport::Terminal, "1.18.25", None);
+        let action = LaunchAction::Terminal(TerminalTrust::LeaveAll, SIZE);
+        assert!(f.store.materialize(&terminal, action, &f.context).is_ok());
+        assert!(!root.join("capture").exists());
+    }
+
     #[test]
     fn inherited_and_configured_values_survive_only_where_allowed() {
         let mut f = Fixture::new();
