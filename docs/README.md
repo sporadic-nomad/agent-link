@@ -114,6 +114,7 @@ These contracts guide host integration:
 6. [Async & Presentation](async-and-presentation.md) — `tokio` adapters, `attach_recovery`, `observers::ObserverHub`, and `transcript::Projector`.
 7. [Workspace Crates](workspace-crates.md) — `agent-link-config`, `agent-link-supervisor`, `agent-link-daemon`, and `agent-link-http`.
 8. [Recipes & Troubleshooting](recipes-and-troubleshooting.md) — safe child replacement, fixture capture (`examples/capture.rs`), testing rules, and common failure modes.
+9. [Adding an Agent](adding-an-agent.md) — the profile, its evidence, model lookup, driver and form fields, and tests for a new agent CLI.
 
 ## Compatibility Evidence
 

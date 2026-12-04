@@ -8,6 +8,12 @@ format. Versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### Added
 
+- [Adding an Agent](docs/adding-an-agent.md), a guide to adding an agent CLI: its profile,
+  compatibility evidence, model lookup, driver and form fields, and tests. It explains that
+  an empty `AgentProfile::efforts` doesn't mean that every effort is refused, that a profile
+  without evidence counts as untested, and that agents whose fields use the supported kinds
+  need no settings UI changes.
+
 - `agent-link-config::instance_binding` returns an instance's current conversation
   binding without resolving a launch. It ignores every setting that isn't part of the
   binding. A host that starts a launch it resolved earlier can use it to check that the
