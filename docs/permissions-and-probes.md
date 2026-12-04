@@ -281,7 +281,11 @@ match find_program(profile.launchers(), &EnvPolicy::default(), &options) {
   appear twice if the shell already had it, which doesn't change the result. **If the caller
   set no `PATH` and the login shell exports none, the lookup fails with `NoPath`.**
   `/bin/sh` would make one up, and that can include the working folder. This can happen
-  with `/bin/sh` as the login shell and `inherit: false` or a removed `PATH`.
+  with `/bin/sh` as the login shell and `inherit: false` or a removed `PATH`. If
+  `/bin/sh` automatically exports its default, as some BusyBox builds do, the lookup
+  verifies that the name was present before the script started. This check needs Linux
+  procfs and a system `grep` with NUL-delimited input. When it cannot confirm the name,
+  the lookup returns `NoPath`.
 - **What can be found:** only files that this user can execute. Aliases, shell functions,
   and empty or relative `PATH` entries are never used, but those entries stay in the
   returned `PATH`. **`~` isn't expanded.** With `export PATH="~/bin:$PATH"`, Bash can run
@@ -305,7 +309,7 @@ that the lookup couldn't tell, or that the program can't be used as `PATH` is no
 | `ShellFailed` | The shell, or the lookup it ran, failed |
 | `OutputTooLarge` | More than 64 KiB of normal or error output. The result holds `PATH` twice, so a `PATH` of about 32 KiB or more also causes this |
 | `TildeInPath` | The program is only in a `PATH` entry that starts with `~`. Bash may still be able to run it |
-| `NoPath` | The caller set no `PATH`, and the login shell doesn't export one |
+| `NoPath` | The caller set no `PATH`, and the lookup could not confirm one from the login shell |
 | `NoResult` | The shell finished without running the lookup |
 | `InvalidResult` | A damaged result, or one that doesn't match the caller's `PATH` settings or a second search |
 

@@ -12,7 +12,9 @@
 //! - A `PATH` that the caller set ([`EnvPolicy::configured_path`]) replaces the one from
 //!   startup files. An inherited one doesn't. `path_prepend` then goes in front.
 //! - If the caller set none, the login shell must export one. Otherwise the lookup fails,
-//!   because `/bin/sh` would make one up, and that can include the working folder.
+//!   because `/bin/sh` would make one up, and that can include the working folder. When
+//!   `/bin/sh` automatically exports the default, verification uses Linux procfs and
+//!   `grep` in a system directory. If verification fails, the lookup reports `NoPath`.
 //! - Only executable files are found. Aliases, shell functions, and empty or relative `PATH`
 //!   entries are never used, but those entries stay in the returned `PATH`. `~` isn't
 //!   expanded, although Bash can do that when it looks for a program. If nothing else was
@@ -142,7 +144,8 @@ pub enum ProgramError {
     /// although Bash can run programs from them. `$HOME` works in every shell.
     #[error("the program is only in a PATH entry that starts with ~, which isn't expanded")]
     TildeInPath,
-    /// The caller set no `PATH`, and the login shell doesn't export one.
+    /// The caller set no `PATH`, and the lookup couldn't confirm that the login shell
+    /// exported one.
     #[error("the login shell does not export a PATH")]
     NoPath,
     /// The login shell finished without running the lookup.
@@ -306,6 +309,11 @@ mod unix {
     ///   working folder. Only `export -p` shows the difference. Giving `PATH` a random value
     ///   first means that no other variable can look like it. This happens in a subshell.
     ///   `set +a` comes earlier, because an inherited `allexport` would export that value.
+    ///   Some BusyBox builds export their default and mark any assignment to `PATH`
+    ///   for export, even after `unset`. Detect that behavior with a second subshell.
+    ///   In that case, an absolute `grep` checks the shell's original Linux environment
+    ///   for the name, including an exported empty value. No value is printed or passed
+    ///   in argv. Without that check the lookup reports a missing `PATH`.
     /// - NUL separates the fields, because it can't be in any of them. Each field is
     ///   printed twice, so that text from another process can't get into one unnoticed.
     pub(super) const SCRIPT: &str = concat!(
@@ -314,9 +322,12 @@ mod unix {
         r#"for ref do eval "set -- \"\$@\" \"\${$ref-}\""; unset "$ref"; shift; done; "#,
         "final=${PATH-}; ",
         "case ${AGENT_LINK_LOOKUP_BASE+x} in x) final=$AGENT_LINK_LOOKUP_BASE;; ",
-        r#"*) case $(PATH=$marker$marker; export -p) in *"$marker$marker"*) ;; "#,
-        r#"*) printf "\000%s\000no PATH\000%s\000" "$marker" "$marker"; exit 0;; "#,
-        "esac;; esac; ",
+        r#"*) exported=; case $(PATH=$marker$marker; export -p) in *"$marker$marker"*) "#,
+        r#"case $(unset PATH; PATH=$marker$marker; export -p) in *"$marker$marker"*) "#,
+        r#"for grep in /usr/bin/grep /bin/grep; do if test -x "$grep"; then "#,
+        r#"if "$grep" -zq '^PATH=' "/proc/$$/environ" >/dev/null 2>&1; then exported=x; fi; "#,
+        r#"break; fi; done;; *) exported=x;; esac;; esac; "#,
+        r#"case $exported in "") printf "\000%s\000no PATH\000%s\000" "$marker" "$marker"; exit 0;; esac;; esac; "#,
         "case ${AGENT_LINK_LOOKUP_PREFIX+x} in ",
         "x) final=$AGENT_LINK_LOOKUP_PREFIX${final:+:$final};; esac; ",
         "unset AGENT_LINK_LOOKUP_BASE AGENT_LINK_LOOKUP_PREFIX; found=; ",

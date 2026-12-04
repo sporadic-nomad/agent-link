@@ -684,7 +684,10 @@ exit 1
     fn an_inherited_xtrace_never_shows_startup_files_in_the_version_output() {
         use agent_link::probe::*;
 
-        use super::common::startup::{Home, login_shells};
+        use super::common::{
+            isolated_bash,
+            startup::{Home, login_shells},
+        };
 
         if std::env::var_os(XTRACE_COPY).is_none() {
             let name = "unix::an_inherited_xtrace_never_shows_startup_files_in_the_version_output";
@@ -736,9 +739,12 @@ exit 1
                 .find_map(|line| line.strip_prefix("version-1 ["));
             line.expect(output).trim_end_matches(']').to_owned()
         };
-        for shell in login_shells() {
-            let what = &shell.path;
+        for mut shell in login_shells() {
             let home = Home::new();
+            if shell.name == "bash" {
+                shell.path = isolated_bash(&shell.path, home.dir());
+            }
+            let what = &shell.path;
             home.startup(&shell, &shell.export("STARTUP_KEY", SECRET));
             let output = version(&home, &env(&home), Some(what));
             assert!(!output.contains(SECRET), "{what}: {output}");

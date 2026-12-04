@@ -595,12 +595,28 @@ mod unix {
         ] {
             let prefix = "/s3cret-prefix";
             for with_path_var in [true, false] {
-                for mut command in sh_commands() {
-                    look_up(&mut command, SCRIPT, &["missing", "agent"])
+                let mut commands: Vec<_> = sh_commands()
+                    .into_iter()
+                    .map(|command| (command, SCRIPT.to_owned(), false))
+                    .collect();
+                if Path::new("/bin/bash").is_file() {
+                    // Enter POSIX mode after import. Bash refuses to import function
+                    // names that are special builtins if it starts in that mode.
+                    commands.push((
+                        Command::new("/bin/bash"),
+                        format!("POSIXLY_CORRECT=y; {SCRIPT}"),
+                        true,
+                    ));
+                }
+                for (mut command, script, imported_specials) in commands {
+                    look_up(&mut command, &script, &["missing", "agent"])
                         .env("SHELLOPTS", "xtrace")
                         .env(if with_path_var { PATH_VAR } else { "PATH" }, path)
                         .env(PREFIX_VAR, prefix);
-                    for name in ["[", "test", "printf", "set", "unset", "export", "exit"] {
+                    let specials = ["set", "unset", "export", "exit"]
+                        .into_iter()
+                        .filter(|_| imported_specials);
+                    for name in ["[", "test", "printf"].into_iter().chain(specials) {
                         let name = format!("BASH_FUNC_{name}%%");
                         command.env(name, format!("() {{ {body}; }}"));
                     }

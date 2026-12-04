@@ -503,6 +503,11 @@ explicit `.into()` becomes ambiguous.
   where connecting to an unused port can time out.
   [Ambient turns](docs/pty-ambient-turns.md#opencode)
 
+- Program lookup verifies that an exported `PATH` reached the lookup script when
+  `/bin/sh` automatically exports a default, as some BusyBox builds do. If it cannot
+  confirm an exported path, it returns `NoPath`.
+  [Finding a program](docs/permissions-and-probes.md#finding-a-program-program)
+
 - Corrected the documented cleanup scope for probes and model lookups. Windows
   process-tree cleanup is best effort and is skipped when the direct child's exit
   is already confirmed. Descendants can survive the lookup or check.

@@ -59,16 +59,19 @@ mod unix {
                 None => eprintln!("skipped: {name} is not installed"),
             }
         }
-        assert!(!shells.is_empty(), "none of {names:?} is installed");
         shells
     }
 
     fn posix_shells() -> Vec<Shell> {
-        installed(&["bash", "zsh"])
+        let shells = installed(&["bash", "zsh"]);
+        assert!(!shells.is_empty(), "no POSIX login shell is installed");
+        shells
     }
 
     fn all_shells() -> Vec<Shell> {
-        installed(&["bash", "zsh", "fish"])
+        let shells = installed(&["bash", "zsh", "fish"]);
+        assert!(!shells.is_empty(), "no login shell is installed");
+        shells
     }
 
     /// `text` as one word of a startup file.
@@ -875,7 +878,10 @@ mod unix {
             };
             let f = Fixture::new();
             let (prefix, _) = f.tool("prefix", "agent", "prefix");
-            let options = f.options(&shell);
+            let mut options = f.options(&shell);
+            if shell.name == "bash" {
+                options.shell = Some(super::common::isolated_bash(&shell.path, f.root.path()));
+            }
             for script in scripts {
                 f.startup(&shell, script);
                 for shell_options in ["", "allexport", "allexport:xtrace", "errexit:nounset"] {

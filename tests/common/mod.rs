@@ -29,6 +29,30 @@ use agent_link::shell::ShellSpec;
 use agent_link::{Event, PtySize, SpawnMode, SpawnSpec, Terminal};
 use crossbeam_channel::{Receiver, RecvTimeoutError};
 
+/// Runs the fixture's Bash startup file without system-wide profile scripts. Keep the
+/// login and interactive flags because they can change Bash's option semantics.
+#[cfg(all(unix, feature = "agent"))]
+pub fn isolated_bash(shell: &str, root: &Path) -> String {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::Builder::new()
+        .prefix("fixture-bash-")
+        .tempdir_in(root)
+        .expect("temp dir")
+        .keep();
+    let wrapper = dir.join("bash");
+    let shell = agent_link::agent::ShellKind::Posix.quote(shell).unwrap();
+    let script = format!(
+        r#"#!/bin/sh
+if [ "$#" -ne 4 ] || [ "$1:$2:$3" != "-l:-i:-c" ]; then exit 2; fi
+exec {shell} --noprofile --norc -l -i -c 'if [[ -f $HOME/.bash_profile ]]; then builtin source "$HOME/.bash_profile"; fi; '"$4""#
+    );
+    std::fs::write(&wrapper, script).expect("write fixture shell");
+    std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755))
+        .expect("chmod fixture shell");
+    wrapper.to_str().unwrap().to_owned()
+}
+
 /// How long any single wait may take before the test fails.
 pub const WAIT: Duration = Duration::from_secs(5);
 
