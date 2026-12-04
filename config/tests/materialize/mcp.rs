@@ -360,6 +360,37 @@ fn add_stdio(
 }
 
 #[test]
+fn a_shared_conflict_stops_launches_before_secret_reads() {
+    let mut f = Fixture::new();
+    let (files, _) = with_servers(&mut f);
+    f.settings.mcp_servers.get_mut(&files).unwrap().display_name = PRIVATE.to_owned() + " tools";
+    let reads = || f.secrets.reads.load(std::sync::atomic::Ordering::SeqCst);
+    let before = reads();
+    let terminal = LaunchAction::Terminal(TerminalTrust::AnswerAll, SIZE);
+    for (transport, action) in [
+        (Transport::AppSession, LaunchAction::Session),
+        (Transport::Terminal, terminal),
+    ] {
+        let error = make(&f, "claude", transport, action).unwrap_err();
+        let shown = format!("{error} {error:?}");
+        assert!(!shown.contains(PRIVATE), "{shown}");
+        assert!(matches!(error, MaterializeError::McpConflict(ids) if ids == [files.clone()]));
+        assert_eq!(reads(), before);
+    }
+    assert!(make(&f, "claude", Transport::Terminal, LaunchAction::Status).is_ok());
+    assert_eq!(reads(), before);
+    let claude = InstanceId::new("claude").unwrap();
+    f.settings
+        .instances
+        .get_mut(&claude)
+        .unwrap()
+        .disabled_mcp_servers
+        .insert(files);
+    session(&f, "claude");
+    assert_eq!(reads(), before + 1);
+}
+
+#[test]
 fn a_conflict_stops_only_sessions_and_terminals() {
     let mut f = Fixture::new();
     // Claude would expand it.

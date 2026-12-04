@@ -119,7 +119,6 @@ impl Change<'_> {
         };
         check_server(&server).map_err(|(field, problem)| invalid(&id, field, problem))?;
         let is_new = old.is_none();
-        self.settings.mcp_servers.insert(id.clone(), server);
         // New secret values count, because they're known now. Kept ones are checked again
         // at each launch.
         let pending: BTreeMap<_, _> = self
@@ -127,7 +126,8 @@ impl Change<'_> {
             .iter()
             .map(|write| (&write.reference.id, write.value.expose()))
             .collect();
-        crate::mcp::check_shared(&self.settings, &pending)?;
+        crate::mcp::check_edit(&self.settings, &id, &server, &pending)?;
+        self.settings.mcp_servers.insert(id.clone(), server);
         if is_new {
             self.created_mcp_server = Some(id);
         }

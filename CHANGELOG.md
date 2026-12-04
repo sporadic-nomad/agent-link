@@ -18,7 +18,10 @@ format. Versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 - `agent-link-config` saves, replaces and removes MCP servers, and turns them on or off
   for each instance. A save checks the document's rules and `agent-link`'s shared limits
-  for all servers together, with every value that the change sets. Secret values follow
+  for the changed server, including every value the change sets, and checks its name
+  and size against the rest of the configuration. Schema version 4 preserves existing
+  MCP data and allows one server to be repaired at a time. Shared conflicts block the
+  affected sessions and terminals before any secrets are read. Secret values follow
   the instance variables' rules. Each `previous_name` links to one saved entry, and a
   new scheme, host or port (compared as parsed URLs) needs every secret header again
   (`ChangeProblem::NewOrigin`). One agent's own rules never stop a save or a check: the

@@ -102,6 +102,10 @@ impl AgentSettings {
     /// [`check_app_sessions`](AgentInstanceConfig::check_app_sessions). When a variable is
     /// added or changed, also use [`check_name`](agent_link::final_env::check_name).
     ///
+    /// MCP attachment rules apply when changing a server through
+    /// [`SettingsStore::mutate`](crate::SettingsStore::mutate) and when starting a session
+    /// or terminal. The document check accepts legacy MCP settings for repair.
+    ///
     /// To save a change, use
     /// [`SettingsStore::json_to_save`](crate::SettingsStore::json_to_save) instead. It
     /// leaves out new drivers' unchanged instances, which can put this document over a limit.

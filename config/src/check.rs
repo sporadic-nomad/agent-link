@@ -218,8 +218,6 @@ pub(crate) fn to_json(
             return invalid(SettingsPlace::McpServer { id, field }, problem);
         }
     }
-    // Then `agent-link`'s limits for all of them together, without secret values.
-    crate::mcp::check_shared(settings, &Default::default())?;
     // Only now is it safe to copy the settings. Before the checks, a value that's nested
     // too deeply could overflow the stack.
     let json = if left_out.is_empty() {
@@ -464,8 +462,8 @@ pub(crate) fn check_json(value: &Value) -> Result {
     Ok(())
 }
 
-/// Checks this document's own rules for one server. `agent-link`'s shared limits for all
-/// servers come after these, in `mcp::check_shared`, and must never be copied here.
+/// Checks this document's own rules for one server. Tool attachment limits apply to MCP
+/// edits and launches.
 pub(crate) fn check_server(server: &McpServerConfig) -> InField {
     let at = |field| move |problem| (field, problem);
     check_text(&server.display_name).map_err(at("display_name"))?;

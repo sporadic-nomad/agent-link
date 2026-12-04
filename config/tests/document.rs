@@ -136,14 +136,14 @@ fn new_document<'a>(drivers: impl IntoIterator<Item = &'a str>) -> Value {
         .map(|driver| (driver.to_owned(), new_instance(driver)))
         .collect();
     json!({
-        "schema_version": 3,
+        "schema_version": 4,
         "roles": {},
         "instances": instances,
         "mcp_servers": {},
     })
 }
 
-/// Version 3 with every kind of value, two unknown drivers, and an unknown role and field.
+/// Version 4 with every kind of value, two unknown drivers, and an unknown role and field.
 /// It has a secret reference in each place that can save one, with and without a store.
 /// **If this has to change, the schema version must too, with a step to upgrade the old one.**
 fn full_document() -> Value {
@@ -274,7 +274,7 @@ fn parse(json: &str) -> Value {
 
 #[test]
 fn a_first_start_saves_the_defaults_as_revision_1() {
-    assert_eq!(SCHEMA_VERSION, 3);
+    assert_eq!(SCHEMA_VERSION, 4);
     let repository = MemoryRepository::empty();
     let store = store_with(&repository, &["robot"]);
     let (revision, settings) = ready(&store);
@@ -620,21 +620,21 @@ fn a_newer_schema_locks_settings_whatever_else_they_hold() {
         document.to_string()
     };
     let max = u32::MAX;
-    assert_locks(&newer(4), Some(4), LockReason::NewerSchema);
+    assert_locks(&newer(5), Some(5), LockReason::NewerSchema);
     assert_locks(&newer(max.into()), Some(max), LockReason::NewerSchema);
     // It's still newer, but it doesn't fit the type.
     let too_large = u64::from(max) + 1;
     assert_locks(&newer(too_large), None, LockReason::NewerSchema);
     assert_locks(&newer(u64::MAX), None, LockReason::NewerSchema);
 
-    let unlike_ours = r#"{"agents":[{"a":1,"a":2}],"schema_version":4}"#;
-    assert_locks(unlike_ours, Some(4), LockReason::NewerSchema);
+    let unlike_ours = r#"{"agents":[{"a":1,"a":2}],"schema_version":5}"#;
+    assert_locks(unlike_ours, Some(5), LockReason::NewerSchema);
     let deep = format!("{}{}", "[".repeat(500), "]".repeat(500));
-    let deep = format!(r#"{{"deep":{deep},"schema_version":4}}"#);
-    assert_locks(&deep, Some(4), LockReason::NewerSchema);
+    let deep = format!(r#"{{"deep":{deep},"schema_version":5}}"#);
+    assert_locks(&deep, Some(5), LockReason::NewerSchema);
     let long = "x".repeat(MAX_DOCUMENT_BYTES);
-    let long = format!(r#"{{"long":"{long}","schema_version":4}}"#);
-    assert_locks(&long, Some(4), LockReason::NewerSchema);
+    let long = format!(r#"{{"long":"{long}","schema_version":5}}"#);
+    assert_locks(&long, Some(5), LockReason::NewerSchema);
 }
 
 #[test]
@@ -725,7 +725,7 @@ fn a_missing_or_unknown_field_in_any_schema_type_locks_settings() {
     for pointer in &found {
         let mut unknown = document.clone();
         unknown.pointer_mut(pointer).unwrap()["unexpected"] = json!(null);
-        assert_locks(&unknown.to_string(), Some(3), LockReason::Invalid);
+        assert_locks(&unknown.to_string(), Some(4), LockReason::Invalid);
         // The types refuse it too, and not only a load.
         assert!(serde_json::from_value::<AgentSettings>(unknown).is_err());
 
@@ -740,7 +740,7 @@ fn a_missing_or_unknown_field_in_any_schema_type_locks_settings() {
             let mut missing = document.clone();
             let object = missing.pointer_mut(pointer).unwrap().as_object_mut();
             object.unwrap().remove(key);
-            let version = (key != "schema_version").then_some(3);
+            let version = (key != "schema_version").then_some(4);
             assert_locks(&missing.to_string(), version, LockReason::Invalid);
         }
     }
@@ -762,7 +762,7 @@ fn a_secret_entry_cannot_contain_plain_text() {
     let repository = MemoryRepository::with_row(1, document(&secret("")));
     ready(&store(&repository));
     for extra in [r#","value":"hidden-text""#, r#","value":null"#] {
-        assert_locks(&document(&secret(extra)), Some(3), LockReason::Invalid);
+        assert_locks(&document(&secret(extra)), Some(4), LockReason::Invalid);
     }
     for entry in [
         r#""hidden-text""#,
@@ -778,7 +778,7 @@ fn a_secret_entry_cannot_contain_plain_text() {
         r#"{"kind":"other","value":"x"}"#,
         r#"{"value":"x"}"#,
     ] {
-        assert_locks(&document(entry), Some(3), LockReason::Invalid);
+        assert_locks(&document(entry), Some(4), LockReason::Invalid);
     }
 }
 
@@ -810,7 +810,7 @@ fn anything_that_saving_would_change_locks_settings() {
         ),
         (r#"{"kind":"plain","value":null}"#, r#"["plain",null]"#),
     ] {
-        assert_locks(&replaced(from, to), Some(3), LockReason::Invalid);
+        assert_locks(&replaced(from, to), Some(4), LockReason::Invalid);
     }
     // The whole document, with its values in order.
     let list = r#"[1,{},{},{}]"#;
@@ -832,7 +832,7 @@ fn json_that_is_nested_too_deeply_locks_settings() {
     };
     ready(&store(&MemoryRepository::with_row(1, deep(100))));
     for depth in [200, 10_000] {
-        assert_locks(&deep(depth), Some(3), LockReason::Invalid);
+        assert_locks(&deep(depth), Some(4), LockReason::Invalid);
     }
 }
 
@@ -850,7 +850,7 @@ fn invalid_ids_lock_settings() {
     ] {
         let changed = good.replacen(from, to, 1);
         assert_ne!(changed, good, "{from}");
-        assert_locks(&changed, Some(3), LockReason::Invalid);
+        assert_locks(&changed, Some(4), LockReason::Invalid);
     }
 }
 
@@ -861,7 +861,7 @@ fn the_saved_text_can_be_exactly_the_largest_size() {
     assert_eq!(text.len(), MAX_DOCUMENT_BYTES);
     ready(&store(&MemoryRepository::with_row(1, text.clone())));
     text.push(' ');
-    assert_locks(&text, Some(3), LockReason::Invalid);
+    assert_locks(&text, Some(4), LockReason::Invalid);
 }
 
 // Store errors and unknown results
@@ -1242,7 +1242,7 @@ fn version_1_settings_keep_every_model_and_effort() {
     let repository = MemoryRepository::with_row(6, document.to_string());
     let store = store(&repository);
     let (revision, settings) = ready(&store);
-    assert_eq!((revision, settings.schema_version), (7, 3));
+    assert_eq!((revision, settings.schema_version), (7, 4));
     assert_eq!(serde_json::to_value(&settings).unwrap(), expected);
     let (revision, saved) = repository.row().unwrap();
     assert_eq!((revision, parse(&saved)), (7, expected));
@@ -1334,7 +1334,7 @@ fn version_2_secrets_keep_their_references_in_any_store_of_their_kind() {
     let repository = MemoryRepository::with_row(6, version_2_document().to_string());
     let store = store(&repository);
     let (revision, settings) = ready(&store);
-    assert_eq!((revision, settings.schema_version), (7, 3));
+    assert_eq!((revision, settings.schema_version), (7, 4));
     // A plain value that looks like a secret is never changed.
     assert_eq!(serde_json::to_value(&settings).unwrap(), expected);
     let (revision, saved) = repository.row().unwrap();
@@ -1379,7 +1379,7 @@ fn a_saved_choice_always_has_a_model_and_an_effort_or_null() {
     }
     for choice in wrong_choices() {
         let document = with(&choice);
-        assert_locks(&document.to_string(), Some(3), LockReason::Invalid);
+        assert_locks(&document.to_string(), Some(4), LockReason::Invalid);
         // The types refuse it too, and not only a load.
         let read = serde_json::from_value::<AgentSettings>(document);
         assert!(read.is_err(), "{choice}");

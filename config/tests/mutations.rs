@@ -946,7 +946,8 @@ fn locked_settings_are_never_changed() {
         (r#"{ "schema_version": 1 }"#, LockReason::Invalid),
         (r#"{ "schema_version": 2 }"#, LockReason::Invalid),
         (r#"{ "schema_version": 3 }"#, LockReason::Invalid),
-        (r#"{ "schema_version": 4 }"#, LockReason::NewerSchema),
+        (r#"{ "schema_version": 4 }"#, LockReason::Invalid),
+        (r#"{ "schema_version": 5 }"#, LockReason::NewerSchema),
     ] {
         let engine = Engine::without_accounts();
         engine.repository.put(7, json);

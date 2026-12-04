@@ -1,8 +1,8 @@
-//! MCP servers as `agent-link` sees them. Saves check the limits that every backend shares.
-//! Snapshots show each instance's conflicts with its backend's own rules, without secret
+//! MCP servers as `agent-link` sees them. MCP edits check the limits every backend shares.
+//! Snapshots show each instance's conflicts with shared and backend rules, without secret
 //! values. Sessions and terminals check both again with the values, so a conflict never
-//! stops a status check, a model lookup or a sign-in. Every rule comes from `agent-link`'s
-//! pure checks, never a copy.
+//! stops a status check, a model lookup or a sign-in. Server validation uses
+//! `agent-link`'s pure checks.
 //!
 //! Agents see a server's `display_name`, never its ID. IDs are random and never reused.
 
@@ -11,7 +11,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use agent_link::agent::AgentProfile;
 use agent_link::env::same_key;
 use agent_link::tools::{
-    AgentTools, MAX_CONFIGURATION_BYTES, McpBackend, McpServer, ToolPart, ToolRule, ToolTransport,
+    AgentTools, MAX_CONFIGURATION_BYTES, MAX_TOOLS, McpBackend, McpServer, ToolPart, ToolRule,
+    ToolTransport,
 };
 
 use crate::check::{InvalidSettings, MAX_VALUE_BYTES, SettingsPlace, SettingsProblem};
@@ -160,37 +161,46 @@ fn tools<'a, E>(
     Ok(tools)
 }
 
-/// Checks every server in the document against the limits that every backend shares, as
-/// one group, so that any instance can attach any of them. A secret's value is empty,
-/// unless `pending` has it because this change sets it. **Only a launch knows the others.**
-pub(crate) fn check_shared(
+/// Checks one replacement, including the new secret values. An existing over-budget
+/// document can be repaired in stages, provided the replacement doesn't increase its
+/// known size. Unchanged servers may still have conflicts that prevent attachment.
+pub(crate) fn check_edit(
     settings: &AgentSettings,
+    id: &McpServerId,
+    server: &McpServerConfig,
     pending: &BTreeMap<&SecretId, &str>,
 ) -> Result<(), InvalidSettings> {
+    let invalid = |field, problem| InvalidSettings {
+        place: SettingsPlace::McpServer {
+            id: id.clone(),
+            field,
+        },
+        problem,
+    };
     let mut secret = |_, reference: &SecretRef| {
         let known = pending.get(&reference.id).copied().unwrap_or_default();
         Ok::<_, ()>(Some(known.to_owned()))
     };
-    let tools = tools(settings.mcp_servers.values(), &mut secret).expect("never fails");
-    let Err(problem) = tools.check() else {
-        return Ok(());
-    };
-    let ids: Vec<_> = settings.mcp_servers.keys().collect();
-    let server = problem.server.and_then(|index| ids.get(index));
-    let (field, why) = settings_problem(problem.part, problem.rule);
-    // Too many servers is about the whole document, as its own rule is.
-    let whole = (problem.part, problem.rule) == (ToolPart::Tools, ToolRule::TooMany);
-    let place = match server {
-        Some(&id) if !whole => SettingsPlace::McpServer {
-            id: id.clone(),
-            field,
-        },
-        _ => SettingsPlace::Document,
-    };
-    Err(InvalidSettings {
-        place,
-        problem: why,
-    })
+    let tool = tools([server], &mut secret).expect("never fails");
+    tool.check().map_err(|error| {
+        let (field, problem) = settings_problem(error.part, error.rule);
+        invalid(field, problem)
+    })?;
+    if settings
+        .mcp_servers
+        .iter()
+        .any(|(other_id, other)| other_id != id && other.display_name == server.display_name)
+    {
+        return Err(invalid("display_name", SettingsProblem::Duplicate));
+    }
+    let before: usize = settings.mcp_servers.values().map(known_bytes).sum();
+    let replaced = settings.mcp_servers.get(id).map_or(0, known_bytes);
+    let new_secrets: usize = pending.values().map(|value| value.len()).sum();
+    let after = before - replaced + known_bytes(server) + new_secrets;
+    if after > MAX_CONFIGURATION_BYTES && after > before {
+        return Err(invalid("transport", SettingsProblem::TooLarge));
+    }
+    Ok(())
 }
 
 /// The saved field and document problem for one of `agent-link`'s.
@@ -290,14 +300,49 @@ pub(crate) fn enabled<'a>(
     ids.filter(|id| is_on(settings, instance, id))
 }
 
-/// Every server that breaks the backend's own rules, or forwards a variable that `managed`
-/// says the launch decides. Secret entries are left out, because their values aren't
-/// known.
+/// Shared problems known without reading secrets. Exact duplicate names conflict if
+/// selected together. An over-budget selection can be repaired by reducing any server's
+/// contribution, so it names the entire selection.
+pub(crate) fn shared_conflicts(servers: &[(McpServerId, McpServerConfig)]) -> Vec<McpServerId> {
+    let bytes: usize = servers.iter().map(|(_, server)| known_bytes(server)).sum();
+    if bytes > MAX_CONFIGURATION_BYTES || servers.len() > MAX_TOOLS {
+        return servers.iter().map(|(id, _)| id.clone()).collect();
+    }
+    let mut empty = |_, _: &SecretRef| Ok::<_, ()>(Some(String::new()));
+    let configs = servers.iter().map(|(_, server)| server);
+    if tools(configs, &mut empty)
+        .expect("never fails")
+        .check()
+        .is_ok()
+    {
+        return Vec::new();
+    }
+    let mut names = BTreeMap::new();
+    let mut found = BTreeSet::new();
+    for (id, server) in servers {
+        let name = &server.display_name;
+        if let Some(other) = names.insert(name, id) {
+            found.extend([other, id]);
+        }
+        let tool = tools([server], &mut empty).expect("never fails");
+        if tool.check().is_err() {
+            found.insert(id);
+        }
+    }
+    found.into_iter().cloned().collect()
+}
+
+/// Every server that breaks shared or backend rules, or forwards a variable that
+/// `managed` says the launch decides. Secret values are unknown.
 pub(crate) fn conflicts(
     servers: &[(McpServerId, McpServerConfig)],
     backend: McpBackend,
     managed: &dyn Fn(&str) -> bool,
 ) -> Result<(), Vec<McpServerId>> {
+    let shared = shared_conflicts(servers);
+    if !shared.is_empty() && shared.len() == servers.len() {
+        return Err(shared);
+    }
     let mut found: BTreeSet<usize> = forwarded(servers, backend)
         .filter(|(_, name)| managed(name))
         .map(|(at, _)| at)
@@ -307,10 +352,12 @@ pub(crate) fn conflicts(
         let configs = at.iter().map(|&at| &servers[at].1);
         tools(configs, &mut omit).expect("never fails")
     }));
-    if found.is_empty() {
+    let mut ids: BTreeSet<_> = found.into_iter().map(|at| servers[at].0.clone()).collect();
+    ids.extend(shared);
+    if ids.is_empty() {
         return Ok(());
     }
-    Err(found.into_iter().map(|at| servers[at].0.clone()).collect())
+    Err(ids.into_iter().collect())
 }
 
 /// The positions of every server that breaks the backend's own rules, alone or with any

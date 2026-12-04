@@ -118,9 +118,9 @@ pub enum MaterializeError {
     /// needs one. Check the version again and resolve with it. Nothing was started.
     #[error("the installed version is needed to start this app session")]
     UnknownVersion,
-    /// With their secret values, these MCP servers break a limit that every agent shares,
-    /// or this agent's own rules. Turn one off for this instance, or change it. The values
-    /// are never shown. Nothing was started.
+    /// These MCP servers break a shared attachment rule or this agent's own rules.
+    /// Turn one off for this instance, or change it. The values are never shown. Nothing
+    /// was started.
     #[error("these MCP servers can't be used with this agent: {}", server_list(.0))]
     McpConflict(Vec<crate::McpServerId>),
     /// The private files that give the agent its MCP servers couldn't be written.
@@ -479,6 +479,14 @@ impl SettingsStore {
         });
         if checked.is_some_and(|checked| checked.is_none()) {
             return Err(MaterializeError::UncheckedProgram);
+        }
+        if let (CommandPlan::Rpc(_) | CommandPlan::Direct { .. }, Some(launch)) =
+            (&command, resolved.mcp())
+        {
+            let conflicts = crate::mcp::shared_conflicts(&launch.servers);
+            if !conflicts.is_empty() {
+                return Err(MaterializeError::McpConflict(conflicts));
+            }
         }
         let (mut env, without_inherited) =
             self.launch_env(resolved, context, &command, deadline)?;

@@ -699,17 +699,13 @@ fn server_text_is_within_the_limit() {
         ("a\0", Some(SettingsProblem::Nul)),
         (&too_long, Some(SettingsProblem::TooLarge)),
     ] {
-        // The document's own limits come first. Within them, these break `agent-link`'s.
-        let expected =
-            |server, field, otherwise| in_server(server, field, problem.unwrap_or(otherwise));
+        let expected = |server, field| problem.map_or(Ok(()), |it| in_server(server, field, it));
         let name = after_server("files", |server| server.display_name = text.into());
-        let invalid = SettingsProblem::InvalidServerName;
-        assert_eq!(name, expected("files", "display_name", invalid));
+        assert_eq!(name, expected("files", "display_name"));
         let executable = after_stdio(|executable, _, _| *executable = text.into());
-        let invalid = SettingsProblem::InvalidProgram;
-        assert_eq!(executable, expected("files", "executable", invalid));
+        assert_eq!(executable, expected("files", "executable"));
         let url = after_http(|url, _| *url = text.into());
-        assert_eq!(url, expected("search", "url", SettingsProblem::InvalidUrl));
+        assert_eq!(url, expected("search", "url"));
         // An argument can be blank.
         let args = after_stdio(|_, args, _| *args = vec!["--ok".into(), text.into()]);
         let problem = problem.filter(|problem| *problem != SettingsProblem::Blank);

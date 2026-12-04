@@ -26,7 +26,8 @@ use crate::settings::AgentSettings;
 pub type UpgradeStep = fn(&mut Map<String, Value>);
 
 /// The steps, in order. The first one upgrades version 1.
-pub(crate) const UPGRADES: &[UpgradeStep] = &[join_model_choices, record_secret_stores];
+pub(crate) const UPGRADES: &[UpgradeStep] =
+    &[join_model_choices, record_secret_stores, keep_mcp_settings];
 
 /// Version 1 had a `model`, and `model_options` with at most its `effort`. Version 2 has
 /// one `model_choice` instead, **which it needs.** An instance that version 1 doesn't
@@ -128,6 +129,10 @@ fn record_store(value: &mut Value) {
         reference.insert("store".into(), Value::Null);
     }
 }
+
+/// Version 4 keeps MCP data as saved. Shared attachment checks belong to MCP edits
+/// and launches, so older values can be repaired without locking the whole document.
+fn keep_mcp_settings(_: &mut Map<String, Value>) {}
 
 /// The version that all these steps lead to.
 pub(crate) const fn current_version(upgrades: &[UpgradeStep]) -> u32 {
@@ -308,13 +313,16 @@ impl SettingsStore {
         }
     }
 
-    /// Checks changed settings, and returns the text to save. **Never save any other
+    /// Checks the document and returns the text to save. **Never save any other
     /// text.** This doesn't save it. `added` must be from the load that the change was
     /// based on.
     ///
     /// The text leaves out each added instance that hasn't changed, unless a saved role
     /// uses it, and the next load adds it again. So however many drivers are new, they can't
     /// put other changes over a limit.
+    ///
+    /// The document check accepts legacy MCP settings for repair. Use
+    /// [`SettingsStore::mutate`] for MCP changes that must satisfy attachment rules.
     pub fn json_to_save(
         &self,
         settings: &AgentSettings,

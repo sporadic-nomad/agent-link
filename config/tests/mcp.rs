@@ -413,6 +413,77 @@ fn each_instance_turns_servers_on_and_off_for_itself() {
 // Shared limits
 
 #[test]
+fn schema_three_mcp_settings_upgrade_without_losing_data_and_can_be_repaired() {
+    let f = Fixture::new();
+    let files = f.add(stdio("files", &[], json!([set("TOKEN", true, PRIVATE)])));
+    let search = f.add(http("search", "https://example.com", json!([])));
+    let (revision, mut old) = f.row();
+    old["schema_version"] = json!(3);
+    old["mcp_servers"][files.as_str()]["display_name"] = json!("Local tools");
+    old["mcp_servers"][search.as_str()]["transport"]["url"] = json!("ftp://example.com");
+    f.repository.put(revision + 1, old.to_string());
+
+    assert_eq!(f.settings().schema_version, 4);
+    let mut expected = old;
+    expected["schema_version"] = json!(4);
+    assert_eq!(f.row(), (revision + 2, expected.clone()));
+    let conflicts = |driver| f.row_errors(driver)[0]["mcp_server_ids"].clone();
+    let mut both = [files.clone(), search.clone()];
+    both.sort();
+    assert_eq!(conflicts("claude"), json!(both));
+    assert!(f.row_errors("robot").is_empty());
+
+    invalid(
+        "display_name",
+        SettingsProblem::InvalidServerName,
+        f.refuse(of(&files, stdio("Local tools", &[], json!([])))),
+    );
+    f.change(turn("claude", &search, false));
+    assert_eq!(conflicts("claude"), json!([files]));
+    let repair = stdio("local_tools", &[], json!([keep("TOKEN", true)]));
+    f.change(of(&files, repair));
+    assert!(f.row_errors("claude").is_empty());
+    assert_eq!(conflicts("codex"), json!([search]));
+    assert_eq!(
+        f.server(&files)["transport"]["environment"],
+        expected["mcp_servers"][files.as_str()]["transport"]["environment"],
+    );
+    assert_eq!(f.server(&search), expected["mcp_servers"][search.as_str()],);
+    f.change(of(
+        &search,
+        http("search", "https://example.com", json!([])),
+    ));
+    assert!(f.row_errors("codex").is_empty());
+}
+
+#[test]
+fn an_over_budget_legacy_group_can_be_repaired_in_stages() {
+    let f = Fixture::new();
+    let big = "x".repeat(24 * 1024);
+    let first = f.add(stdio("first", &[&big], json!([])));
+    let second = f.add(stdio("second", &[&big], json!([])));
+    let third = f.add(stdio("third", &[], json!([])));
+    let (revision, mut old) = f.row();
+    old["schema_version"] = json!(3);
+    old["mcp_servers"][third.as_str()]["transport"]["args"] = json!([big]);
+    f.repository.put(revision + 1, old.to_string());
+    f.settings();
+    let ids = |driver| f.row_errors(driver)[0]["mcp_server_ids"].clone();
+    let mut all = [first.clone(), second.clone(), third.clone()];
+    all.sort();
+    assert_eq!(ids("claude"), json!(all));
+    invalid(
+        "transport",
+        SettingsProblem::TooLarge,
+        f.refuse(stdio("fourth", &[], json!([]))),
+    );
+    f.change(of(&first, stdio("first", &[&big[1024..]], json!([]))));
+    assert_eq!(ids("claude"), json!(all));
+    f.change(of(&second, stdio("second", &[], json!([]))));
+    assert!(f.row_errors("claude").is_empty());
+}
+
+#[test]
 fn every_shared_limit_stops_a_save() {
     use SettingsProblem as P;
     let f = Fixture::new();
