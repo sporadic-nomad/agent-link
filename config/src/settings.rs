@@ -38,8 +38,9 @@ pub struct AgentSettings {
     /// for drivers that this version doesn't know are kept.
     pub instances: BTreeMap<InstanceId, AgentInstanceConfig>,
     /// The MCP servers. Their own rules and `agent-link`'s shared limits are checked here,
-    /// without secret values. Each backend's own rules are checked when a launch is
-    /// resolved, and again with the secret values when it's materialized.
+    /// without secret values. Resolving a launch only selects them. Each backend's own
+    /// rules are shown in the snapshot without secret values, and checked with them when a
+    /// session or terminal is materialized, so a conflict never stops another action.
     pub mcp_servers: BTreeMap<McpServerId, McpServerConfig>,
 }
 

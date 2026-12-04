@@ -546,8 +546,13 @@ impl SettingsStore {
                     return Err(MaterializeError::InvalidLaunch);
                 }
                 // The adapter sets the tools' variables, and the launch owns their files.
+                // Tool options go before the profile's own `--` and the operands after it,
+                // as `AgentTools::rpc_launch` places them.
                 if let Some((backend, tools)) = &tools {
+                    let end = profile.options_end(&launch.args).min(launch.args.len());
+                    let operands = launch.args.split_off(end);
                     launch = tools.configure_rpc(*backend, launch).map_err(tools_error)?;
+                    launch.args.extend(operands);
                 }
                 let mut spec = RpcSpawnSpec::new(launch, &context.cwd);
                 spec.env = env;

@@ -75,6 +75,8 @@ pub struct TestProfile {
     pub terminal_env_defaults: &'static [&'static str],
     /// Its MCP mapping, the same for both kinds of launch.
     pub mcp: Option<agent_link::tools::McpBackend>,
+    /// Operands that its RPC launches end with, after a `--`.
+    pub rpc_operands: &'static [&'static str],
 }
 
 impl TestProfile {
@@ -280,6 +282,12 @@ impl AgentProfile for TestProfile {
             launch.args.push(program.into());
         }
         launch.env = pairs(self.rpc_env);
+        if !self.rpc_operands.is_empty() {
+            launch.args.push("--".into());
+            launch
+                .args
+                .extend(self.rpc_operands.iter().map(|it| (*it).into()));
+        }
         Ok(launch)
     }
 }

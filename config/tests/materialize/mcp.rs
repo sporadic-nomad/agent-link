@@ -372,6 +372,17 @@ fn a_codex_server_never_changes_what_the_launch_decides() {
     session(&f, "claude");
 }
 
+fn conflict_of(f: &Fixture, id: &str, transport: Transport) -> Vec<McpServerId> {
+    let action = match transport {
+        Transport::Terminal => LaunchAction::Terminal(TerminalTrust::AnswerAll, SIZE),
+        _ => LaunchAction::Session,
+    };
+    match make(f, id, transport, action) {
+        Err(MaterializeError::McpConflict(ids)) => ids,
+        other => panic!("{id}: {other:?}"),
+    }
+}
+
 #[test]
 fn reading_stops_once_the_values_are_too_large() {
     let mut f = Fixture::new();
@@ -381,13 +392,111 @@ fn reading_stops_once_the_values_are_too_large() {
     session(&f, "codex");
     let each = reads() - before;
     // `files` comes first, so `search`'s header is never read.
-    let large = "x".repeat(agent_link::tools::MAX_CONFIGURATION_BYTES + 1);
-    secret(&f, "s_00000000000000000000000000000001", &large);
+    let budget = agent_link::tools::MAX_CONFIGURATION_BYTES;
+    let token = "s_00000000000000000000000000000001";
+    let large = "x".repeat(budget + 1);
+    secret(&f, token, &large);
     let before = reads();
-    let error = make(&f, "codex", Transport::AppSession, LaunchAction::Session).unwrap_err();
-    let MaterializeError::McpConflict(ids) = error else {
-        panic!("{error:?}")
-    };
-    assert_eq!(ids, std::slice::from_ref(&files));
+    assert_eq!(
+        conflict_of(&f, "codex", Transport::AppSession),
+        std::slice::from_ref(&files)
+    );
     assert_eq!(reads() - before, each - 1);
+    // The servers' other text counts too: here, a small value is enough.
+    let server = f.settings.mcp_servers.get_mut(&files).unwrap();
+    let McpTransport::Stdio { args, .. } = &mut server.transport else {
+        unreachable!()
+    };
+    *args = vec!["a".repeat(30_000), "b".repeat(30_000)];
+    secret(&f, token, &"x".repeat(8 * 1024));
+    let before = reads();
+    assert_eq!(
+        conflict_of(&f, "codex", Transport::AppSession),
+        std::slice::from_ref(&files)
+    );
+    assert_eq!(reads() - before, each - 1);
+    // And no value is over what a save allows, even within the total.
+    let server = f.settings.mcp_servers.get_mut(&files).unwrap();
+    let McpTransport::Stdio { args, .. } = &mut server.transport else {
+        unreachable!()
+    };
+    args.clear();
+    secret(&f, token, &"x".repeat(MAX_VALUE_BYTES + 1));
+    assert_eq!(
+        conflict_of(&f, "codex", Transport::AppSession),
+        std::slice::from_ref(&files)
+    );
+    secret(&f, token, &"x".repeat(MAX_VALUE_BYTES));
+    session(&f, "codex");
+}
+
+#[test]
+fn a_launch_names_every_codex_server_that_shares_a_variable() {
+    let mut f = Fixture::new();
+    // Only the launch knows the secret values, so the snapshot can't see this.
+    let one = add_stdio(
+        &mut f,
+        "one",
+        &[],
+        vec![NamedValue::new("SHARED", StoredValue::plain("1"))],
+    );
+    let two = secret(&f, "s_00000000000000000000000000000003", "2");
+    let two = add_stdio(&mut f, "two", &[], vec![NamedValue::new("SHARED", two)]);
+    let three = secret(&f, "s_00000000000000000000000000000004", "3");
+    let three = add_stdio(&mut f, "three", &[], vec![NamedValue::new("SHARED", three)]);
+    let mut all = vec![one, two, three];
+    all.sort();
+    // A server without a conflict isn't named.
+    let other = NamedValue::new("OTHER", StoredValue::plain("1"));
+    add_stdio(&mut f, "other", &[], vec![other]);
+    for transport in [Transport::AppSession, Transport::Terminal] {
+        assert_eq!(conflict_of(&f, "codex", transport), all);
+    }
+    // A login shell manages `UID`.
+    f.settings.mcp_servers.clear();
+    let uid = NamedValue::new("UID", StoredValue::plain("0"));
+    let uid = add_stdio(&mut f, "uid", &[], vec![uid]);
+    assert_eq!(conflict_of(&f, "codex", Transport::AppSession), [uid]);
+}
+
+/// `robot` with Codex's MCP form, a field that sets `ROBOT_TOKEN`, and RPC operands.
+fn codex_robot() -> Fixture {
+    Fixture::with_robot(|robot| {
+        let robot = TestProfile {
+            mcp: Some(agent_link::tools::McpBackend::Codex),
+            rpc_operands: &["task"],
+            ..robot
+        };
+        let target = FieldTarget::environment("ROBOT_TOKEN");
+        let token = FieldDescriptor::password("token", "Token", target);
+        robot.driver().with_field(token)
+    })
+}
+
+#[test]
+fn a_codex_server_never_sets_a_variable_that_a_blank_field_reserves() {
+    let mut f = codex_robot();
+    let token = NamedValue::new("ROBOT_TOKEN", StoredValue::plain("server"));
+    let id = add_stdio(&mut f, "token", &[], vec![token]);
+    for transport in [Transport::AppSession, Transport::Terminal] {
+        assert_eq!(
+            conflict_of(&f, "robot", transport),
+            std::slice::from_ref(&id)
+        );
+    }
+}
+
+#[test]
+fn a_profiles_operands_stay_after_the_tool_options() {
+    let mut f = codex_robot();
+    add_stdio(&mut f, "files", &[], vec![]);
+    let args = session(&f, "robot").spec.launch.args.clone();
+    let end = args.iter().position(|arg| arg == "--").unwrap();
+    assert_eq!(args[end..], ["--", "task"]);
+    assert!(
+        args[..end]
+            .iter()
+            .any(|arg| arg.starts_with("mcp_servers.")),
+        "{args:?}"
+    );
 }

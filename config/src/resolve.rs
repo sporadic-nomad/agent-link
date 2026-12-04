@@ -441,7 +441,8 @@ fn resolve_for(
     let choices = layers::choices(instance, &layers, status, driver, support)?;
     let backend = crate::mcp::backend(profile.as_ref(), transport).filter(|_| support.mcp);
     let requested = choices.servers.as_deref();
-    let mcp = crate::mcp::select(settings, instance, backend, requested)?;
+    let reserves = |name: &str| crate::mcp::reserved_by_instance(instance, id, name, drivers);
+    let mcp = crate::mcp::select(settings, instance, backend, requested, &reserves)?;
     let field_args = arguments::field_args(driver, profile.as_ref(), instance, transport)?;
     let args = extra_args(
         driver,

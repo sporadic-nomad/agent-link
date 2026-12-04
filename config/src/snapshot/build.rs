@@ -6,7 +6,6 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use agent_link::env::same_key;
 use agent_link::probe::{ModelProbeError, ModelSource, SignInMethod};
 use agent_link::program::ProgramError;
 
@@ -502,17 +501,20 @@ impl Rows<'_> {
             .collect();
         let drivers = self.host.drivers();
         let managed = |name: &str| {
-            let mut own = it.environment.iter();
             crate::mcp::managed_by_launch(profile.as_ref(), name)
-                || it.check_variable(id, name, drivers).is_err()
-                || own.any(|e| same_key(e.name.as_ref(), name.as_ref()))
+                || crate::mcp::reserved_by_instance(it, id, name, drivers)
         };
         let mut ids = BTreeSet::new();
+        // Most agents have the same backend on both transports, which needs one check.
+        let mut backends = Vec::new();
         for (&transport, support) in &driver.transports {
             let backend = crate::mcp::backend(profile.as_ref(), transport);
-            let Some(backend) = backend.filter(|_| support.mcp && !servers.is_empty()) else {
-                continue;
-            };
+            let backend = backend.filter(|_| support.mcp && !servers.is_empty());
+            if let Some(backend) = backend.filter(|it| !backends.contains(it)) {
+                backends.push(backend);
+            }
+        }
+        for backend in backends {
             if let Err(found) = crate::mcp::conflicts(&servers, backend, &managed) {
                 ids.extend(found);
             }

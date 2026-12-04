@@ -1072,6 +1072,17 @@ fn conflicts_with_one_agent_never_stop_a_save_or_another_agent() {
     assert_eq!(conflict("claude"), json!(both));
 }
 
+/// With nothing else, a pair of servers that each break a rule reports only the first.
+#[test]
+fn servers_that_each_break_a_rule_alone_are_all_named() {
+    let f = Fixture::new();
+    let mut both =
+        [("one", "${A}"), ("two", "${B}")].map(|(name, arg)| f.add(stdio(name, &[arg], json!([]))));
+    both.sort();
+    let errors = f.row_errors("claude");
+    assert_eq!(errors[0]["mcp_server_ids"], json!(both));
+}
+
 #[test]
 fn codex_servers_cant_change_what_its_launch_decides() {
     let f = Fixture::new();
@@ -1105,6 +1116,19 @@ fn codex_servers_cant_change_what_its_launch_decides() {
     });
     f.change(mutation);
     assert_eq!(conflict("codex"), json!([region]));
+    f.change(remove(&region));
+    // A login shell manages `UID`, so a launch would refuse it.
+    let uid = f.add(stdio("uid", &[], json!([set("UID", false, "0")])));
+    assert_eq!(conflict("codex"), json!([uid]));
+    f.change(remove(&uid));
+    // Every server that gives a variable another value, not just the first pair.
+    let mut shared: Vec<_> = ["one", "two", "three"]
+        .map(|value| f.add(stdio(value, &[], json!([set("SHARED", false, value)]))))
+        .into();
+    shared.sort();
+    // A server without a conflict isn't named.
+    f.add(stdio("other", &[], json!([set("OTHER", false, "1")])));
+    assert_eq!(conflict("codex"), json!(shared));
 }
 
 #[test]

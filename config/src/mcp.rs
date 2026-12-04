@@ -14,8 +14,9 @@ use agent_link::tools::{
     AgentTools, MAX_CONFIGURATION_BYTES, McpBackend, McpServer, ToolPart, ToolRule, ToolTransport,
 };
 
-use crate::check::{InvalidSettings, SettingsPlace, SettingsProblem};
-use crate::id::{McpServerId, SecretId};
+use crate::check::{InvalidSettings, MAX_VALUE_BYTES, SettingsPlace, SettingsProblem};
+use crate::driver::DriverRegistry;
+use crate::id::{InstanceId, McpServerId, SecretId};
 use crate::instance::{AgentInstanceConfig, NamedValue, SecretRef, StoredValue};
 use crate::settings::{AgentSettings, McpServerConfig, McpTransport};
 use crate::{SecretError, Transport};
@@ -26,6 +27,9 @@ pub(crate) struct McpLaunch {
     pub backend: McpBackend,
     /// In ID order, which is also the order of the record's IDs.
     pub servers: Vec<(McpServerId, McpServerConfig)>,
+    /// The variables that the servers forward into the agent's own process and that the
+    /// instance decides itself ([`reserved_by_instance`]). Each one is a conflict.
+    pub reserved: BTreeSet<String>,
 }
 
 /// The tool transport that a launch uses.
@@ -58,6 +62,22 @@ pub(crate) fn managed_by_launch(profile: &dyn AgentProfile, name: &str) -> bool 
     let mut names = names.chain(profile.config_dir_env());
     names.any(|managed| same_key(managed.as_ref(), name.as_ref()))
         || profile.check_user_env(name).is_err()
+        // A login shell manages these, so a launch refuses them.
+        || agent_link::final_env::check_name(name).is_err()
+}
+
+/// Whether the instance decides this variable itself: it's one of the instance's own, or
+/// its driver's fields, config folder or account reserve it, even while a field is blank.
+/// Snapshots and resolutions both use this.
+pub(crate) fn reserved_by_instance(
+    instance: &AgentInstanceConfig,
+    id: &InstanceId,
+    name: &str,
+    drivers: &DriverRegistry,
+) -> bool {
+    let mut own = instance.environment.iter();
+    instance.check_variable(id, name, drivers).is_err()
+        || own.any(|entry| same_key(entry.name.as_ref(), name.as_ref()))
 }
 
 /// The variables that the backend sets in the agent's own process, with their server's
@@ -209,6 +229,7 @@ pub(crate) fn select(
     instance: &AgentInstanceConfig,
     backend: Option<McpBackend>,
     requested: Option<&[McpServerId]>,
+    reserves: &dyn Fn(&str) -> bool,
 ) -> Result<Option<McpLaunch>, crate::ResolveError> {
     use crate::ResolveError as E;
     let Some(backend) = backend else {
@@ -238,7 +259,13 @@ pub(crate) fn select(
         .into_iter()
         .map(|id| (id.clone(), settings.mcp_servers[id].clone()))
         .collect();
-    Ok(Some(McpLaunch { backend, servers }))
+    let reserved = forwarded(&servers, backend).filter(|(_, name)| reserves(name));
+    let reserved = reserved.map(|(_, name)| name.to_owned()).collect();
+    Ok(Some(McpLaunch {
+        backend,
+        servers,
+        reserved,
+    }))
 }
 
 fn is_on(settings: &AgentSettings, instance: &AgentInstanceConfig, id: &McpServerId) -> bool {
@@ -275,33 +302,72 @@ pub(crate) fn conflicts(
         .filter(|(_, name)| managed(name))
         .map(|(at, _)| at)
         .collect();
-    // `agent-link` reports one conflict at a time, so leave its servers out and check the
-    // rest again. Each round leaves out at least one, so this ends.
-    let mut left: Vec<usize> = (0..servers.len())
-        .filter(|at| !found.contains(at))
-        .collect();
-    loop {
-        let mut omit = |_, _: &SecretRef| Ok::<_, ()>(None);
-        let configs = left.iter().map(|&at| &servers[at].1);
-        let tools = tools(configs, &mut omit).expect("never fails");
-        let Err(conflict) = tools.check_backend(Some(backend)) else {
-            break;
-        };
-        let mut positions: Vec<usize> = conflict
-            .servers
-            .iter()
-            .filter_map(|&i| left.get(i).copied())
-            .collect();
-        if positions.is_empty() {
-            positions.clone_from(&left);
-        }
-        found.extend(&positions);
-        left.retain(|at| !positions.contains(at));
-    }
+    let mut omit = |_, _: &SecretRef| Ok::<_, ()>(None);
+    found.extend(backend_conflicts(servers.len(), backend, |at| {
+        let configs = at.iter().map(|&at| &servers[at].1);
+        tools(configs, &mut omit).expect("never fails")
+    }));
     if found.is_empty() {
         return Ok(());
     }
     Err(found.into_iter().map(|at| servers[at].0.clone()).collect())
+}
+
+/// The positions of every server that breaks the backend's own rules, alone or with any
+/// other one. `build` makes the tools of the servers at the given positions.
+///
+/// `agent-link` reports only the first conflict, and each of its rules is about one
+/// server or two. So once all of them together fail, each server and each pair is
+/// checked alone. A server that breaks a rule alone can hide its conflict with another,
+/// which shows once it's fixed.
+fn backend_conflicts(
+    count: usize,
+    backend: McpBackend,
+    mut build: impl FnMut(&[usize]) -> AgentTools,
+) -> BTreeSet<usize> {
+    let mut found = BTreeSet::new();
+    let all: Vec<usize> = (0..count).collect();
+    if build(&all).check_backend(Some(backend)).is_ok() {
+        return found;
+    }
+    for at in 0..count {
+        if build(&[at]).check_backend(Some(backend)).is_err() {
+            found.insert(at);
+        }
+    }
+    for first in 0..count {
+        for second in first + 1..count {
+            let pair = [first, second];
+            if let Err(conflict) = build(&pair).check_backend(Some(backend)) {
+                found.extend(conflict.servers.iter().filter_map(|&i| pair.get(i)));
+            }
+        }
+    }
+    // Never reached with `agent-link`'s rules, but a failed check must name a server.
+    if found.is_empty() {
+        found.extend(all);
+    }
+    found
+}
+
+/// What `agent-link` counts towards [`MAX_CONFIGURATION_BYTES`] for this server, apart
+/// from its secret values: its name, program or address, arguments, and each entry's
+/// name and plain value.
+fn known_bytes(server: &McpServerConfig) -> usize {
+    let own = match &server.transport {
+        McpTransport::Stdio {
+            executable, args, ..
+        } => executable.len() + args.iter().map(String::len).sum::<usize>(),
+        McpTransport::Http { url, .. } => url.len(),
+    };
+    let entries = entries(server).iter().map(|entry| {
+        let value = match &entry.value {
+            StoredValue::Plain { value } => value.as_str().map_or(0, str::len),
+            StoredValue::Secret { .. } => 0,
+        };
+        entry.name.len() + value
+    });
+    server.display_name.len() + own + entries.sum::<usize>()
 }
 
 /// The IDs at these positions, in ID order.
@@ -331,33 +397,43 @@ pub(crate) fn launch_tools(
     mut read: impl FnMut(&SecretRef) -> Result<String, SecretError>,
 ) -> Result<AgentTools, LaunchProblem> {
     let id = |at: usize| launch.servers[at].0.clone();
-    let names = forwarded(&launch.servers, launch.backend).filter(|(_, name)| managed(name));
+    let names = forwarded(&launch.servers, launch.backend);
+    let names = names.filter(|(_, name)| launch.reserved.contains(*name) || managed(name));
     let collisions: BTreeSet<_> = names.map(|(at, _)| id(at)).collect();
     if !collisions.is_empty() {
         return Err(LaunchProblem::Conflict(collisions.into_iter().collect()));
     }
-    // The values alone can't be over the shared size, so reading stops there.
-    let mut size = 0usize;
-    let mut secret = |at: usize, reference: &SecretRef| {
+    // The values can't take the total over the shared size, so reading stops there. A
+    // backend can also hold a value larger than a save allows.
+    let known: usize = launch.servers.iter().map(|(_, s)| known_bytes(s)).sum();
+    let mut left = MAX_CONFIGURATION_BYTES.saturating_sub(known);
+    let mut values = BTreeMap::new();
+    let configs = launch.servers.iter().map(|(_, server)| server);
+    let attached = tools(configs, &mut |at: usize, reference: &SecretRef| {
         let text = read(reference).map_err(LaunchProblem::Secret)?;
         if text.is_empty() {
             return Err(LaunchProblem::Secret(SecretError::Missing));
         }
-        size = size.saturating_add(text.len());
-        if size > MAX_CONFIGURATION_BYTES {
+        if text.len() > MAX_VALUE_BYTES || text.len() > left {
             return Err(LaunchProblem::Conflict(vec![id(at)]));
         }
+        left -= text.len();
+        values.insert(reference.id.clone(), text.clone());
         Ok(Some(text))
-    };
-    let configs = launch.servers.iter().map(|(_, server)| server);
-    let tools = tools(configs, &mut secret)?;
-    if let Err(problem) = tools.check() {
+    })?;
+    if let Err(problem) = attached.check() {
         let at: Vec<_> = problem.server.into_iter().collect();
         return Err(LaunchProblem::Conflict(named(&launch.servers, &at)));
     }
-    if let Err(conflict) = tools.check_backend(Some(launch.backend)) {
-        let ids = named(&launch.servers, &conflict.servers);
-        return Err(LaunchProblem::Conflict(ids));
+    // The same rules as a snapshot's, with the values that were just read.
+    let mut known = |_, reference: &SecretRef| Ok::<_, ()>(values.get(&reference.id).cloned());
+    let found = backend_conflicts(launch.servers.len(), launch.backend, |at| {
+        let configs = at.iter().map(|&at| &launch.servers[at].1);
+        tools(configs, &mut known).expect("never fails")
+    });
+    if !found.is_empty() {
+        let found: Vec<_> = found.into_iter().collect();
+        return Err(LaunchProblem::Conflict(named(&launch.servers, &found)));
     }
-    Ok(tools)
+    Ok(attached)
 }

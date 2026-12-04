@@ -45,6 +45,11 @@ mod launches {
 
     impl Fixture {
         pub(crate) fn new() -> Self {
+            Self::with_robot(TestProfile::driver)
+        }
+
+        /// `driver` makes `robot`'s driver from its usual profile.
+        pub(crate) fn with_robot(driver: impl FnOnce(TestProfile) -> Driver) -> Self {
             let root = tempfile::tempdir().unwrap();
             let cwd = root.path();
             let mut drivers = DriverRegistry::builtin_on(Platform::new("fixture", "cpu"));
@@ -66,7 +71,7 @@ mod launches {
                 ..TestProfile::full("robot")
             };
             drivers
-                .register(robot.driver().with_version_line("robot ", ""))
+                .register(driver(robot).with_version_line("robot ", ""))
                 .unwrap();
             let host = Host::new(
                 HostConfig::new(

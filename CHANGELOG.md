@@ -19,17 +19,18 @@ format. Versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 - `agent-link-config` saves, replaces and removes MCP servers, and turns them on or off
   for each instance. A save checks the document's rules and `agent-link`'s shared limits
   for all servers together, with every value that the change sets. Secret values follow
-  the instance variables' rules. Each `previous_name` links to one saved entry, and a new
-  scheme, host or port (compared as parsed URLs) needs every secret header again
+  the instance variables' rules. Each `previous_name` links to one saved entry, and a
+  new scheme, host or port (compared as parsed URLs) needs every secret header again
   (`ChangeProblem::NewOrigin`). One agent's own rules never stop a save or a check: the
   snapshot shows an `mcp_conflict` that names each conflicting server on each affected
   instance, and only its sessions and terminals fail. Codex servers can't set variables
-  that its launch decides. Claude, Codex and Pi have MCP in app sessions and
-  terminals, and OpenCode in app sessions. A node's subset must name servers that are on
-  for its instance (`MissingMcpServer`, `DisabledMcpServer`). Launches read the secret
-  values up to `MAX_CONFIGURATION_BYTES`, check everything again
-  (`MaterializeError::McpConflict`) and own the private files until the process ends.
-  A secret change keeps its reservation guards until its commit returns. `MutationOutcome::created_mcp_server` and
+  that its launch, the instance or its driver's fields decide. Claude, Codex and Pi have
+  MCP in app sessions and terminals, and OpenCode in app sessions. A node's subset must
+  name servers that are on for its instance (`MissingMcpServer`, `DisabledMcpServer`).
+  Launches read the secret values up to the shared size, check everything again
+  (`MaterializeError::McpConflict`) and own the private files until the process ends. A
+  secret change keeps its reservation guards until its commit returns.
+  `MutationOutcome::created_mcp_server` and
   `MutationResponse::with_created_mcp_server_id` give a new server's random ID.
   `MutationError::McpUnavailable` is gone.
   [Settings changes](docs/workspace-crates.md#changing-settings)
