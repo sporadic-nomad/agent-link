@@ -36,7 +36,14 @@ fn only_a_loopback_address_with_a_port_is_connected() {
         .unwrap();
     // Nothing listens there any more.
     let e = connect(port, soon()).expect_err("refused");
-    assert_eq!(e.kind(), io::ErrorKind::ConnectionRefused);
+    // On Windows a closed loopback port can outlast the bounded connect attempt.
+    assert!(
+        matches!(
+            e.kind(),
+            io::ErrorKind::ConnectionRefused | io::ErrorKind::TimedOut
+        ),
+        "{e:?}"
+    );
 }
 
 /// The credentials go only into an exchange that asks for them, in the header only.

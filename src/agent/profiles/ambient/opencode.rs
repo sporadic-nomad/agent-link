@@ -428,15 +428,20 @@ impl Reader {
         };
         let socket = match loopback::connect(addr, exchange_until(deadline)) {
             Ok(socket) => socket,
-            // Not up yet since the launch: asked again at every wake.
-            Err(e) if e.kind() == std::io::ErrorKind::ConnectionRefused && !self.answered => {
+            // Windows can time out connecting to an unused loopback port. No HTTP
+            // was exchanged. While starting, try again on the next wake.
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::ConnectionRefused | std::io::ErrorKind::TimedOut
+                ) =>
+            {
+                let reason = AmbientFeedUnavailable::NotListening;
+                if self.answered {
+                    return Err(self.failed(reason));
+                }
                 self.retry_at = None;
-                return Err(AmbientFeedState::Unavailable(feed(
-                    AmbientFeedUnavailable::NotListening,
-                )));
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::ConnectionRefused => {
-                return Err(self.failed(AmbientFeedUnavailable::NotListening));
+                return Err(AmbientFeedState::Unavailable(feed(reason)));
             }
             Err(_) => return Err(self.failed(AmbientFeedUnavailable::Protocol)),
         };

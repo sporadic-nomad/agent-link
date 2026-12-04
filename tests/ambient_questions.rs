@@ -24,8 +24,8 @@ use agent_link::agent::turns::ambient::{
     AmbientEndpoint, AmbientOptions, AmbientReceiver, AmbientSource, AmbientStatus, ambient_workers,
 };
 use agent_link::agent::{
-    AgentProfile, AgentSpec, AgentState, AgentTerminal, Dialog, LaunchPlan, Permissions, ShellKind,
-    TrustPolicy,
+    AgentProfile, AgentSpec, AgentState, AgentTerminal, Dialog, ForegroundPolicy, LaunchPlan,
+    Permissions, ShellKind, TrustPolicy,
 };
 use agent_link::{Event, PtySize, SpawnSpec};
 use common::agent::{spawn_agent, states_until};
@@ -148,6 +148,15 @@ fn active(rx: &AmbientReceiver) {
     });
 }
 
+/// Windows provides heuristic foreground evidence even for a direct PTY child.
+fn foreground_policy() -> ForegroundPolicy {
+    if cfg!(windows) {
+        ForegroundPolicy::AcceptHeuristic
+    } else {
+        ForegroundPolicy::ExactOnly
+    }
+}
+
 /// The fake agent's terminal, in a temporary project, with a configuration root.
 struct Agent {
     term: AgentTerminal,
@@ -200,6 +209,7 @@ impl Agent {
             spec,
             AgentSpec {
                 trust: TrustPolicy::unattended(),
+                foreground_policy: foreground_policy(),
                 ..AgentSpec::new(Arc::new(profile))
             },
         );
@@ -640,8 +650,14 @@ fn opencode(
     });
     let (term, events) = {
         let _guard = common::spawn_lock();
-        AgentTerminal::spawn_with_ambient_feed(spec, AgentSpec::new(profile))
-            .expect("spawn with an ambient feed")
+        AgentTerminal::spawn_with_ambient_feed(
+            spec,
+            AgentSpec {
+                foreground_policy: foreground_policy(),
+                ..AgentSpec::new(profile)
+            },
+        )
+        .expect("spawn with an ambient feed")
     };
     states_until(&term, &events, LAUNCH_WAIT, |s, _| s == AgentState::Ready);
     (term, events)

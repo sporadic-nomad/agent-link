@@ -15,6 +15,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant, SystemTime};
 
+#[cfg(not(windows))]
+use agent_link::agent::AgentState;
 use agent_link::agent::turns::AttachError;
 use agent_link::agent::turns::TurnReply;
 use agent_link::agent::turns::ambient::{
@@ -22,7 +24,7 @@ use agent_link::agent::turns::ambient::{
     AmbientRecord, AmbientRecvError, AmbientSource, AmbientStatus, AmbientTurn, AmbientUnavailable,
     AmbientWaiting, ambient_worker_limit, ambient_workers, set_ambient_worker_limit,
 };
-use agent_link::agent::{AgentSpec, AgentState, AgentTerminal};
+use agent_link::agent::{AgentSpec, AgentTerminal};
 use agent_link::{PtySize, SpawnSpec};
 use common::agent::spawn_agent;
 use common::fake::fake_profile;
@@ -457,6 +459,14 @@ fn the_childs_exit_closes_the_receiver_after_a_last_read() {
         text(&rx.try_recv().expect("read a last time")),
         "last words"
     );
+    // ConPTY can keep its output open after the child has exited. The ambient
+    // attachment follows the direct child and closes even without PTY EOF.
+    #[cfg(windows)]
+    assert!(
+        term.terminal().try_wait().is_some(),
+        "the direct child exited"
+    );
+    #[cfg(not(windows))]
     wait_until("the session's end", || term.state() == AgentState::Exited);
     assert_eq!(
         term.attach_ambient_turns_with(Source::new(&path, false), options())

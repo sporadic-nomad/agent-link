@@ -297,6 +297,10 @@ For best-effort OpenCode turn replies from a TUI the host launches itself, rathe
 
 ### Best-effort ambient questions
 
+On Windows, set `AgentSpec::foreground_policy` to `ForegroundPolicy::AcceptHeuristic` to
+observe and answer PTY questions, including on direct launches. Windows provides
+heuristic foreground evidence and the default `ExactOnly` requires exact evidence.
+
 A desktop host that relays agent replies to chat channels runs the CLIs in the user's login shell, on the user's own configuration, on any platform. The controlled transcript sources above need a direct launch on macOS arm64 under an exclusive lease, and the session-bound OpenCode feed needs a server the host runs. The ambient sources relay and answer questions there, with weaker evidence.
 
 ```rust

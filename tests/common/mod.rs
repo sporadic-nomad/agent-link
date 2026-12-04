@@ -95,6 +95,8 @@ pub fn test_env(home: &Path) -> EnvPolicy {
         .set("ENV", &rc)
         .set("HOME", home)
         .set("INPUTRC", &inputrc);
+    #[cfg(windows)]
+    env.set("USERPROFILE", home);
     env
 }
 

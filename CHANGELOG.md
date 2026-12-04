@@ -493,6 +493,11 @@ explicit `.into()` becomes ambiguous.
 
 ### Fixed
 
+- A refused or timed-out loopback connection to an OpenCode TUI server now reports
+  `NotListening`. Startup retries continue on the next wake, including on Windows
+  where connecting to an unused port can time out.
+  [Ambient turns](docs/pty-ambient-turns.md#opencode)
+
 - Corrected the documented cleanup scope for probes and model lookups. Windows
   process-tree cleanup is best effort and is skipped when the direct child's exit
   is already confirmed. Descendants can survive the lookup or check.

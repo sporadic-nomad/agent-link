@@ -245,8 +245,8 @@ pub enum AmbientFeedUnavailable {
     /// The launch was not configured to serve a feed: the terminal was not spawned with
     /// [`spawn_with_ambient_feed`](crate::agent::AgentTerminal::spawn_with_ambient_feed).
     NotServed,
-    /// Nothing accepts connections at the endpoint (yet): the agent's server may still be
-    /// starting. Retried on every wake.
+    /// Connecting to the endpoint was refused or timed out. The feed retries on every
+    /// wake until the server first answers, then with backoff.
     NotListening,
     /// The connection's owner is still unverified. The server may still be accepting,
     /// the owner may be inaccessible, or a Windows parent link may be unverifiable.

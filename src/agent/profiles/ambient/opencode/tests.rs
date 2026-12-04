@@ -888,7 +888,7 @@ fn rejected_credentials_end_the_feed_regardless_of_the_response_body() {
 }
 
 /// Nothing listening yet since the launch is asked again at every poll; once the server
-/// answered, a refused connection backs off.
+/// answered, a connection refusal or timeout backs off.
 #[test]
 fn a_server_not_listening_yet_is_asked_again_and_a_lost_one_backs_off() {
     let port = std::net::TcpListener::bind("127.0.0.1:0")
@@ -906,7 +906,11 @@ fn a_server_not_listening_yet_is_asked_again_and_a_lost_one_backs_off() {
         assert!(reader.retry_at.is_none());
     }
     reader.answered = true;
-    reader.poll(&ctx, &budget());
+    let poll = reader.poll(&ctx, &budget());
+    assert_eq!(
+        poll.state,
+        AmbientFeedState::Unavailable(feed(AmbientFeedUnavailable::NotListening))
+    );
     assert!(reader.retry_at.is_some(), "backing off");
 }
 

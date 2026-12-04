@@ -173,7 +173,7 @@ A feed that reads the agent's own server needs the agent launched to serve one. 
 | `AmbientFeedUnavailable` | Meaning | Retried |
 | --- | --- | --- |
 | `NotServed` | The terminal was not spawned with `spawn_with_ambient_feed`. | No |
-| `NotListening` | Nothing accepts connections at the endpoint (yet). | Every wake until the server first answered, then with backoff |
+| `NotListening` | Connecting to the endpoint was refused or timed out. | Every wake until the server first answered, then with backoff |
 | `OwnerUnverified` | The process serving the endpoint could not be shown to be the launched agent (the connection was not accepted in time, or by a process this one cannot inspect). Nothing was sent. | With backoff |
 | `OwnerMismatch` | A process that is not the launched agent serves the endpoint. Nothing was sent. | No (until the next launch) |
 | `Unprotected` | The agent's server answered a request without credentials. | No (until the next launch) |
