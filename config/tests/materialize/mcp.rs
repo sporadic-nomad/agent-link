@@ -211,6 +211,36 @@ fn checks_sign_in_and_unsupported_agents_never_get_servers_or_read_their_secrets
     assert!(session(&f, "robot").spec.launch.tools.is_none());
 }
 
+/// A Codex model lookup, run as a host runs it, starts with none of the servers: no
+/// `mcp_servers` option, no header variable, and none of a server's names or values.
+#[test]
+fn a_codex_model_lookup_starts_without_the_servers() {
+    let mut f = Fixture::new();
+    with_servers(&mut f);
+    for transport in [Transport::AppSession, Transport::Terminal] {
+        let Ok(MaterializedLaunch::Models(lookup)) =
+            make(&f, "codex", transport, LaunchAction::Models)
+        else {
+            panic!("{transport:?}: no model lookup");
+        };
+        // The recorder speaks no model protocol, so the lookup itself fails.
+        let _ = lookup.run();
+        let calls = f.capture();
+        assert_eq!(calls.len(), 1, "{transport:?}");
+        let call = &calls[0];
+        let args = call.args().join(" ");
+        assert!(!args.contains("mcp_servers"), "{args}");
+        for (name, value) in call.env() {
+            assert!(
+                !name.starts_with(agent_link::tools::RESERVED_ENV_PREFIX),
+                "{name}"
+            );
+            assert_ne!(name, "FILES_TOKEN");
+            assert!(!value.contains(PRIVATE) && !value.contains("header-value"));
+        }
+    }
+}
+
 #[test]
 fn an_empty_subset_attaches_nothing() {
     let mut f = Fixture::new();

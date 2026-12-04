@@ -297,6 +297,13 @@ exec /bin/sh -c "$4"
         pub(crate) fn var(&self, name: &str) -> &str {
             self.env.get(name).map_or("unset", String::as_str)
         }
+        pub(crate) fn args(&self) -> &[String] {
+            &self.args
+        }
+        /// Every variable the program started with: names and values.
+        pub(crate) fn env(&self) -> &BTreeMap<String, String> {
+            &self.env
+        }
     }
     impl Fixture {
         pub(crate) fn capture(&self) -> Vec<Capture> {
