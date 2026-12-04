@@ -180,17 +180,17 @@ fn main() {
         eprintln!("agent-link-fake-agent: {e}\n{USAGE}\nscenes: {scenes}");
         std::process::exit(2)
     });
+    let (tx, rx) = mpsc::channel();
+    // Install the signal mask before the HTTP server and reader spawn their threads.
+    let interrupt = tx.clone();
+    tty::route_interrupt(move || {
+        let _ = interrupt.send(Input::Interrupt);
+    });
     let served = opts.serve.as_ref().map(|serve| {
         serve.start().unwrap_or_else(|e| {
             eprintln!("agent-link-fake-agent: cannot serve: {e}");
             std::process::exit(3)
         })
-    });
-    let (tx, rx) = mpsc::channel();
-    // Before raw mode (^C) and before the reader thread (it inherits the signal mask).
-    let interrupt = tx.clone();
-    tty::route_interrupt(move || {
-        let _ = interrupt.send(Input::Interrupt);
     });
     tty::enter_raw();
     if opts.exit_on_input {
