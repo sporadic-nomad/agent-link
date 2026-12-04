@@ -1625,7 +1625,9 @@ mod verified_receipts {
                 paste_echo_quiet: Duration::from_millis(150),
                 paste_echo_max: Duration::from_millis(200),
                 submit_verify_quiet: Duration::from_millis(150),
-                submit_verify_window: Duration::from_millis(350),
+                // Allow the PTY worker and monitor to sample the same composer over
+                // several title updates, including on a loaded native runner.
+                submit_verify_window: Duration::from_secs(2),
                 submit_verify_poll: Duration::from_millis(20),
                 submit_retry_max: retries,
                 ..Timing::default()
@@ -1640,14 +1642,21 @@ mod verified_receipts {
     #[test]
     fn background_titles_do_not_deliver_a_retained_message() {
         for strict in [false, true] {
-            let (term, events, _home) = session_options(Visibility::Readable, true, 1, &[]);
+            let (term, events, home) =
+                session_options(Visibility::Readable, true, 1, &["--input-log", "input.bin"]);
             let ticket = term.send("still pending", SendOptions { strict, ..submit() });
             assert_eq!(
                 outcome(&term, &events, &ticket),
                 Aborted(AbortReason::SubmitUnverified)
             );
             assert_eq!(count_rows(&term, "> still pending"), 1);
-            assert_eq!(count_rows(&term, "enter-received"), 2, "one bounded retry");
+            // A delivery ticket can finish before the PTY displays its last input.
+            assert_eq!(
+                common::delivery::drained_input_log(&term, home.path()),
+                b"\x1b[200~still pending\x1b[201~\r\r~",
+                "one bounded retry"
+            );
+            assert_eq!(count_rows(&term, "enter-received"), 2);
             assert!(!rows(&term).iter().any(|r| r.starts_with("you:")));
         }
     }
