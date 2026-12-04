@@ -60,6 +60,7 @@ fn robot() -> TestProfile {
         default_config_dir: Some(".robot"),
         login_storage: &["ROBOT_LOGIN"],
         refused: &["ROBOT_ACCESS"],
+        shared_logins: &[".shared/login"],
         listed_efforts: &["brisk", "deep"],
         evidence: EVIDENCE,
         ..TestProfile::full("robot")

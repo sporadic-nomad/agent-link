@@ -195,19 +195,9 @@ impl AccountFolder {
             .ok_or(MaterializeError::MissingFolder)?;
         // Extra accounts never inherit the variables that move these, nor can they set
         // `HOME`, so the inherited home is the one that the agent uses.
-        let shared = profile.shared_login_dirs();
-        let shared_logins = match &home {
-            _ if shared.is_empty() => Some(Vec::new()),
-            Some(home) => Some(
-                shared
-                    .iter()
-                    .map(|path| path.split('/').fold(home.clone(), |p, part| p.join(part)))
-                    .collect(),
-            ),
-            None => None,
-        };
+        let shared_logins = accounts::shared_login_paths(profile.as_ref(), home.as_deref());
         let pinned_home = home
-            .filter(|_| !shared.is_empty())
+            .filter(|_| !profile.shared_login_dirs().is_empty())
             .map(|home| (home_name, home));
         Ok(Some(Self {
             folder: accounts::without_end(Path::new(folder)),
@@ -242,22 +232,8 @@ impl AccountFolder {
 }
 
 impl AccountFolder {
-    /// Whether a shared login folder exists, as anything, even a broken link.
     fn shared_login(&self) -> Option<FolderProblem> {
-        let Some(paths) = &self.shared_logins else {
-            return Some(FolderProblem::HomeUnknown);
-        };
-        let exists = |path: &PathBuf| match path.symlink_metadata() {
-            Ok(_) => Some(true),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Some(false),
-            // A folder on the way that isn't one, or can't be read.
-            Err(_) => None,
-        };
-        paths.iter().find_map(|path| match exists(path) {
-            Some(false) => None,
-            Some(true) => Some(FolderProblem::SharedLogin),
-            None => Some(FolderProblem::Unavailable),
-        })
+        accounts::shared_login(self.shared_logins.as_deref()).err()
     }
 }
 

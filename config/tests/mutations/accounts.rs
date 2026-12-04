@@ -401,6 +401,39 @@ fn a_blocked_version_creates_nothing() {
 }
 
 #[test]
+fn a_shared_login_creates_nothing() {
+    let mut engine = with_fixed_id(Engine::without_accounts());
+    let home = engine.folder.join("home");
+    // A file on the way: nothing can be there, so it doesn't count.
+    std::fs::write(home.join(".shared"), "").unwrap();
+    let outcome = engine.change(create("Second"));
+    assert_eq!(outcome.created_instance, Some(id(FIXED)));
+    engine.change(json!({ "type": "remove_instance", "instance_id": FIXED }));
+    std::fs::remove_dir(engine.account_folder(FIXED)).unwrap();
+    std::fs::remove_file(home.join(".shared")).unwrap();
+
+    std::fs::create_dir_all(home.join(".shared/login")).unwrap();
+    let error = engine.refuse(create("Second"));
+    assert_eq!(
+        error,
+        MutationError::AccountFolder(FolderProblem::SharedLogin)
+    );
+    assert!(
+        Path::new(&engine.account_folder(FIXED))
+            .symlink_metadata()
+            .is_err()
+    );
+    // Without a home, it can't be checked.
+    engine.context = MutationContext::new(engine.store.host().drivers(), None, |_| None)
+        .with_cli_version(PASSED);
+    let error = engine.refuse(create("Second"));
+    assert_eq!(
+        error,
+        MutationError::AccountFolder(FolderProblem::HomeUnknown)
+    );
+}
+
+#[test]
 fn an_invalid_account_creates_nothing() {
     let engine = with_fixed_id(Engine::without_accounts());
     let with_color = |color| {

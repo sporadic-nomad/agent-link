@@ -314,6 +314,45 @@ pub(crate) fn default_folder(
     folder.is_absolute().then_some(folder)
 }
 
+/// The profile's shared login folders in `home`. `None` if there are some but `home` isn't
+/// known. **Pass only an absolute home**: a relative one would be checked from here but used
+/// from the agent's folder. Both callers already refuse any other.
+pub(crate) fn shared_login_paths(
+    profile: &dyn agent_link::agent::AgentProfile,
+    home: Option<&Path>,
+) -> Option<Vec<PathBuf>> {
+    let shared = profile.shared_login_dirs();
+    if shared.is_empty() {
+        return Some(Vec::new());
+    }
+    let home = home?;
+    let paths = shared.iter().map(|path| {
+        let mut path_in_home = home.to_path_buf();
+        path_in_home.extend(path.split('/'));
+        path_in_home
+    });
+    Some(paths.collect())
+}
+
+/// Whether a shared login folder exists, as anything, even a broken link. `None` paths
+/// mean the home isn't known, so it can't be checked.
+pub(crate) fn shared_login(paths: Option<&[PathBuf]>) -> Result<(), FolderProblem> {
+    let Some(paths) = paths else {
+        return Err(FolderProblem::HomeUnknown);
+    };
+    for path in paths {
+        match path.symlink_metadata() {
+            Ok(_) => return Err(FolderProblem::SharedLogin),
+            // Nothing can be there, also when a folder on the way is a file.
+            Err(error)
+                if matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {}
+            // It can't be read.
+            Err(_) => return Err(FolderProblem::Unavailable),
+        }
+    }
+    Ok(())
+}
+
 /// Replaces a `~` at the start, alone or before a separator. Then `~name` isn't absolute,
 /// so it's refused later.
 pub(crate) fn expand(text: &str, home: &Path) -> Result<String, FolderProblem> {

@@ -13,7 +13,8 @@ repository = "https://github.com/sporadic-nomad/agent-link"
 documentation = "https://docs.rs/agent-link-config"
 keywords = ["ai", "agent", "settings", "configuration"]
 categories = ["config", "development-tools"]
-include = ["/src/**", "/tests/**", "/Cargo.toml", "/README.md", "/LICENSE", "!**/.DS_Store"]
+# The live separation test needs this workspace's sources and a developer's terminal.
+include = ["/src/**", "/tests/**", "/Cargo.toml", "/README.md", "/LICENSE", "!**/.DS_Store", "!/tests/separation_live.rs"]
 
 [dependencies]
 # Profile launch builders, owned RPC launches, version checks and model lookups.

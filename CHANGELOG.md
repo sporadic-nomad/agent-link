@@ -20,8 +20,11 @@ format. Versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   `FolderProblem::SharedLogin` and the snapshot reason `shared_login`, as for a shared
   folder. Main accounts aren't affected. The check uses the inherited home, and the
   account's processes get that home as a set value, so login shell startup files can't move
-  it. A home that isn't absolute blocks the account with `FolderProblem::HomeUnknown`. A
-  moved `%APPDATA%` on Windows isn't handled yet.
+  it. A home that isn't absolute blocks the account with `FolderProblem::HomeUnknown`.
+  Creating an extra account is refused too, with `MutationError::AccountFolder`, so none is
+  saved that would be blocked at once. A path whose parent is a file can't hold a login, so
+  it doesn't block. A driver's `new_accounts` doesn't show this yet. A moved `%APPDATA%` on
+  Windows isn't handled yet.
   [Profile facts](docs/permissions-and-probes.md#profile-facts)
 
 - `agent-link-config::StatusCoordinator::new_account_version` checks the version of a

@@ -273,6 +273,12 @@ impl<'a> Change<'a> {
         if let AccountDecision::Blocked(block) = drivers.account_decision(driver, version) {
             return Err(MutationError::AccountBlocked(block));
         }
+        // Launches would refuse it at once, so nothing is saved.
+        if let Some(profile) = drivers.profile(driver) {
+            let home = self.context.home.as_deref();
+            let paths = accounts::shared_login_paths(profile.as_ref(), home);
+            accounts::shared_login(paths.as_deref()).map_err(MutationError::AccountFolder)?;
+        }
         let bits = (self.account_ids)().ok_or(MutationError::RandomUnavailable)?;
         let id = InstanceId::new(format!("{driver}_{bits:016x}"));
         let id = id.expect("registration leaves room for this");

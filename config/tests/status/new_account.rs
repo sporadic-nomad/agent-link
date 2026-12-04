@@ -124,7 +124,7 @@ fn shutdown_wakes_a_waiting_request_and_refuses_new_ones() {
     let held = three_held(&f);
     let started = Instant::now();
     let request = ask(&f, "claude", WAIT);
-    thread::sleep(SETTLE);
+    queued(&f, 1);
     f.coordinator.shutdown();
     assert_eq!(request.join().unwrap(), Err(CheckFailure::Stopped));
     assert!(started.elapsed() < WAIT);

@@ -46,7 +46,7 @@ use agent_link_config::{
     SecretBackendConfig, SettingsStore, StatusCoordinator, Transport, resolve,
 };
 use common::repository::MemoryRepository;
-use serde_json::{Value, json};
+use serde_json::json;
 
 /// The one prompt, as in agent-link's own live tests.
 const PROMPT: &str = "Reply with the single word OK.";
@@ -99,16 +99,17 @@ fn run(agent: &'static str) {
     let result = separation(agent, &mut kept);
     match &kept {
         Kept::Nothing => {}
+        // A new run refuses this agent's folder in `SEPARATION_DIR`, even without it.
         Kept::Unused(folder) => println!(
-            "The test account's folder stays at {}. Nothing signed in to it. Delete it \
-             before another run.",
+            "The test account's folder stays at {}. Nothing signed in to it. For another \
+             run, choose a new SEPARATION_DIR.",
             folder.display()
         ),
         // No advice to sign out: the agent's sign-out command only reaches this folder with
         // the app's environment, and without it, it signs out the main account.
         Kept::SignInStarted(folder) => println!(
-            "The test account's folder stays at {}. It may still be signed in. Never reuse it \
-             for another run.",
+            "The test account's folder stays at {}. It may still be signed in. Never reuse it: \
+             for another run, choose a new SEPARATION_DIR.",
             folder.display()
         ),
     }
@@ -527,21 +528,35 @@ impl Engine {
         if exited != Some(0) {
             return Err("identity check");
         }
-        let value: Value =
-            serde_json::from_str(&lines.join("\n")).map_err(|_| "identity unreadable")?;
-        let text = |key: &str| {
-            value
-                .get(key)
-                .and_then(Value::as_str)
-                .filter(|text| !text.trim().is_empty())
-                .map(str::to_owned)
-        };
-        let email = text("email").ok_or("identity unreadable")?;
-        Ok(Identity {
-            email,
-            org: text("orgId"),
-        })
+        read_identity(&lines.join("\n"))
     }
+}
+
+/// The fields that `auth status --json` gives about who is signed in. serde refuses a field
+/// that is given twice, so two conflicting values can't be read as one.
+#[derive(serde::Deserialize)]
+struct AuthStatus {
+    email: String,
+    #[serde(rename = "orgId", default)]
+    org: Option<String>,
+}
+
+/// Only one plain email: anything else can't prove who is signed in.
+fn read_identity(text: &str) -> Step<Identity> {
+    let status: AuthStatus = serde_json::from_str(text).map_err(|_| "identity unreadable")?;
+    let email = status.email;
+    let plain = match email.split('@').collect::<Vec<_>>()[..] {
+        [name, domain] => !name.is_empty() && !domain.is_empty(),
+        _ => false,
+    };
+    if !plain || email.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err("identity unreadable");
+    }
+    Ok(Identity {
+        // Mail providers ignore case.
+        email: email.to_lowercase(),
+        org: status.org.filter(|org| !org.trim().is_empty()),
+    })
 }
 
 /// Who is signed in. No `Debug`, so it can't be printed by mistake.
@@ -870,4 +885,35 @@ fn today_is_a_calendar_date() {
     let date = today();
     let parts: Vec<u32> = date.split('-').map(|p| p.parse().unwrap()).collect();
     assert!(parts[0] >= 2026 && (1..=12).contains(&parts[1]) && (1..=31).contains(&parts[2]));
+}
+
+#[test]
+fn an_identity_is_one_plain_email_whatever_its_case() {
+    let read = |text: &str| read_identity(text).ok();
+    let one = read(r#"{"email":"Dev@Example.COM","orgId":"org-1","other":1}"#).unwrap();
+    assert!(one == read(r#"{"orgId":"org-1","email":"dev@example.com"}"#).unwrap());
+    assert!(one != read(r#"{"email":"dev@example.com","orgId":"org-2"}"#).unwrap());
+    assert!(one != read(r#"{"email":"other@example.com","orgId":"org-1"}"#).unwrap());
+    // A blank organization is none.
+    assert!(
+        read(r#"{"email":"dev@example.com","orgId":" "}"#).unwrap()
+            == read(r#"{"email":"dev@example.com"}"#).unwrap()
+    );
+    for refused in [
+        r#"{"email":"dev@example.com","email":"other@example.com"}"#,
+        r#"{"email":"dev@example.com","orgId":"a","orgId":"b"}"#,
+        r#"{"email":" dev@example.com"}"#,
+        r#"{"email":"dev@example.com\n"}"#,
+        r#"{"email":"dev example@example.com"}"#,
+        r#"{"email":"dev"}"#,
+        r#"{"email":"dev@"}"#,
+        r#"{"email":"@example.com"}"#,
+        r#"{"email":"dev@one@example.com"}"#,
+        r#"{"email":""}"#,
+        r#"{"email":null}"#,
+        r#"{"orgId":"org-1"}"#,
+        "not json",
+    ] {
+        assert!(read(refused).is_none(), "{refused}");
+    }
 }

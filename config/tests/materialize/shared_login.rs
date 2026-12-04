@@ -72,6 +72,14 @@ fn a_startup_file_cannot_move_the_home_where_the_shared_login_was_checked() {
     let mut context = LaunchContext::new(root);
     context.shell = Some(shell.to_str().unwrap().into());
     context.env.set("CAPTURE", root.join("capture"));
+    // The fake agent saves its whole environment. Only HOME, PATH and what the shell keeps
+    // itself are inherited, so none of the test runner's other values, such as tokens, are
+    // saved.
+    const KEPT: [&str; 6] = ["HOME", "PATH", "PWD", "OLDPWD", "SHLVL", "_"];
+    context.env.remove = std::env::vars_os()
+        .map(|(name, _)| name)
+        .filter(|name| !KEPT.iter().any(|kept| name == kept))
+        .collect();
     let home = std::env::var("HOME").unwrap();
     for id in [EXTRA, "robot"] {
         let resolved = f.resolve(id, Transport::Terminal, "2.0.0");
@@ -84,6 +92,15 @@ fn a_startup_file_cannot_move_the_home_where_the_shared_login_was_checked() {
         probe.run().unwrap();
     }
     let calls = f.capture();
+    for (name, _) in std::env::vars_os() {
+        let name = name.to_string_lossy();
+        if !KEPT.contains(&name.as_ref()) {
+            assert!(
+                calls.iter().all(|call| call.var(&name) == "unset"),
+                "{name}"
+            );
+        }
+    }
     // The extra account keeps the home that was checked. The main account isn't pinned.
     assert_eq!(calls[0].var("HOME"), home);
     assert_eq!(calls[1].var("HOME"), "/moved-home");
