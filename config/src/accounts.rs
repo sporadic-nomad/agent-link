@@ -4,6 +4,7 @@
 //! so a UI, a change and a launch always agree. The folder checks look at the real files,
 //! but never change any. Only [`create`] does.
 
+use std::ffi::OsStr;
 use std::fs::{self, DirBuilder};
 use std::io::ErrorKind;
 use std::path::{Component, Path, PathBuf, is_separator};
@@ -355,9 +356,74 @@ pub(crate) fn shared_login(paths: Option<&[PathBuf]>) -> Result<(), FolderProble
 
 /// Whether `folder` is one of `paths` or inside one, also through links. Creating it would
 /// then create that shared login folder.
+///
+/// What doesn't exist yet keeps the case that was written, so its names are also compared
+/// without case, unless the disk is known to tell case apart. Otherwise, on a disk that
+/// ignores case, creating `.config/Anthropic/accounts` would create `.config/anthropic`.
+/// Only macOS says, so other systems always ignore case here, which can refuse a folder
+/// that only differs in case. **Names that a disk treats as the same in other ways, such as
+/// another Unicode normalization, aren't recognized.**
 pub(crate) fn inside_shared_login(folder: &Path, paths: &[PathBuf]) -> bool {
     let folder = real_path(folder);
-    paths.iter().any(|path| folder.starts_with(real_path(path)))
+    paths.iter().any(|path| {
+        let path = real_path(path);
+        folder.starts_with(&path) || creates(&folder, &path)
+    })
+}
+
+/// Whether `folder` is `other` or inside it, as the disk compares names, so creating it
+/// with the missing folders on its way would create `other`. Both come from [`real_path`],
+/// so the parts that exist have their real case. The missing parts can only be the same if
+/// they're created in the same existing folder, whose disk then decides whether case
+/// matters.
+fn creates(folder: &Path, other: &Path) -> bool {
+    let (Some((at, created)), Some((other_at, missing))) =
+        (after_existing(folder), after_existing(other))
+    else {
+        return false;
+    };
+    if missing.len() > created.len() || !is_same(at, other_at) {
+        return false;
+    }
+    let ignores_case = may_ignore_case(at);
+    let same_case = |one: &OsStr, other: &OsStr| {
+        fold_case(one).is_some_and(|one| Some(one) == fold_case(other))
+    };
+    let mut names = created.iter().zip(&missing);
+    names.all(|(&one, &other)| one == other || (ignores_case && same_case(one, other)))
+}
+
+/// The nearest part of a path that exists, even as a broken link, and the names after it.
+fn after_existing(path: &Path) -> Option<(&Path, Vec<&OsStr>)> {
+    let at = path.ancestors().find(|it| it.symlink_metadata().is_ok())?;
+    Some((at, path.strip_prefix(at).ok()?.iter().collect()))
+}
+
+/// A name with its case removed, or `None` if it isn't Unicode. Upper case first, so that
+/// letters such as `ſ` match the ones that their capitals do.
+fn fold_case(name: &OsStr) -> Option<String> {
+    Some(name.to_str()?.to_uppercase().to_lowercase())
+}
+
+/// Whether the disk of an existing folder can ignore case in the names created in it. Only
+/// macOS can tell. Elsewhere, some disks ignore case too, so it's assumed.
+fn may_ignore_case(folder: &Path) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let Ok(path) = std::ffi::CString::new(folder.as_os_str().as_bytes()) else {
+            return true;
+        };
+        // SAFETY: `path` is a NUL-terminated string that lives until the call returns, and
+        // `pathconf` only reads it. It returns 1 if case matters, 0 if not, or -1.
+        let case_sensitive = unsafe { libc::pathconf(path.as_ptr(), libc::_PC_CASE_SENSITIVE) };
+        case_sensitive != 1
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = folder;
+        true
+    }
 }
 
 /// Replaces a `~` at the start, alone or before a separator. Then `~name` isn't absolute,

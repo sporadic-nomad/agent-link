@@ -50,7 +50,9 @@ format. Versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   it. A home that isn't absolute blocks the account with `FolderProblem::HomeUnknown`.
   Creating an extra account is refused too, with `MutationError::AccountFolder`, so none is
   saved that would be blocked at once. So is one whose folder would be in a shared login
-  folder, even through a link. A path whose parent is a file can't hold a login, so
+  folder, even through a link. Missing names are compared without case unless macOS
+  reports a case-sensitive disk, so on other systems a folder that differs only in case
+  is refused too. A path whose parent is a file can't hold a login, so
   it doesn't block. A driver's `new_accounts` doesn't show this yet. A moved `%APPDATA%` on
   Windows isn't handled yet.
   [Profile facts](docs/permissions-and-probes.md#profile-facts)
@@ -62,7 +64,9 @@ format. Versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   returns `CheckFailure::Timeout`. No worker starts it after that time, even one that
   takes the queue first. A check that has started always finishes. Each call is a
   new check, without the engine's keys, routing or login-storage variables.
-  `CheckRunner::new_account_version` runs it, and returns `None` by default.
+  It finds the program with the driver's registered launchers, which fall back to its ID
+  as launches do. `CheckRunner::new_account_version` runs it, and returns `None` by
+  default.
   [Status and model checks](docs/workspace-crates.md#status-and-model-checks)
 
 - [Adding an Agent](docs/adding-an-agent.md), a guide to adding an agent CLI: its profile,
@@ -90,9 +94,10 @@ format. Versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   Snapshots never have a known secret's value, and locked ones have no settings.
   `MutationResponse`, `AgentSettingsError` and `RefreshRequest` complete the contract. Its
   JSON examples cover every variant. `CheckedStatus::folder_problem` says why an
-  account's folder is blocked, including when it's shared. A driver's `new_accounts` uses
-  the built-in instance's version only if none of its settings that reach the program
-  lookup, including its folder and variable fields, are set. If a change's error has a
+  account's folder is blocked, including when it's shared. A driver's `new_accounts` is
+  `blocked` only when no version could allow accounts, and otherwise `unknown`: no check
+  in a snapshot runs without the engine's keys, routing and login-storage variables, as a
+  new account's does. If a change's error has a
   code, that change wasn't saved. If a snapshot showed a check or lookup, a notice says
   when it ends. If the settings couldn't be read or were locked, that's
   `CheckChange::Withdrawn`, so `Status` always means that a check finished. Withdrawn
@@ -354,7 +359,9 @@ format. Versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   References saved before version 3 belong to any store of their kind, but their cleanup
   only finishes after a store reports that it removed something (`SecretStore::delete`
   returns `SecretDeletion`), so another store of that kind can't drop their rows while the
-  values stay. A saturated worker still accepts removals, and
+  values stay. All of a save's secret writes share one 30-second limit, so a save with
+  several new values never waits longer than one could. A saturated worker still accepts
+  removals, and
   unsupported Keychain builds reject new credentials before reserving journal entries. **It can't be published until an `agent-link` release has the APIs it uses.**
   [Guide](docs/workspace-crates.md#agent-link-config-config)
 - `AgentProfile::default_config_dir` gives the config folder that the CLI uses if

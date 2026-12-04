@@ -19,8 +19,7 @@ use crate::host::{Host, RoleDefault, RoleDescriptor};
 use crate::id::{InstanceId, McpServerId};
 use crate::instance::{AgentInstanceConfig, NamedValue, SecretBackendKind, StoredValue};
 use crate::resolve::{
-    ChipRemoval, LaunchOverrides, LaunchPreview, LaunchStatus, LaunchTarget, ResolveError,
-    active_field, resolve,
+    ChipRemoval, LaunchOverrides, LaunchPreview, LaunchStatus, LaunchTarget, ResolveError, resolve,
 };
 use crate::secrets::SecretError;
 use crate::settings::{AgentSettings, McpServerConfig, McpTransport};
@@ -70,9 +69,7 @@ pub(super) fn snapshot(
         revision,
         lock: (),
         roles: roles.map(|it| role(host, &settings, it)).collect(),
-        drivers: drivers
-            .map(|it| driver(host, &settings, &checks, it))
-            .collect(),
+        drivers: drivers.map(|it| driver(host, it)).collect(),
         checking: instances.iter().any(|it| it.checking || it.models.checking),
         instances,
         mcp_servers: McpServersSnapshot {
@@ -138,12 +135,7 @@ fn role(host: &Host, settings: &AgentSettings, role: &RoleDescriptor) -> RoleSna
     }
 }
 
-fn driver(
-    host: &Host,
-    settings: &AgentSettings,
-    checks: &BTreeMap<InstanceId, ObservedInstance>,
-    driver: &DriverDescriptor,
-) -> DriverSnapshot {
+fn driver(host: &Host, driver: &DriverDescriptor) -> DriverSnapshot {
     let transports = driver.transports.iter().map(|(&transport, support)| {
         let support = TransportSnapshot {
             model: support.model,
@@ -165,49 +157,21 @@ fn driver(
             SignInSupport::Command => SignInKind::Command,
             SignInSupport::NeedsProvider => SignInKind::NeedsProvider,
         },
-        new_accounts: new_accounts(host, settings, checks, driver),
+        new_accounts: new_accounts(host, driver),
         untested: driver.untested,
         fields: driver.fields.iter().map(field).collect(),
     }
 }
 
-/// A new account uses the driver's default program. The built-in instance's check is only
-/// about that one if none of its settings could choose another, such as with `PATH`.
-fn new_accounts(
-    host: &Host,
-    settings: &AgentSettings,
-    checks: &BTreeMap<InstanceId, ObservedInstance>,
-    driver: &DriverDescriptor,
-) -> AccountSnapshot {
-    let mut instances = settings.instances.iter();
-    let found = instances
-        .find(|(id, _)| id.as_str() == driver.id)
-        .filter(|(_, it)| finds_default_program(driver, it))
-        .and_then(|(id, _)| checks.get(id)?.status.as_ref())
-        .and_then(|status| status.result.as_ref().ok());
-    let version = found.and_then(cli_version);
-    match host.drivers().account_decision(&driver.id, version) {
-        // That program hasn't been checked, so it's checked when an account is created.
-        // After a check without a version, even if it's missing, nothing allows one.
-        AccountDecision::Blocked(AccountBlock::UnreadableVersion) if found.is_none() => {
-            AccountSnapshot::Unknown {}
-        }
+/// Only what no version can change. A new account's program is checked when one is created,
+/// without the engine's keys, routing or login-storage variables. No other check shows what
+/// that one finds: even the built-in instance's inherits those variables, and the login
+/// shell's startup files can choose another `PATH` with them.
+fn new_accounts(host: &Host, driver: &DriverDescriptor) -> AccountSnapshot {
+    match host.drivers().account_decision(&driver.id, None) {
+        AccountDecision::Blocked(AccountBlock::UnreadableVersion) => AccountSnapshot::Unknown {},
         decision => account_decision(decision),
     }
-}
-
-/// Whether none of the instance's own settings reach the program lookup. Its program,
-/// variables, config folder and variable fields all do, and the login shell's startup
-/// files can then choose another `PATH`. Argument fields don't.
-fn finds_default_program(driver: &DriverDescriptor, instance: &AgentInstanceConfig) -> bool {
-    let mut variables = driver.fields.iter().filter(|field| {
-        matches!(field.target, FieldTarget::Environment { .. })
-            && active_field(instance, &field.key).is_some()
-    });
-    instance.program.is_none()
-        && instance.environment.is_empty()
-        && instance.config_dir.is_none()
-        && variables.next().is_none()
 }
 
 fn transport_kind(transport: Transport) -> TransportKind {

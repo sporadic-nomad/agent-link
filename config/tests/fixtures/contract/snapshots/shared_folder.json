@@ -346,7 +346,7 @@
       },
       "sign_in": "none",
       "new_accounts": {
-        "status": "tested"
+        "status": "unknown"
       },
       "untested": true,
       "fields": [

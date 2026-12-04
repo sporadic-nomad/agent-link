@@ -34,8 +34,9 @@ pub trait CheckRunner: Send + Sync {
         None
     }
     /// A new account's `--version` check of the driver's default program, for
-    /// [`StatusCoordinator::new_account_version`]. Returns only the version number, or
-    /// `None` if it can't be read. Default: `None`.
+    /// [`StatusCoordinator::new_account_version`]. That's the first of the registered
+    /// [`DriverDescriptor::launchers`] found, which fall back to the driver's ID as launches
+    /// do. Returns only the version number, or `None` if it can't be read. Default: `None`.
     fn new_account_version(&self, _driver_id: &str) -> Option<String> {
         None
     }
@@ -235,7 +236,9 @@ impl CheckRunner for ProductionRunner {
         lookup.timeout = self.context.timeout;
         lookup.shell.clone_from(&self.context.shell);
         lookup.cwd = Some(self.context.cwd.clone());
-        let found = find_program(profile.launchers(), &env, &lookup);
+        // The registered list, which falls back to the driver's ID as launches do.
+        let launchers: Vec<_> = driver.launchers.iter().map(String::as_str).collect();
+        let found = find_program(&launchers, &env, &lookup);
 
         let mut options = ProbeOptions::default();
         options.timeout = self.context.timeout;

@@ -207,7 +207,10 @@ pub struct DriverSnapshot {
     /// How to sign in.
     pub sign_in: SignInKind,
     /// Whether another account can be created. **Offer it unless this is
-    /// [`Blocked`](AccountSnapshot::Blocked).** The version is checked again first.
+    /// [`Blocked`](AccountSnapshot::Blocked).** The version is checked again first. It's
+    /// only blocked when no version could allow accounts, and otherwise
+    /// [`Unknown`](AccountSnapshot::Unknown), because no check in a snapshot runs with a new
+    /// account's variables.
     pub new_accounts: AccountSnapshot,
     /// Whether the agent hasn't been tested, so the UI should say so.
     pub untested: bool,
@@ -359,7 +362,8 @@ pub struct VisibilitySnapshot {
 #[serde(tag = "status", rename_all = "snake_case", deny_unknown_fields)]
 pub enum AccountSnapshot {
     /// There's no finished check to decide with, or an existing account's program is
-    /// missing. The version is checked before anything needs it.
+    /// missing. A new account always has this unless it's blocked. The version is checked
+    /// before anything needs it.
     Unknown {},
     /// This version was tested.
     Tested {},

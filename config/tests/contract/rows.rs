@@ -414,12 +414,14 @@ fn an_account_decision_needs_a_finished_check() {
     assert!(!row.inherits_credentials);
 }
 
+/// The built-in instance's check inherits the engine's keys, routing and login-storage
+/// variables, which a new account's doesn't, and the login shell can choose another `PATH`
+/// with them. So whatever it found, only a block that no version could change shows.
 #[test]
-fn new_accounts_use_only_the_default_programs_version() {
-    let with_check = |edit: fn(&mut AgentInstanceConfig), check: ObservedInstance| {
+fn new_accounts_never_use_the_built_in_instances_version() {
+    let new_accounts = |check: ObservedInstance| {
         let host = robot_host();
-        let mut settings = AgentSettings::new(host.drivers());
-        edit(settings.instances.get_mut(&id("robot")).unwrap());
+        let settings = AgentSettings::new(host.drivers());
         let observed = ready(settings).with_instance(id("robot"), check);
         let snapshot = settings_of(snapshot(&host, observed));
         let find = |name: &str| {
@@ -427,56 +429,34 @@ fn new_accounts_use_only_the_default_programs_version() {
             let driver = drivers.find(|driver| driver.id == name).unwrap();
             serde_json::to_value(&driver.new_accounts).unwrap()
         };
+        // No version can allow these.
         assert_eq!(find("claude")["reason"], "no_evidence");
         find("robot")
     };
-    let support = |edit, version: Option<&str>| {
+    let version = |version: Option<&str>| {
         let mut found = evidence("");
         found.cli_version = version.map(Into::into);
-        with_check(edit, checked(Ok(found)))
+        checked(Ok(found))
     };
-    let same = |_: &mut AgentInstanceConfig| {};
-    assert_eq!(support(same, Some("2.0.0"))["status"], "tested");
-    assert_eq!(support(same, Some("2.5.0"))["status"], "untested");
-    assert_eq!(support(same, Some("1.9.0"))["reason"], "too_old");
-    assert_eq!(support(same, Some("3.0.0"))["reason"], "known_problem");
-    // A finished check without a version doesn't allow new accounts.
-    assert_eq!(support(same, None)["reason"], "unreadable_version");
-    for program in [ProgramState::Missing, ProgramState::LookupFailed] {
-        let check = checked(Ok(CheckEvidence {
+    let missing = |program| {
+        checked(Ok(CheckEvidence {
             program,
             ..Default::default()
-        }));
-        assert_eq!(with_check(same, check)["reason"], "unreadable_version");
+        }))
+    };
+    for check in [
+        version(Some("2.0.0")),
+        version(Some("2.5.0")),
+        version(Some("1.9.0")),
+        version(Some("3.0.0")),
+        version(None),
+        missing(ProgramState::Missing),
+        missing(ProgramState::LookupFailed),
+        checked(Err(CheckFailure::Worker)),
+        ObservedInstance::default(),
+    ] {
+        assert_eq!(new_accounts(check), json!({ "status": "unknown" }));
     }
-    // Without a check of the default program, it's checked when an account is created.
-    let unchecked = with_check(same, ObservedInstance::default());
-    assert_eq!(unchecked["status"], "unknown");
-    let failed = with_check(same, checked(Err(CheckFailure::Worker)));
-    assert_eq!(failed["status"], "unknown");
-    let other_program = |it: &mut AgentInstanceConfig| it.program = Some("other".into());
-    assert_eq!(support(other_program, Some("3.0.0"))["status"], "unknown");
-    // A variable such as PATH could choose another program.
-    let other_path = |it: &mut AgentInstanceConfig| {
-        it.environment = vec![NamedValue::new("PATH", StoredValue::plain("/other"))];
-    };
-    assert_eq!(support(other_path, Some("3.0.0"))["status"], "unknown");
-    // So could the login shell's startup files, which see its folder and variable fields.
-    let folder = |it: &mut AgentInstanceConfig| it.config_dir = Some("/accounts/main".into());
-    assert_eq!(support(folder, Some("3.0.0"))["status"], "unknown");
-    let note = |it: &mut AgentInstanceConfig| {
-        let note = StoredValue::plain("private");
-        it.driver_fields.insert("note".into(), note);
-    };
-    assert_eq!(support(note, Some("3.0.0"))["status"], "unknown");
-    // Argument fields never reach the lookup.
-    let arguments = |it: &mut AgentInstanceConfig| {
-        it.driver_fields
-            .insert("fast".into(), StoredValue::plain(true));
-        it.driver_fields
-            .insert("region".into(), StoredValue::plain("eu"));
-    };
-    assert_eq!(support(arguments, Some("3.0.0"))["reason"], "known_problem");
 }
 
 #[test]

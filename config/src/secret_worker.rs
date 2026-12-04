@@ -110,14 +110,10 @@ impl Worker {
             .map(|_| Arc::new(Ticket(self.admission.clone())))
             .map_err(|_| SecretError::Unavailable)
     }
-    pub fn call<T: Send + 'static>(
-        &self,
-        ticket: Arc<Ticket>,
-        op: impl FnOnce(&dyn SecretStore) -> Result<T, SecretError> + Send + 'static,
-    ) -> Result<T, SecretError> {
-        self.call_until(ticket, None, op)
-    }
-    fn call_until<T: Send + 'static>(
+    /// Runs `op` on the worker. The caller waits up to the clock's limit, including queue
+    /// time, and never past `deadline`. A caller with several calls passes one deadline, so
+    /// their waits together stay within one limit.
+    pub fn call_until<T: Send + 'static>(
         &self,
         ticket: Arc<Ticket>,
         deadline: Option<Instant>,

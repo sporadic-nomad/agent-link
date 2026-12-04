@@ -832,3 +832,29 @@ echo "$* key=${ANTHROPIC_API_KEY:-} url=${ANTHROPIC_BASE_URL:-} store=${ANTHROPI
     assert_eq!(p.calls(), ["--version key= url= store="; 2]);
     assert_eq!(c.new_account_version("unknown", WAIT), Ok(None));
 }
+
+/// `robot`'s profile has no launchers, so like its launches, the check runs its ID.
+#[test]
+fn a_new_accounts_version_check_finds_a_driver_without_launchers_by_its_id() {
+    let p = Programs::new();
+    let path = p.root.path();
+    let bin = path.join("bin");
+    fs::create_dir(&bin).unwrap();
+    executable(
+        &bin.join("robot"),
+        "#!/bin/sh\necho \"$*\" >> \"$CALLS\"\n[ \"$1\" = --version ] && echo \"robot 2.1.0\"\n",
+    );
+    let mut ctx = LaunchContext::new(path);
+    ctx.shell = Some("/bin/sh".into());
+    ctx.env.inherit = false;
+    ctx.env
+        .set("HOME", path)
+        .set("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+        .set("CALLS", path.join("calls"));
+    let c = StatusCoordinator::new(p.store.clone(), ctx, Instant::now, |_| {}).unwrap();
+    assert_eq!(
+        c.new_account_version("robot", WAIT),
+        Ok(Some("2.1.0".into()))
+    );
+    assert_eq!(p.calls(), ["--version"]);
+}

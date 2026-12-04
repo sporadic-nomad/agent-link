@@ -26,6 +26,7 @@ use crate::store::{LoadError, LoadedSettings, LockedSettings, SettingsStore};
 use crate::{CleanupScope, SecretRef};
 use apply::{Change, SecretWrite, own_folder};
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 /// A reservation's guard, shared by the change and the worker call that writes it. The
 /// mutex only makes it `Sync`, so it can be shared.
@@ -663,8 +664,9 @@ enum Saved {
 impl SettingsStore {
     /// Makes one change and saves it once, if the settings still have the expected
     /// revision. This reads the settings first, as [`load`](Self::load) does, and checks the
-    /// whole new document. Repository calls and folder checks can block. Secret writes wait
-    /// up to 30 seconds. A timeout ends this save even if the backend later succeeds.
+    /// whole new document. Repository calls and folder checks can block. All of a save's
+    /// secret writes share one 30-second limit, from before the first one is reserved. A
+    /// timeout ends this save even if the backend later succeeds.
     ///
     /// - **Only what's being changed must follow the drivers' rules.** Other saved problems
     ///   never stop a change.
@@ -817,7 +819,13 @@ impl SettingsStore {
         reserved: &mut Vec<SecretRef>,
         guards: &mut Vec<Guard>,
     ) -> Result<(), MutationError> {
+        // One limit for all of them, so a save never waits longer than one write could.
+        let deadline = Instant::now().checked_add(self.worker.clock.wait_limit());
         for write in writes {
+            // Nothing is reserved for a write that can't start in time.
+            if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+                return Err(MutationError::SecretStoreUnavailable);
+            }
             let reference = write.reference;
             let guard = match self
                 .repository
@@ -837,10 +845,12 @@ impl SettingsStore {
             guards.push(guard.clone());
             let id = reference.id;
             let value = write.value;
-            let result = self.worker.call(ticket.clone(), move |backend| {
-                let _guard = guard;
-                backend.put(&id, &value)
-            });
+            let result = self
+                .worker
+                .call_until(ticket.clone(), deadline, move |backend| {
+                    let _guard = guard;
+                    backend.put(&id, &value)
+                });
             if result.is_err() {
                 return Err(MutationError::SecretStoreUnavailable);
             }

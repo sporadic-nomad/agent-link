@@ -205,6 +205,72 @@ fn timed_out_success_and_failure_remain_owned_until_the_call_returns() {
         }
     }
 }
+/// A save's secret writes share one limit. Each write here fits in it alone, but the second
+/// one runs out, so nothing is saved, and the third one is never reserved or written.
+#[test]
+fn a_saves_secret_writes_share_one_wait_limit() {
+    struct SlowPuts {
+        inner: Arc<dyn SecretStore>,
+        delay: Duration,
+        puts: AtomicUsize,
+    }
+    impl SecretStore for SlowPuts {
+        fn get(&self, id: &SecretId) -> Result<SecretValue, SecretError> {
+            self.inner.get(id)
+        }
+        fn put(&self, id: &SecretId, v: &SecretValue) -> Result<(), SecretError> {
+            self.puts.fetch_add(1, Ordering::SeqCst);
+            // The store's own time, not synchronization: a sleep never ends early.
+            std::thread::sleep(self.delay);
+            self.inner.put(id, v)
+        }
+        fn delete(&self, id: &SecretId) -> Result<SecretDeletion, SecretError> {
+            self.inner.delete(id)
+        }
+    }
+    let executable = if cfg!(windows) {
+        r"C:\tools\server.exe"
+    } else {
+        "/opt/tools/server"
+    };
+    let value = |name| json!({"name":name,"secret":true,"value":{"op":"set","value":MARKER}});
+    let server = json!({
+        "type": "upsert_mcp_server", "display_name": "server", "enabled": true,
+        "transport": {
+            "type": "stdio", "executable": executable, "args": [],
+            "environment": [value("KEY_A"), value("KEY_B"), value("KEY_C")],
+        },
+    });
+    for file in [false, true] {
+        let mut app = App::new(file);
+        let row = app.repo.row();
+        let limit = Duration::from_millis(400);
+        let slow = Arc::new(SlowPuts {
+            inner: app.backend.clone(),
+            delay: limit * 5 / 8,
+            puts: 0.into(),
+        });
+        let clock = Arc::new(ShortWait((limit.as_millis() as usize).into()));
+        app.store = app
+            .store
+            .clone()
+            .with_secret_store(slow.clone(), clock.clone());
+        assert_eq!(
+            app.change(server.clone()).unwrap_err(),
+            MutationError::SecretStoreUnavailable
+        );
+        assert_eq!(app.repo.row(), row);
+        clock.0.store(30_000, Ordering::SeqCst);
+        // The late second write still finishes, and then both are removed.
+        app.drain();
+        assert_eq!(slow.puts.load(Ordering::SeqCst), 2);
+        assert!(app.repo.journal_rows().is_empty());
+        // With room for all three, the same change is saved.
+        app.change(server.clone()).unwrap();
+        assert_eq!(slow.puts.load(Ordering::SeqCst), 5);
+        assert_eq!(app.repo.row().unwrap().0, row.as_ref().unwrap().0 + 1);
+    }
+}
 #[test]
 fn two_cleanup_engines_and_a_late_commit_cannot_take_a_claimed_version() {
     for file in [false, true] {

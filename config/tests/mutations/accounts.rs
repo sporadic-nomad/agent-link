@@ -459,6 +459,47 @@ fn an_accounts_folder_inside_a_shared_login_creates_nothing() {
     }
 }
 
+/// On a disk that ignores case, creating `.SHARED/login` creates `.shared/login`. The
+/// missing names keep the case that was written, so they're compared without it. Whether
+/// `.shared` exists decides which names are missing.
+#[test]
+fn an_accounts_folder_that_is_a_shared_login_in_another_case_creates_nothing() {
+    let engine = Engine::without_accounts();
+    let home = engine.folder.join("home");
+    std::fs::write(engine.folder.join("case-probe"), "").unwrap();
+    let ignores_case = engine.folder.join("CASE-PROBE").symlink_metadata().is_ok();
+    // Only macOS can tell, so other systems always refuse.
+    let refused = ignores_case || !cfg!(target_os = "macos");
+    for shared_exists in [false, true] {
+        if shared_exists {
+            std::fs::create_dir(home.join(".shared")).unwrap();
+        }
+        for accounts in [
+            ".SHARED/login/accounts",
+            ".shared/LOGIN/accounts",
+            ".Shared/Login",
+        ] {
+            let accounts = home.join(accounts);
+            let mut other = Engine::at(&engine.folder);
+            other.store = test_store(host(&accounts, drivers()), other.repository.clone());
+            other.store.load().unwrap();
+            let shown = format!("{accounts:?}, .shared exists: {shared_exists}");
+            if refused {
+                let error = other.refuse(create("Second"));
+                let shared_login = MutationError::AccountFolder(FolderProblem::SharedLogin);
+                assert_eq!(error, shared_login, "{shown}");
+                assert!(accounts.symlink_metadata().is_err(), "{shown}");
+            } else {
+                other.change(create("Second"));
+            }
+            assert!(
+                home.join(".shared/login").symlink_metadata().is_err(),
+                "{shown}"
+            );
+        }
+    }
+}
+
 #[test]
 fn an_invalid_account_creates_nothing() {
     let engine = with_fixed_id(Engine::without_accounts());
