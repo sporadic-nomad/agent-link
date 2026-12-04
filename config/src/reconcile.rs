@@ -50,7 +50,8 @@ pub(crate) fn input_key(
         .mcp_servers
         .iter()
         .filter(|(id, s)| supports_mcp && s.enabled && !disabled_mcp_servers.contains(id))
-        .map(|(id, s)| (id, &s.transport))
+        // Agents see the name, so renaming one changes their launches.
+        .map(|(id, s)| (id, &s.display_name, &s.transport))
         .collect();
     Some(digest((
         "instance-v1",

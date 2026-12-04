@@ -47,10 +47,17 @@ use crate::env::EnvPolicy;
 use crate::{Error, Result};
 use serde_json::{Value, json};
 
+mod backend;
 mod render;
 #[cfg(test)]
 mod tests;
 mod validate;
+
+pub use backend::{McpConflict, McpConflictKind};
+pub use validate::{
+    MAX_MCP_ARGS, MAX_MCP_NAME_BYTES, MAX_NAMED_VALUES, RESERVED_ENV_PREFIX, ToolPart, ToolRule,
+    ToolsProblem,
+};
 
 /// Maximum combined CLI/MCP descriptors accepted by one preparation.
 pub const MAX_TOOLS: usize = 64;
@@ -265,7 +272,7 @@ impl AgentTools {
         for tool in &self.cli {
             text.push_str(&format!(
                 "- {}: {}\n",
-                json!(validate::path(&tool.executable)?),
+                json!(validate::path(&tool.executable, None, ToolPart::Cli)?),
                 tool.description
             ));
         }
@@ -385,17 +392,8 @@ impl AgentTools {
 
     fn prepare(&self, backend: Option<McpBackend>) -> Result<render::Prepared> {
         self.validate()?;
+        self.check_backend(backend)?;
         let has_mcp = !self.servers.is_empty() || self.policy == McpPolicy::Exclusive;
-        if has_mcp && backend.is_none() {
-            return Err(Error::Unsupported(
-                "profile has no per-run MCP mapping for this transport".into(),
-            ));
-        }
-        if self.policy == McpPolicy::Exclusive && backend != Some(McpBackend::Claude) {
-            return Err(Error::Unsupported(
-                "exclusive MCP configuration is supported only by Claude".into(),
-            ));
-        }
         render::prepare(self, backend, has_mcp)
     }
 }

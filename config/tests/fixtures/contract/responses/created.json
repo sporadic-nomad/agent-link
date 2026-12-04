@@ -56,7 +56,7 @@
               "max"
             ],
             "extra_args": true,
-            "mcp": false
+            "mcp": true
           },
           "terminal": {
             "model": true,
@@ -68,7 +68,7 @@
               "max"
             ],
             "extra_args": true,
-            "mcp": false
+            "mcp": true
           }
         },
         "sign_in": "command",
@@ -123,7 +123,7 @@
             "model": false,
             "efforts": [],
             "extra_args": true,
-            "mcp": false
+            "mcp": true
           },
           "terminal": {
             "model": false,
@@ -162,7 +162,7 @@
               "max"
             ],
             "extra_args": true,
-            "mcp": false
+            "mcp": true
           },
           "terminal": {
             "model": true,
@@ -176,7 +176,7 @@
               "max"
             ],
             "extra_args": true,
-            "mcp": false
+            "mcp": true
           }
         },
         "sign_in": "needs_provider",
@@ -211,7 +211,7 @@
               "persistent"
             ],
             "extra_args": true,
-            "mcp": false
+            "mcp": true
           },
           "terminal": {
             "model": true,
@@ -227,7 +227,7 @@
               "persistent"
             ],
             "extra_args": true,
-            "mcp": false
+            "mcp": true
           }
         },
         "sign_in": "command",
@@ -958,7 +958,7 @@
       }
     ],
     "mcp_servers": {
-      "available": false,
+      "available": true,
       "servers": []
     },
     "secret_backend": {

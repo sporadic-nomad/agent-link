@@ -605,7 +605,10 @@ fn there_can_be_100_instances_and_64_servers() {
             let server = settings.mcp_servers[&server_id("files")].clone();
             for n in settings.mcp_servers.len()..count {
                 let id = server_id(&format!("server{n}"));
-                settings.mcp_servers.insert(id, server.clone());
+                // Agents tell them apart by name.
+                let mut server = server.clone();
+                server.display_name = format!("server{n}");
+                settings.mcp_servers.insert(id, server);
             }
             assert_eq!(settings.mcp_servers.len(), count);
         })
@@ -642,7 +645,8 @@ fn the_whole_document_has_a_size_limit() {
     assert_eq!(check(&sized(MAX_DOCUMENT_BYTES + 1)), expected);
 }
 
-// MCP servers. Only the document's own rules apply, because MCP is still off.
+// MCP servers. The document's own rules come first, then `agent-link`'s limits for all
+// servers together. One agent's own rules never make a document invalid.
 
 #[track_caller]
 fn after_server(server: &str, change: impl FnOnce(&mut McpServerConfig)) -> Result<(), Problem> {
@@ -673,6 +677,21 @@ fn after_http(change: impl FnOnce(&mut String, &mut Vec<NamedValue>)) -> Result<
 
 #[test]
 fn server_text_is_within_the_limit() {
+    // The longest of each that `agent-link` also accepts: a name has its own limit, a
+    // program is a full path, and an address has a host.
+    let padded = |start: &str| start.to_owned() + &"x".repeat(MAX_VALUE_BYTES - start.len());
+    let name = "x".repeat(agent_link::tools::MAX_MCP_NAME_BYTES);
+    assert_eq!(
+        after_server("files", |server| server.display_name = name),
+        Ok(())
+    );
+    let longest_program = padded("/");
+    assert_eq!(
+        after_stdio(|executable, _, _| *executable = longest_program),
+        Ok(())
+    );
+    let longest_url = padded("https://example.com/");
+    assert_eq!(after_http(|url, _| *url = longest_url), Ok(()));
     let too_long = longest() + "x";
     for (text, problem) in [
         (longest().as_str(), None),
@@ -680,13 +699,17 @@ fn server_text_is_within_the_limit() {
         ("a\0", Some(SettingsProblem::Nul)),
         (&too_long, Some(SettingsProblem::TooLarge)),
     ] {
-        let expected = |server, field| problem.map_or(Ok(()), |it| in_server(server, field, it));
+        // The document's own limits come first. Within them, these break `agent-link`'s.
+        let expected =
+            |server, field, otherwise| in_server(server, field, problem.unwrap_or(otherwise));
         let name = after_server("files", |server| server.display_name = text.into());
-        assert_eq!(name, expected("files", "display_name"));
+        let invalid = SettingsProblem::InvalidServerName;
+        assert_eq!(name, expected("files", "display_name", invalid));
         let executable = after_stdio(|executable, _, _| *executable = text.into());
-        assert_eq!(executable, expected("files", "executable"));
+        let invalid = SettingsProblem::InvalidProgram;
+        assert_eq!(executable, expected("files", "executable", invalid));
         let url = after_http(|url, _| *url = text.into());
-        assert_eq!(url, expected("search", "url"));
+        assert_eq!(url, expected("search", "url", SettingsProblem::InvalidUrl));
         // An argument can be blank.
         let args = after_stdio(|_, args, _| *args = vec!["--ok".into(), text.into()]);
         let problem = problem.filter(|problem| *problem != SettingsProblem::Blank);

@@ -610,7 +610,8 @@ pub enum InstanceErrorCode {
     SignedOut,
     /// The check itself failed.
     CheckFailed,
-    /// Some of its MCP servers can't be used together. Not used until MCP is available.
+    /// Some of its MCP servers break its agent's own rules, together or alone. It names
+    /// them, and the instance can't launch until one is turned off for it or changed.
     McpConflict,
 }
 
@@ -784,7 +785,7 @@ pub enum ModelErrorCode {
 #[serde(deny_unknown_fields)]
 pub struct McpServersSnapshot {
     /// Whether they can be changed or used. **While this is `false`, offer no MCP
-    /// controls.** It's always `false` for now.
+    /// controls.** This release always sets it.
     pub available: bool,
     /// The servers, in ID order.
     pub servers: Vec<McpServerSnapshot>,

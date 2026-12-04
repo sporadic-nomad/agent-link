@@ -163,6 +163,16 @@ the MCP mapping; extension loading reports that missing API.
   across its servers are rejected. Use env/header fields for secrets, not arguments or
   URL query strings. Host environment removals win; PATH prepends follow EnvPolicy's
   existing rules. `AGENT_LINK_MCP_` is reserved for generated environment keys.
+- **Checking without attaching.** `McpServer::check` and `AgentTools::check` run the
+  shared limits above, which apply to every backend. `AgentTools::check_backend(backend)`
+  runs one backend's own rules: `${` for Claude and Pi, Pi's name and value forms, and
+  Codex's shared environment. `None` or an unsupported policy is `Unsupported`. They
+  create no files, and attachments use the same checks with the same messages. Their
+  errors, `ToolsProblem` (server index, `ToolPart`, `ToolRule`) and `McpConflict`
+  (`McpConflictKind` and the server indexes), never contain a value, so a host can save
+  servers that only some agents accept, and say which ones conflict. The fixed limits are
+  `MAX_MCP_NAME_BYTES`, `MAX_MCP_ARGS`, `MAX_NAMED_VALUES`, `RESERVED_ENV_PREFIX` and
+  `MAX_CONFIGURATION_BYTES`.
 - Existing MCP flags, duplicate attachments and unusable end-of-options placement
   are rejected where detected. Tool descriptors and attachments redact Debug output;
   ordinary launch Debug/explicit tracing can still show arguments you supplied.

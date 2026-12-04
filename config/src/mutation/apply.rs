@@ -20,7 +20,7 @@ use crate::check::{
 use crate::driver::DriverDescriptor;
 use crate::driver_check::DriverProblem;
 use crate::host::Host;
-use crate::id::{InstanceId, RoleId};
+use crate::id::{InstanceId, McpServerId, RoleId};
 use crate::instance::{AgentInstanceConfig, ModelChoice, NamedValue, StoredValue};
 use crate::settings::AgentSettings;
 use crate::{SecretBackendConfig, SecretRef, SecretValue};
@@ -33,9 +33,11 @@ pub(super) struct Change<'a> {
     pub context: &'a MutationContext,
     pub account_ids: fn() -> Option<u64>,
     pub settings: AgentSettings,
-    pub write: Option<SecretWrite>,
+    /// New secrets, written in this order before the save.
+    pub writes: Vec<SecretWrite>,
     /// A new account, whose folder doesn't exist yet.
     pub created_instance: Option<InstanceId>,
+    pub created_mcp_server: Option<McpServerId>,
     pub kept_folders: Vec<String>,
 }
 
@@ -189,16 +191,25 @@ impl<'a> Change<'a> {
                 }
                 instance.driver_fields.remove(&key);
             }
-            M::UpsertMcpServer { .. }
-            | M::RemoveMcpServer { .. }
-            | M::SetInstanceMcpEnabled { .. } => return Err(MutationError::McpUnavailable),
+            M::UpsertMcpServer {
+                server_id,
+                display_name,
+                enabled,
+                transport,
+            } => self.upsert_mcp_server(server_id, display_name, enabled, transport)?,
+            M::RemoveMcpServer { server_id } => self.remove_mcp_server(&server_id)?,
+            M::SetInstanceMcpEnabled {
+                instance_id,
+                server_id,
+                enabled,
+            } => self.set_mcp_enabled(&instance_id, &server_id, enabled)?,
         }
         Ok(())
     }
 
     /// The instance to change, and its driver. An unavailable instance never changes, and
     /// only [`remove_instance`](Self::remove_instance) works without a driver.
-    fn instance(
+    pub(super) fn instance(
         &mut self,
         id: &InstanceId,
     ) -> Result<(&'a DriverDescriptor, &mut AgentInstanceConfig)> {
@@ -458,7 +469,7 @@ impl<'a> Change<'a> {
             Some(found) => instance.environment[found] = entry,
             None => instance.environment.push(entry),
         }
-        self.write = write;
+        self.writes.extend(write);
         Ok(())
     }
 
@@ -494,7 +505,7 @@ impl<'a> Change<'a> {
             Ok(()) => crate::resolve::check_field_edit(driver, profile.as_ref(), instance, &key)
                 .map_err(|problem| rejected(id, name, problem)),
         };
-        self.write = write;
+        self.writes.extend(write);
         checked
     }
 }
@@ -507,14 +518,14 @@ fn find_variable(variables: &[NamedValue], name: &str) -> Option<usize> {
 }
 
 /// Sensitive material held only during preparation and the backend write.
-pub(super) struct SecretWrite {
+pub(crate) struct SecretWrite {
     pub reference: SecretRef,
     pub value: SecretValue,
 }
 
 /// Prepare the reference in memory so the whole document can be checked before I/O.
 /// `blank` is the error for an empty secret.
-fn new_value(
+pub(super) fn new_value(
     old: Option<StoredValue>,
     change: ValueChange,
     secret: bool,

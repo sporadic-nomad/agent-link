@@ -37,8 +37,9 @@ pub struct AgentSettings {
     /// Every instance. After loading, this includes one for each registered driver. Ones
     /// for drivers that this version doesn't know are kept.
     pub instances: BTreeMap<InstanceId, AgentInstanceConfig>,
-    /// The MCP servers. **Nothing uses them yet**, and only this document's own rules are
-    /// checked, not `agent-link`'s limits.
+    /// The MCP servers. Their own rules and `agent-link`'s shared limits are checked here,
+    /// without secret values. Each backend's own rules are checked when a launch is
+    /// resolved, and again with the secret values when it's materialized.
     pub mcp_servers: BTreeMap<McpServerId, McpServerConfig>,
 }
 
@@ -130,7 +131,8 @@ impl AgentSettings {
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct McpServerConfig {
-    /// The operator's name for it.
+    /// Its name, exactly as agents see it, so it follows `agent-link`'s rule for MCP server
+    /// names. The ID is never shown to agents.
     pub display_name: String,
     /// Whether any agent can use it. Each instance can also turn it off for itself.
     pub enabled: bool,

@@ -245,7 +245,8 @@ impl Engine {
                 "enabled": true,
                 "transport": {
                     "type": "stdio",
-                    "executable": "server",
+                    // Agents need a full path.
+                    "executable": if cfg!(windows) { r"C:\server.exe" } else { "/opt/server" },
                     "args": [],
                     "environment": [{ "name": "KEY", "value": secret("files-key") }],
                 },
@@ -540,7 +541,7 @@ fn forms() -> Vec<(Value, &'static [&'static str])> {
     ]
 }
 
-/// These have their exact form, but aren't available yet (`tests/contract.rs`).
+/// MCP changes, which `tests/mcp.rs` makes.
 fn mcp_forms() -> Vec<(Value, &'static [&'static str])> {
     vec![
         (

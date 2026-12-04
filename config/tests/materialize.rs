@@ -10,6 +10,10 @@ use common::TestProfile;
 mod shared_login;
 
 #[cfg(unix)]
+#[path = "materialize/mcp.rs"]
+mod mcp;
+
+#[cfg(unix)]
 mod launches {
     use super::*;
     use agent_link::env::EnvPolicy;
@@ -34,8 +38,8 @@ mod launches {
     pub(crate) struct Fixture {
         pub(crate) root: tempfile::TempDir,
         pub(crate) store: SettingsStore,
-        settings: AgentSettings,
-        secrets: Arc<MemorySecrets>,
+        pub(crate) settings: AgentSettings,
+        pub(crate) secrets: Arc<MemorySecrets>,
         pub(crate) context: LaunchContext,
     }
 

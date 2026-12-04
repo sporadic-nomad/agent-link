@@ -177,18 +177,21 @@ fn builtin_transports_offer_exactly_these_controls() {
 }
 
 #[test]
-fn mcp_is_off_everywhere() {
+fn mcp_is_offered_only_where_the_profile_maps_it() {
     let mut registry = DriverRegistry::builtin();
     registry
         .register(TestProfile::full("robot").driver())
         .unwrap();
     for driver in registry.descriptors() {
         assert!(!driver.transports.is_empty(), "{}", driver.id);
-        assert!(
-            driver.transports.values().all(|support| !support.mcp),
-            "{}",
-            driver.id
-        );
+        for (transport, support) in &driver.transports {
+            let expected = match driver.id.as_str() {
+                "claude" | "codex" | "pi" => true,
+                "opencode" => *transport == Transport::AppSession,
+                _ => false,
+            };
+            assert_eq!(support.mcp, expected, "{} {transport:?}", driver.id);
+        }
     }
 }
 

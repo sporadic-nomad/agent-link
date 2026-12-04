@@ -749,3 +749,247 @@ fn native_adapter_rejects_a_mismatched_mapping_before_spawn() {
     ));
     assert!(!path.parent().unwrap().exists());
 }
+
+// Pure checks: the limits and rules that hosts can apply when settings are saved.
+
+mod checks {
+    use super::*;
+    use agent_link::tools::{
+        MAX_CONFIGURATION_BYTES, MAX_MCP_ARGS, MAX_MCP_NAME_BYTES, MAX_NAMED_VALUES, MAX_TOOLS,
+        McpConflictKind, RESERVED_ENV_PREFIX, ToolPart, ToolRule,
+    };
+
+    const PRIVATE: &str = "private-value";
+
+    fn program() -> PathBuf {
+        common::fake_agent_path()
+    }
+
+    fn stdio(name: &str) -> McpServer {
+        McpServer::stdio(name, program())
+    }
+
+    /// Temporary tool folders, which no check may create.
+    fn tool_folders() -> usize {
+        let entries = std::fs::read_dir(std::env::temp_dir()).unwrap();
+        entries
+            .filter_map(|entry| entry.ok())
+            .filter(|entry| {
+                let name = entry.file_name();
+                name.to_string_lossy().starts_with("agent-link-tools-")
+            })
+            .count()
+    }
+
+    #[test]
+    fn the_public_limits_are_the_ones_that_attachments_use() {
+        assert_eq!(MAX_TOOLS, 64);
+        assert_eq!(MAX_CONFIGURATION_BYTES, 64 * 1024);
+        assert_eq!(MAX_MCP_NAME_BYTES, 64);
+        assert_eq!(MAX_MCP_ARGS, 128);
+        assert_eq!(MAX_NAMED_VALUES, 64);
+        assert_eq!(RESERVED_ENV_PREFIX, "AGENT_LINK_MCP_");
+
+        let name = |len: usize| "n".repeat(len);
+        let args = |count: usize| (0..count).fold(stdio("app"), |s, i| s.arg(format!("{i}")));
+        let env = |count: usize| (0..count).fold(stdio("app"), |s, i| s.env(format!("K{i}"), "v"));
+        let headers = |count: usize| {
+            let server = McpServer::http("app", "https://example.com/mcp");
+            (0..count).fold(server, |s, i| s.header(format!("H{i}"), "v"))
+        };
+        // The size of everything but this one argument.
+        let fixed = "app".len() + program().to_str().unwrap().len();
+        let sized = |len: usize| stdio("app").arg("x".repeat(len - fixed));
+        let cases = [
+            (
+                stdio(&name(MAX_MCP_NAME_BYTES)),
+                stdio(&name(MAX_MCP_NAME_BYTES + 1)),
+            ),
+            (args(MAX_MCP_ARGS), args(MAX_MCP_ARGS + 1)),
+            (env(MAX_NAMED_VALUES), env(MAX_NAMED_VALUES + 1)),
+            (headers(MAX_NAMED_VALUES), headers(MAX_NAMED_VALUES + 1)),
+            (
+                sized(MAX_CONFIGURATION_BYTES),
+                sized(MAX_CONFIGURATION_BYTES + 1),
+            ),
+        ];
+        for (at_limit, over) in cases {
+            assert_eq!(at_limit.check(), Ok(()));
+            let refused = over.check().unwrap_err();
+            let attached = AgentTools::new().with_mcp(over);
+            assert_eq!(attached.check(), Err(refused));
+            // Attachments refuse it with the same text.
+            let Err(Error::InvalidInput(text)) = attached.configure_rpc(McpBackend::Codex, raw())
+            else {
+                panic!("attachments accept what the check refuses");
+            };
+            assert_eq!(text, refused.to_string());
+            let tools = AgentTools::new().with_mcp(at_limit);
+            assert!(tools.configure_rpc(McpBackend::Codex, raw()).is_ok());
+        }
+        let group = |count: usize| {
+            (0..count).fold(AgentTools::new(), |tools, i| {
+                tools.with_mcp(stdio(&format!("s{i}")))
+            })
+        };
+        assert_eq!(group(MAX_TOOLS).check(), Ok(()));
+        let too_many = group(MAX_TOOLS + 1).check().unwrap_err();
+        assert_eq!(
+            (too_many.part, too_many.rule),
+            (ToolPart::Tools, ToolRule::TooMany)
+        );
+    }
+
+    fn raw() -> RpcLaunch {
+        RpcLaunch::new("synthetic-agent", &["--rpc"])
+    }
+
+    #[test]
+    fn each_shared_problem_names_its_server_part_and_rule() {
+        let at = |tools: AgentTools| {
+            let problem = tools.check().unwrap_err();
+            (problem.server, problem.part, problem.rule)
+        };
+        let one =
+            |server: McpServer| at(AgentTools::new().with_mcp(stdio("first")).with_mcp(server));
+        use ToolPart as P;
+        use ToolRule as R;
+        let http = |url: &str| McpServer::http("second", url);
+        for (found, expected) in [
+            (one(stdio("bad name")), (Some(1), P::Name, R::Invalid)),
+            (one(stdio("")), (Some(1), P::Name, R::Invalid)),
+            (one(stdio("first")), (Some(1), P::Name, R::Duplicate)),
+            (
+                one(McpServer::stdio("second", "relative")),
+                (Some(1), P::Executable, R::Invalid),
+            ),
+            (
+                one(http("https://user@example.com")),
+                (Some(1), P::Url, R::Invalid),
+            ),
+            (
+                one(http("ftp://example.com")),
+                (Some(1), P::Url, R::Invalid),
+            ),
+            (
+                one(http("https://example.com").arg("a")),
+                (Some(1), P::Tools, R::WrongTransport),
+            ),
+            (
+                one(stdio("second").header("H", "v")),
+                (Some(1), P::Tools, R::WrongTransport),
+            ),
+            (one(stdio("second").arg("a\0")), (Some(1), P::Args, R::Nul)),
+            (
+                one(stdio("second").env("1BAD", "v")),
+                (Some(1), P::Environment, R::Invalid),
+            ),
+            (
+                one(stdio("second").env("K", "v").env("K", "w")),
+                (Some(1), P::Environment, R::Duplicate),
+            ),
+            (
+                one(stdio("second").env(format!("{RESERVED_ENV_PREFIX}X"), "v")),
+                (Some(1), P::Environment, R::Reserved),
+            ),
+            (
+                one(http("https://example.com").header("H", "a\nb")),
+                (Some(1), P::Headers, R::ControlCharacter),
+            ),
+            (
+                one(http("https://example.com").header("H:", "v")),
+                (Some(1), P::Headers, R::Invalid),
+            ),
+            (
+                at(AgentTools::new().with_env("A=B", "v")),
+                (None, P::Environment, R::Invalid),
+            ),
+            (
+                at(AgentTools::new().with_cli(CliTool::new(program(), " "))),
+                (None, P::Cli, R::Blank),
+            ),
+        ] {
+            assert_eq!(found, expected);
+        }
+        // A header value may have a tab.
+        let tab = http("https://example.com").header("H", "a\tb");
+        assert_eq!(tab.check(), Ok(()));
+    }
+
+    #[test]
+    fn backend_conflicts_name_their_servers_and_create_no_files() {
+        let before = tool_folders();
+        let template = stdio("template").env("TOKEN", "${HOME}");
+        let dollar = McpServer::http("dollar", "https://example.com").header("H", "$HOME");
+        let hyphen = stdio("one-two");
+        let underscore = stdio("one_two");
+        let first = stdio("first").env("SHARED", "1");
+        let second = stdio("second").env("SHARED", "2");
+        let same = stdio("same").env("SHARED", "1");
+        let tools = |servers: &[&McpServer]| {
+            let servers = servers.iter().map(|&s| s.clone());
+            servers.fold(AgentTools::new(), AgentTools::with_mcp)
+        };
+        let conflict = |tools: AgentTools, backend| {
+            let found = tools.check_backend(backend).unwrap_err();
+            (found.kind, found.servers)
+        };
+        use McpBackend::{Acp, Claude, Codex, Pi};
+        use McpConflictKind as K;
+        let both = tools(&[&hyphen, &template]);
+        assert_eq!(
+            conflict(both.clone(), Some(Claude)),
+            (K::Expansion, vec![1])
+        );
+        assert_eq!(conflict(both.clone(), Some(Pi)), (K::Expansion, vec![1]));
+        assert_eq!(both.check_backend(Some(Codex)), Ok(()));
+        assert_eq!(both.check_backend(Some(Acp)), Ok(()));
+        let pi_only = tools(&[&dollar, &hyphen, &underscore]);
+        assert_eq!(conflict(pi_only.clone(), Some(Pi)), (K::Expansion, vec![0]));
+        assert_eq!(pi_only.check_backend(Some(Claude)), Ok(()));
+        let names = tools(&[&hyphen, &first, &underscore]);
+        assert_eq!(
+            conflict(names.clone(), Some(Pi)),
+            (K::NameCollision, vec![0, 2])
+        );
+        assert_eq!(names.check_backend(Some(Claude)), Ok(()));
+        let shared = tools(&[&first, &same, &second]);
+        assert_eq!(
+            conflict(shared.clone(), Some(Codex)),
+            (K::SharedEnvironment, vec![0, 2])
+        );
+        for backend in [Claude, Pi, Acp] {
+            assert_eq!(shared.check_backend(Some(backend)), Ok(()));
+        }
+        assert_eq!(tools(&[&first, &same]).check_backend(Some(Codex)), Ok(()));
+        assert_eq!(
+            conflict(shared.clone(), None),
+            (K::Unsupported, vec![0, 1, 2])
+        );
+        assert_eq!(AgentTools::new().check_backend(None), Ok(()));
+        assert_eq!(tool_folders(), before);
+
+        // Attachments refuse the same servers, with their usual errors.
+        for (tools, backend) in [(both, Claude), (names, Pi), (shared, Codex)] {
+            let attached = tools.configure_rpc(backend, raw());
+            assert!(
+                matches!(attached, Err(Error::InvalidInput(_))),
+                "{backend:?}"
+            );
+        }
+        assert_eq!(tool_folders(), before);
+    }
+
+    #[test]
+    fn checks_never_show_values() {
+        let private = McpServer::http("app", format!("https://example.com/{PRIVATE}"))
+            .header("H", format!("{PRIVATE}\n"));
+        let problem = private.check().unwrap_err();
+        let conflict = AgentTools::new()
+            .with_mcp(stdio("app").env("K", format!("${{{PRIVATE}}}")))
+            .check_backend(Some(McpBackend::Claude))
+            .unwrap_err();
+        let shown = format!("{problem} {problem:?} {conflict} {conflict:?}");
+        assert!(!shown.contains(PRIVATE), "{shown}");
+    }
+}

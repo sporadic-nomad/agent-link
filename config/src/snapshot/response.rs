@@ -20,8 +20,8 @@ pub struct MutationResponse {
     /// The new account.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub created_instance_id: Option<InstanceId>,
-    /// The new MCP server. Its ID is random and never used again. **Nothing sets this until
-    /// MCP is available.**
+    /// The new MCP server, from [`created_mcp_server`](crate::MutationOutcome::created_mcp_server).
+    /// Its ID is random and never used again.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub created_mcp_server_id: Option<McpServerId>,
     /// A removed account's folders, as full paths, starting with the one that it used.
@@ -43,6 +43,13 @@ impl MutationResponse {
             created_mcp_server_id: None,
             kept_folders,
         }
+    }
+
+    /// Adds the new MCP server's ID, if the change added one.
+    #[must_use]
+    pub fn with_created_mcp_server_id(mut self, id: impl Into<Option<McpServerId>>) -> Self {
+        self.created_mcp_server_id = id.into();
+        self
     }
 }
 
@@ -131,7 +138,7 @@ impl AgentSettingsError {
         use ErrorCode as Code;
         use MutationError as E;
         let (code, place) = match error {
-            E::InvalidRequest | E::McpUnavailable => (Code::Invalid, None),
+            E::InvalidRequest => (Code::Invalid, None),
             E::Rejected { place, .. } | E::Invalid(InvalidSettings { place, .. }) => {
                 (Code::Invalid, Some(place))
             }

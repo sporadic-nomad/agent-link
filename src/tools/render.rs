@@ -23,7 +23,6 @@ pub(super) fn prepare(
         match backend.ok_or_else(|| Error::Unsupported("MCP mapping unavailable".into()))? {
             McpBackend::Codex => codex(tools, &mut args, &mut env)?,
             McpBackend::Claude | McpBackend::Pi => {
-                validate_literal_config(tools, backend == Some(McpBackend::Pi))?;
                 let mut builder = tempfile::Builder::new();
                 builder.prefix("agent-link-tools-");
                 #[cfg(unix)]
@@ -94,26 +93,6 @@ fn codex(
     args: &mut Vec<String>,
     env: &mut Vec<(String, String)>,
 ) -> Result<()> {
-    // Unlike headers, Codex env_vars forwards names without renaming. Refuse
-    // conflicting server environments instead of silently changing another server.
-    let mut shared_env: BTreeMap<String, String> = tools
-        .env
-        .iter()
-        .map(|(k, v)| (k.to_ascii_uppercase(), v.clone()))
-        .collect();
-    for server in &tools.servers {
-        for (key, value) in &server.env {
-            if shared_env
-                .get(&key.to_ascii_uppercase())
-                .is_some_and(|v| v != value)
-            {
-                return Err(invalid(
-                    "Codex MCP servers require consistent values for shared environment names",
-                ));
-            }
-            shared_env.insert(key.to_ascii_uppercase(), value.clone());
-        }
-    }
     let identity = crate::SessionId::next();
     for (index, server) in tools.servers.iter().enumerate() {
         let prefix = format!("mcp_servers.{}", server.name);
@@ -124,7 +103,7 @@ fn codex(
             Connection::Stdio(command) => {
                 fields.push(format!(
                     "command={}",
-                    toml_basic_string(validate::path(command)?)
+                    toml_basic_string(validate::path(command, Some(index), ToolPart::Executable)?)
                 ));
                 fields.push(format!(
                     "args={}",
@@ -271,50 +250,4 @@ pub(super) fn check_conflicts(
         ));
     }
     Ok(())
-}
-
-fn validate_literal_config(tools: &AgentTools, pi: bool) -> Result<()> {
-    let mut pi_names = BTreeSet::new();
-    for server in &tools.servers {
-        if pi && !pi_names.insert(server.name.replace('-', "_")) {
-            return Err(invalid("Pi MCP names collide after hyphen normalization"));
-        }
-        let connection = match &server.connection {
-            Connection::Stdio(path) => validate::path(path)?,
-            Connection::Http(url) => url,
-        };
-        if std::iter::once(connection)
-            .chain(server.args.iter().map(String::as_str))
-            .chain(
-                server
-                    .env
-                    .iter()
-                    .chain(&server.headers)
-                    .map(|(_, v)| v.as_str()),
-            )
-            .any(|value| value.contains("${"))
-            || (pi
-                && server
-                    .env
-                    .iter()
-                    .chain(&server.headers)
-                    .any(|(_, v)| pi_expands_value(v)))
-        {
-            return Err(invalid(
-                "MCP descriptor would trigger native configuration expansion",
-            ));
-        }
-    }
-    Ok(())
-}
-
-fn pi_expands_value(value: &str) -> bool {
-    // Pi's config-value resolver recognizes bare $NAME references and also reduces
-    // $$ / $! to literal $ / !. Backslashes do not escape these forms. Braced
-    // references are already refused by the shared Claude/Pi guard above.
-    value.trim_start().starts_with('!')
-        || value.as_bytes().windows(2).any(|pair| {
-            pair[0] == b'$'
-                && (pair[1].is_ascii_alphabetic() || matches!(pair[1], b'_' | b'$' | b'!'))
-        })
 }

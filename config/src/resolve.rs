@@ -146,6 +146,16 @@ pub enum ResolveError {
     /// A nonempty MCP subset was requested on a transport without support.
     #[error("MCP servers cannot be selected on this transport")]
     UnsupportedMcp,
+    /// A node's MCP subset names a server that doesn't exist, such as a removed one.
+    #[error("the MCP server {0} doesn't exist")]
+    MissingMcpServer(McpServerId),
+    /// A node's MCP subset names a server that's off, or off for this instance.
+    #[error("the MCP server {0} is turned off for this agent")]
+    DisabledMcpServer(McpServerId),
+    /// These servers break the selected agent's own rules, together or alone. Turn one
+    /// off for this instance, or change it. Other agents can still use them.
+    #[error("these MCP servers can't be used with this agent: {}", server_list(.0))]
+    McpConflict(Vec<McpServerId>),
     /// Malformed or conflicting extra arguments.
     #[error(transparent)]
     Arguments(#[from] ArgumentProblem),
@@ -158,6 +168,11 @@ pub enum ResolveError {
     /// The profile refused the resolved settings for this transport.
     #[error("the profile refuses the selected launch options")]
     ProfileChoice,
+}
+
+fn server_list(servers: &[McpServerId]) -> String {
+    let servers: Vec<_> = servers.iter().map(McpServerId::as_str).collect();
+    servers.join(", ")
 }
 
 fn problem_list(problems: &[(DriverSetting, DriverProblem)]) -> String {
@@ -176,6 +191,8 @@ struct ResolvedInputs {
     extra_args: Vec<String>,
     field_args: Vec<String>,
     environment: BTreeMap<String, StoredValue>,
+    /// The servers to attach. `None` attaches nothing.
+    mcp: Option<crate::mcp::McpLaunch>,
 }
 
 /// An immutable launch specification. Secret entries are still references. The full
@@ -236,6 +253,10 @@ impl ResolvedLaunch {
     /// The config folder is supplied separately and must use the profile's config variable.
     pub fn environment(&self) -> &BTreeMap<String, StoredValue> {
         &self.inputs.environment
+    }
+    /// The servers that a session or terminal attaches, with secrets still as references.
+    pub(crate) fn mcp(&self) -> Option<&crate::mcp::McpLaunch> {
+        self.inputs.mcp.as_ref()
     }
     /// Safe subset for a saved launch attempt.
     pub fn record(&self) -> &LaunchRecord {
@@ -426,6 +447,9 @@ fn resolve_for(
         return Err(ResolveError::MissingProgram);
     }
     let choices = layers::choices(instance, &layers, status, driver, support)?;
+    let backend = crate::mcp::backend(profile.as_ref(), transport).filter(|_| support.mcp);
+    let requested = choices.servers.as_deref();
+    let mcp = crate::mcp::select(settings, instance, backend, requested)?;
     let field_args = arguments::field_args(driver, profile.as_ref(), instance, transport)?;
     let args = extra_args(
         driver,
@@ -451,6 +475,7 @@ fn resolve_for(
         extra_args: args,
         field_args,
         environment: BTreeMap::new(),
+        mcp,
     };
     for var in &instance.environment {
         agent_link::final_env::check_name(&var.name)
@@ -471,7 +496,12 @@ fn resolve_for(
         model: choices.model.as_ref().map(|c| c.model.clone()),
         effort: choices.model.as_ref().and_then(|c| c.effort.clone()),
         env_keys: env_keys.into_iter().collect(),
-        mcp_server_ids: vec![],
+        mcp_server_ids: inputs
+            .mcp
+            .iter()
+            .flat_map(|mcp| &mcp.servers)
+            .map(|(id, _)| id.clone())
+            .collect(),
     };
     let preview = preview::preview(profile.as_ref(), &inputs, choices, &record)?;
     let binding = binding(instance, id, driver, profile.as_ref());

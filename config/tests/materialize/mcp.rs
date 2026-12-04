@@ -1,0 +1,305 @@
+//! MCP attachments: only sessions and terminals get them, with secret values read last and
+//! checked again, and their files last as long as the launch.
+use super::launches::{Fixture, SIZE};
+use super::*;
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::PathBuf;
+
+const PRIVATE: &str = "private-value";
+
+fn secret(f: &Fixture, id: &str, value: &str) -> StoredValue {
+    let id = SecretId::new(id).unwrap();
+    let values = &f.secrets.values;
+    values.lock().unwrap().insert(id.clone(), value.into());
+    StoredValue::Secret {
+        reference: SecretRef {
+            backend: SecretBackendKind::OsKeychain,
+            id,
+            store: None,
+        },
+    }
+}
+
+/// `files` runs a program with a secret variable, and `search` has a secret header.
+fn with_servers(f: &mut Fixture) -> (McpServerId, McpServerId) {
+    let files = McpServerId::new("files").unwrap();
+    let search = McpServerId::new("search").unwrap();
+    let token = secret(f, "s_00000000000000000000000000000001", PRIVATE);
+    let header = secret(
+        f,
+        "s_00000000000000000000000000000002",
+        "Bearer header-value",
+    );
+    let servers = [
+        (
+            files.clone(),
+            "files",
+            McpTransport::Stdio {
+                executable: "/opt/tools/files".into(),
+                args: vec!["--root".into(), "/data".into()],
+                environment: vec![NamedValue::new("FILES_TOKEN", token)],
+            },
+        ),
+        (
+            search.clone(),
+            "search",
+            McpTransport::Http {
+                url: "https://search.example/mcp".into(),
+                headers: vec![NamedValue::new("Authorization", header)],
+            },
+        ),
+    ];
+    for (id, name, transport) in servers {
+        let server = McpServerConfig {
+            display_name: name.into(),
+            enabled: true,
+            transport,
+        };
+        f.settings.mcp_servers.insert(id, server);
+    }
+    (files, search)
+}
+
+fn make(
+    f: &Fixture,
+    id: &str,
+    transport: Transport,
+    action: LaunchAction<'_>,
+) -> Result<MaterializedLaunch, MaterializeError> {
+    let resolved = f.resolve(id, transport, "2.0.0");
+    f.store.materialize(&resolved, action, &f.context)
+}
+
+fn session(f: &Fixture, id: &str) -> agent_link::rpc::RpcSpawn {
+    match make(f, id, Transport::AppSession, LaunchAction::Session) {
+        Ok(MaterializedLaunch::Session(spawn)) => spawn,
+        other => panic!("{id}: {other:?}"),
+    }
+}
+
+fn terminal(f: &Fixture, id: &str) -> Box<TerminalLaunch> {
+    let action = LaunchAction::Terminal(TerminalTrust::AnswerAll, SIZE);
+    match make(f, id, Transport::Terminal, action) {
+        Ok(MaterializedLaunch::Terminal(terminal)) => terminal,
+        other => panic!("{id}: {other:?}"),
+    }
+}
+
+/// The file after `option`.
+fn file_after(args: &[String], option: &str) -> PathBuf {
+    let at = args.iter().position(|arg| arg == option);
+    let at = at.unwrap_or_else(|| panic!("no {option} in {args:?}"));
+    PathBuf::from(&args[at + 1])
+}
+
+#[test]
+fn claude_and_pi_get_private_files_that_last_as_long_as_the_launch() {
+    let mut f = Fixture::new();
+    with_servers(&mut f);
+    for (id, option) in [("claude", "--mcp-config"), ("pi", "--extension")] {
+        let spawn = session(&f, id);
+        let file = file_after(&spawn.spec.launch.args, option);
+        let config = file.with_file_name("mcp.json");
+        let text = fs::read_to_string(&config).unwrap();
+        for expected in [PRIVATE, "header-value", "\"files\"", "\"search\""] {
+            assert!(text.contains(expected), "{id}: {expected}");
+        }
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(&config).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600, "{id}");
+        // The values are in the file, never in the arguments.
+        let args = spawn.spec.launch.args.join(" ");
+        assert!(!args.contains(PRIVATE), "{id}");
+        drop(spawn);
+        assert!(!file.exists(), "{id}");
+
+        let terminal = terminal(&f, id);
+        let file = file_after(&terminal.plan.args, option);
+        assert_eq!(terminal.spec_args(), terminal.plan.args);
+        assert!(file.exists(), "{id}");
+        drop(terminal);
+        assert!(!file.exists(), "{id}");
+    }
+}
+
+trait Args {
+    fn spec_args(&self) -> Vec<String>;
+}
+impl Args for TerminalLaunch {
+    fn spec_args(&self) -> Vec<String> {
+        match &self.spec.mode {
+            agent_link::SpawnMode::Direct { args, .. } => args
+                .iter()
+                .map(|arg| arg.to_str().unwrap().to_owned())
+                .collect(),
+            _ => panic!("terminals are direct"),
+        }
+    }
+}
+
+#[test]
+fn codex_and_opencode_get_their_own_forms() {
+    let mut f = Fixture::new();
+    with_servers(&mut f);
+    // Codex gets overrides, and the values only in its environment.
+    for args in [
+        session(&f, "codex").spec.launch.args.clone(),
+        terminal(&f, "codex").spec_args(),
+    ] {
+        let overrides: Vec<_> = args
+            .iter()
+            .filter(|a| a.starts_with("mcp_servers."))
+            .collect();
+        assert_eq!(overrides.len(), 2, "{args:?}");
+        assert!(!args.join(" ").contains(PRIVATE));
+    }
+    let spawn = session(&f, "codex");
+    let env: BTreeMap<_, _> = spawn.spec.launch.env.iter().cloned().collect();
+    assert_eq!(env.get("FILES_TOKEN").map(String::as_str), Some(PRIVATE));
+    // A terminal's child gets them in its own environment, with the header's under a
+    // generated name.
+    let env = terminal(&f, "codex").spec.env;
+    let token = env.child_var("FILES_TOKEN".as_ref());
+    assert_eq!(token.as_deref(), Some(PRIVATE.as_ref()));
+    let header = env.set.iter().find(|(name, _)| {
+        let name = name.to_str().unwrap();
+        name.starts_with(agent_link::tools::RESERVED_ENV_PREFIX)
+    });
+    let header = header.map(|(_, value)| value.to_str().unwrap());
+    assert_eq!(header, Some("Bearer header-value"));
+    // OpenCode sends them with its sessions, and its terminals get none.
+    let spawn = session(&f, "opencode");
+    let tools = spawn.spec.launch.tools.as_ref().unwrap();
+    let servers = tools.acp_servers().unwrap().as_array().unwrap().clone();
+    let names: Vec<_> = servers
+        .iter()
+        .map(|s| s["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["files", "search"]);
+    let plain = terminal(&f, "opencode");
+    assert!(plain.plan.tools.is_none());
+    assert!(!plain.spec_args().join(" ").contains("mcp"));
+}
+
+#[test]
+fn checks_sign_in_and_unsupported_agents_never_get_servers_or_read_their_secrets() {
+    let mut f = Fixture::new();
+    with_servers(&mut f);
+    // Missing secrets would stop any launch that reads them.
+    f.secrets.values.lock().unwrap().clear();
+    for id in ["claude", "codex", "pi"] {
+        for action in [
+            LaunchAction::Version,
+            LaunchAction::Status,
+            LaunchAction::Models,
+            LaunchAction::SignIn((id == "pi").then_some("vendor"), SIZE),
+        ] {
+            let made = make(&f, id, Transport::Terminal, action);
+            assert!(made.is_ok(), "{id}: {made:?}");
+        }
+        let error = make(&f, id, Transport::AppSession, LaunchAction::Session).unwrap_err();
+        assert!(
+            matches!(error, MaterializeError::Secret(SecretError::Missing)),
+            "{error:?}"
+        );
+    }
+    for id in ["cursor", "antigravity", "robot"] {
+        let terminal = terminal(&f, id);
+        assert!(terminal.plan.tools.is_none(), "{id}");
+    }
+    assert!(session(&f, "robot").spec.launch.tools.is_none());
+}
+
+#[test]
+fn an_empty_subset_attaches_nothing() {
+    let mut f = Fixture::new();
+    with_servers(&mut f);
+    let id = InstanceId::new("claude").unwrap();
+    let status = BTreeMap::from([(
+        id.clone(),
+        LaunchStatus {
+            cli_version: Some("2.0.0".into()),
+            ..Default::default()
+        },
+    )]);
+    let none = LaunchPatch {
+        mcp_servers: Some(Some(vec![])),
+        ..Default::default()
+    };
+    let changes = LaunchOverrides {
+        saved: &[],
+        once: Some(&none),
+    };
+    let host = f.store.host();
+    let target = LaunchTarget::Instance(id);
+    let resolved = resolve(
+        host,
+        &f.settings,
+        target,
+        Transport::AppSession,
+        changes,
+        &status,
+    );
+    let resolved = resolved.unwrap();
+    assert!(resolved.record().mcp_server_ids.is_empty());
+    let Ok(MaterializedLaunch::Session(spawn)) =
+        f.store
+            .materialize(&resolved, LaunchAction::Session, &f.context)
+    else {
+        panic!()
+    };
+    assert!(spawn.spec.launch.tools.is_none());
+    assert!(!spawn.spec.launch.args.contains(&"--mcp-config".to_owned()));
+}
+
+#[test]
+fn launches_check_secret_values_again_without_showing_them() {
+    let mut f = Fixture::new();
+    let (files, search) = with_servers(&mut f);
+    // Claude and Pi would expand it, so only Codex and OpenCode can use it.
+    secret(
+        &f,
+        "s_00000000000000000000000000000001",
+        &format!("${{{PRIVATE}}}"),
+    );
+    for id in ["claude", "pi"] {
+        let error = make(&f, id, Transport::AppSession, LaunchAction::Session).unwrap_err();
+        let shown = format!("{error} {error:?}");
+        assert!(!shown.contains(PRIVATE), "{shown}");
+        match error {
+            MaterializeError::McpConflict(ids) => assert_eq!(ids, std::slice::from_ref(&files)),
+            error => panic!("{id}: {error:?}"),
+        }
+        assert!(!f.root.path().join("capture").exists());
+    }
+    session(&f, "codex");
+    // Together, the secret values go over the shared size.
+    secret(
+        &f,
+        "s_00000000000000000000000000000001",
+        &"x".repeat(40 * 1024),
+    );
+    secret(
+        &f,
+        "s_00000000000000000000000000000002",
+        &"y".repeat(30 * 1024),
+    );
+    let error = make(&f, "codex", Transport::AppSession, LaunchAction::Session).unwrap_err();
+    let MaterializeError::McpConflict(ids) = error else {
+        panic!("{error:?}")
+    };
+    assert!(ids == [search.clone()] || ids == [files.clone()], "{ids:?}");
+    // An empty value is missing, as for an instance's variable.
+    secret(&f, "s_00000000000000000000000000000001", "");
+    let error = make(&f, "codex", Transport::AppSession, LaunchAction::Session).unwrap_err();
+    assert!(
+        matches!(error, MaterializeError::Secret(SecretError::Missing)),
+        "{error:?}"
+    );
+    // A header can't have a line break, even in a secret.
+    secret(&f, "s_00000000000000000000000000000001", "short");
+    secret(&f, "s_00000000000000000000000000000002", "one\ntwo");
+    let error = make(&f, "codex", Transport::AppSession, LaunchAction::Session).unwrap_err();
+    assert!(matches!(&error, MaterializeError::McpConflict(ids) if *ids == [search.clone()]));
+}

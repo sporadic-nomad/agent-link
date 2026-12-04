@@ -1,6 +1,7 @@
 //! Turn one immutable resolution into the input of exactly one process or probe.
 //! Materialize immediately before use. The coordinator supplies a fresh resolution when
 //! a version observation needs refreshing. No settings are reloaded here.
+use crate::mcp::LaunchProblem;
 use crate::{
     AccountBlock, AccountDecision, FolderProblem, Platform, ResolvedLaunch, SecretError,
     SettingsStore, StoredValue, Transport, accounts, version::VersionLine,
@@ -17,6 +18,7 @@ use agent_link::probe::{
 };
 use agent_link::program::{ProgramError, ProgramOptions, ResolvedProgram, find_program};
 use agent_link::rpc::{RpcSpawn, RpcSpawnSpec};
+use agent_link::tools::{AgentTools, McpBackend};
 use agent_link::{PtySize, SpawnSpec};
 use std::ffi::{OsStr, OsString};
 use std::fmt;
@@ -116,6 +118,19 @@ pub enum MaterializeError {
     /// needs one. Check the version again and resolve with it. Nothing was started.
     #[error("the installed version is needed to start this app session")]
     UnknownVersion,
+    /// With their secret values, these MCP servers break a limit that every agent shares,
+    /// or this agent's own rules. Turn one off for this instance, or change it. The values
+    /// are never shown. Nothing was started.
+    #[error("these MCP servers can't be used with this agent: {}", server_list(.0))]
+    McpConflict(Vec<crate::McpServerId>),
+    /// The private files that give the agent its MCP servers couldn't be written.
+    #[error("the agent's MCP settings couldn't be written")]
+    ToolFiles,
+}
+
+fn server_list(servers: &[crate::McpServerId]) -> String {
+    let servers: Vec<_> = servers.iter().map(crate::McpServerId::as_str).collect();
+    servers.join(", ")
 }
 
 /// Ready for immediate use. The finished launch can contain private arguments and secrets.
@@ -467,6 +482,7 @@ impl SettingsStore {
         }
         let (mut env, without_inherited) =
             self.launch_env(resolved, context, &command, deadline)?;
+        let tools = self.mcp_tools(resolved, &command, deadline)?;
         // The shared login check looked in this home. A set value survives shell startup.
         if let Some((name, home)) = account.as_ref().and_then(|a| a.pinned_home.as_ref()) {
             set_value(&mut env, name, home);
@@ -520,7 +536,7 @@ impl SettingsStore {
             CommandPlan::FindProgram => MaterializedLaunch::Program(found),
             CommandPlan::Rpc(base) => {
                 let program = program()?;
-                let launch = rpc_launch(resolved, program)?;
+                let mut launch = rpc_launch(resolved, program)?;
                 // A custom profile must honor the executable override. If choosing the
                 // absolute program changes its environment, the lookup no longer applies.
                 if launch.launcher != program
@@ -528,6 +544,10 @@ impl SettingsStore {
                     || launch.env_defaults != base.env_defaults
                 {
                     return Err(MaterializeError::InvalidLaunch);
+                }
+                // The adapter sets the tools' variables, and the launch owns their files.
+                if let Some((backend, tools)) = &tools {
+                    launch = tools.configure_rpc(*backend, launch).map_err(tools_error)?;
                 }
                 let mut spec = RpcSpawnSpec::new(launch, &context.cwd);
                 spec.env = env;
@@ -541,7 +561,7 @@ impl SettingsStore {
                 profile,
                 trust,
                 size,
-                ..
+                base,
             } => {
                 let program = program()?;
                 let mut builder = DirectLaunchBuilder::new(profile.as_ref(), &context.cwd)
@@ -551,8 +571,18 @@ impl SettingsStore {
                 if let Some(model) = model(resolved) {
                     builder = builder.with_model(model);
                 }
-                let plan = builder.build().map_err(launch_error)?;
+                if let Some((_, tools)) = &tools {
+                    builder = builder.with_tools(tools);
+                }
+                let plan = builder.build().map_err(tools_error)?;
                 let mut spec = SpawnSpec::direct(program, &plan.args, &context.cwd, size);
+                // `launch_env` merged the profile's own. A direct child only gets the
+                // tools' variables from here, such as Codex's header values.
+                for (name, value) in &plan.env {
+                    if !base.env.iter().any(|(old, _)| old == name) {
+                        set_value(&mut env, name, value);
+                    }
+                }
                 spec.env = env;
                 let agent = profile.supports_managed_pty().then(|| {
                     let mut agent = AgentSpec::new(profile);
@@ -599,6 +629,32 @@ impl SettingsStore {
                 })
             }
         })
+    }
+
+    /// A session's or terminal's MCP tools, with their secret values, checked again now
+    /// that the values are known. Other actions never read them. **Never show or log
+    /// the tools.**
+    fn mcp_tools(
+        &self,
+        resolved: &ResolvedLaunch,
+        command: &CommandPlan<'_>,
+        deadline: Option<Instant>,
+    ) -> Result<Option<(McpBackend, AgentTools)>, MaterializeError> {
+        if !matches!(command, CommandPlan::Rpc(_) | CommandPlan::Direct { .. }) {
+            return Ok(None);
+        }
+        let Some(launch) = resolved.mcp() else {
+            return Ok(None);
+        };
+        let read = |reference: &_| {
+            let secret = self.read_secret_until(reference, deadline)?;
+            Ok(secret.expose().to_owned())
+        };
+        match crate::mcp::launch_tools(launch, read) {
+            Ok(tools) => Ok(Some((launch.backend, tools))),
+            Err(LaunchProblem::Secret(error)) => Err(error.into()),
+            Err(LaunchProblem::Conflict(ids)) => Err(MaterializeError::McpConflict(ids)),
+        }
     }
 
     fn launch_env(
@@ -720,6 +776,14 @@ impl SettingsStore {
 fn set_value(env: &mut EnvPolicy, name: &str, value: impl Into<OsString>) {
     env.remove.retain(|key| !same_key(key, name.as_ref()));
     env.set(name, value);
+}
+
+/// Attaching tools can also fail to write their files, which is never a setting's fault.
+fn tools_error(error: agent_link::Error) -> MaterializeError {
+    match error {
+        agent_link::Error::Io { .. } => MaterializeError::ToolFiles,
+        error => launch_error(error),
+    }
 }
 
 fn launch_error(error: agent_link::Error) -> MaterializeError {

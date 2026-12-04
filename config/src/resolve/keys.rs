@@ -94,5 +94,10 @@ pub(super) fn launch(
         .collect::<BTreeMap<_, _>>();
     key.part("environment", environment);
     key.part("mcp_servers", &record.mcp_server_ids);
+    // Names, programs, addresses and plain values, with secret IDs instead of values. Only
+    // a launch with servers has it, so other launches keep their keys.
+    if let Some(mcp) = &inputs.mcp {
+        key.part("mcp_server_settings", &mcp.servers);
+    }
     key.finish()
 }

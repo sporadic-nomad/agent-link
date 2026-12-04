@@ -383,11 +383,53 @@ fn malformed_descriptors_are_rejected_before_creating_configuration() {
         },
     ];
     for tools in cases {
+        // The pure check refuses each one with the attachment's own text.
+        let checked = tools.check().unwrap_err().to_string();
         assert!(matches!(
             tools.configure_rpc(McpBackend::Claude, raw()),
-            Err(Error::InvalidInput(_))
+            Err(Error::InvalidInput(text)) if text == checked
         ));
     }
+}
+
+/// Hosts may show these, so they stay the same as before the checks were public.
+#[test]
+fn attachment_errors_keep_their_text() {
+    let invalid = |tools: AgentTools, backend| match tools.configure_rpc(backend, raw()) {
+        Err(Error::InvalidInput(text)) => text,
+        other => panic!("{other:?}"),
+    };
+    let two = AgentTools::new().with_mcp(server()).with_mcp(server());
+    assert_eq!(invalid(two, McpBackend::Codex), "duplicate MCP server name");
+    let shared = AgentTools::new()
+        .with_mcp(server().env("KEY", "1"))
+        .with_mcp(McpServer::stdio("other", executable()).env("key", "2"));
+    assert_eq!(
+        invalid(shared, McpBackend::Codex),
+        "Codex MCP servers require consistent values for shared environment names"
+    );
+    let names = AgentTools::new()
+        .with_mcp(McpServer::stdio("a-b", executable()))
+        .with_mcp(McpServer::stdio("a_b", executable()));
+    assert_eq!(
+        invalid(names, McpBackend::Pi),
+        "Pi MCP names collide after hyphen normalization"
+    );
+    let template = AgentTools::new().with_mcp(server().arg("${HOME}"));
+    assert_eq!(
+        invalid(template, McpBackend::Claude),
+        "MCP descriptor would trigger native configuration expansion"
+    );
+    let Err(Error::Unsupported(text)) = AgentTools::new()
+        .with_mcp(server())
+        .configure_rpc(None, raw())
+    else {
+        panic!("an MCP server needs a mapping");
+    };
+    assert_eq!(
+        text,
+        "profile has no per-run MCP mapping for this transport"
+    );
 }
 
 #[test]

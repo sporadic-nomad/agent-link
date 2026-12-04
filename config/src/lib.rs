@@ -100,6 +100,7 @@ mod host;
 mod id;
 mod instance;
 mod materialize;
+mod mcp;
 mod mutation;
 mod opencode;
 mod reconcile;

@@ -173,28 +173,56 @@ fn a_normal_snapshot_has_every_agreed_field_and_driver() {
         .into();
     assert_eq!(ids("drivers"), builtin);
     assert!(ids("instances").is_superset(&builtin));
-    // Kept and shown, but nothing can change them yet.
-    assert_eq!(json["mcp_servers"]["available"], false);
+    // Shown and changed, and offered only where the agent supports them.
+    assert_eq!(json["mcp_servers"]["available"], true);
     assert_eq!(json["mcp_servers"]["servers"].as_array().unwrap().len(), 2);
+    let mut offered = BTreeMap::new();
     for driver in json["drivers"].as_array().unwrap() {
-        for support in driver["transports"].as_object().unwrap().values() {
-            assert_eq!(support["mcp"], false);
+        for (transport, support) in driver["transports"].as_object().unwrap() {
+            let key = format!("{}/{transport}", driver["id"].as_str().unwrap());
+            offered.insert(key, support["mcp"].as_bool().unwrap());
         }
     }
+    let with = |driver: &str| {
+        [
+            format!("{driver}/app_session"),
+            format!("{driver}/terminal"),
+        ]
+    };
+    for (key, mcp) in &offered {
+        let expected = ["claude", "codex", "pi"]
+            .iter()
+            .flat_map(|d| with(d))
+            .any(|k| &k == key)
+            || key == "opencode/app_session";
+        assert_eq!(*mcp, expected, "{key}");
+    }
+    assert!(offered.contains_key("opencode/app_session"));
 }
 
 // Requests
 
 #[test]
-fn mcp_changes_are_read_but_never_made() {
+fn every_mcp_change_example_is_saved() {
     use common::repository::MemoryRepository;
 
     let host = examples::builtin_host();
-    let settings = AgentSettings::new(host.drivers());
+    let mut settings = AgentSettings::new(host.drivers());
+    // The server that the examples change, with the entry that one renames.
+    let token = NamedValue::new("OLD_TOKEN", examples::secret("files-token"));
+    // Another name, because the HTTP example adds a server named `Files`.
+    let files = McpServerConfig {
+        display_name: "Archive".into(),
+        enabled: true,
+        transport: McpTransport::Stdio {
+            executable: "/fixture/bin/files".into(),
+            args: vec![],
+            environment: vec![token],
+        },
+    };
+    let id = McpServerId::new("files").unwrap();
+    settings.mcp_servers.insert(id.clone(), files);
     let text = serde_json::to_string(&settings).unwrap();
-    let repository = MemoryRepository::with_row(3, text.clone());
-    let store = SettingsStore::new(host, repository.clone());
-    let context = MutationContext::new(store.host().drivers(), None, |_| None);
     let mut tried = 0;
     for (name, example) in examples() {
         let Kind::Mutation(kind) = example.kind else {
@@ -204,14 +232,19 @@ fn mcp_changes_are_read_but_never_made() {
             continue;
         }
         tried += 1;
-        let json = serde_json::from_str(&example.text).unwrap();
+        let repository = MemoryRepository::with_row(3, text.clone());
+        let store = SettingsStore::new(examples::builtin_host(), repository.clone());
+        let context = MutationContext::new(store.host().drivers(), None, |_| None);
+        let json: Value = serde_json::from_str(&example.text).unwrap();
+        // Only an upsert without an ID adds a server.
+        let adds = json["mutation"]["type"] == "upsert_mcp_server"
+            && json["mutation"]["server_id"].is_null();
         let request = MutationRequest::from_json(json).unwrap();
-        let error = store.mutate(request, &context).unwrap_err();
-        assert_eq!(error, MutationError::McpUnavailable, "{name}");
+        let outcome = store.mutate(request, &context).unwrap();
+        assert_eq!(outcome.revision, 4, "{name}");
+        assert_eq!(outcome.created_mcp_server.is_some(), adds, "{name}");
     }
     assert!(tried >= 4);
-    assert_eq!(repository.row(), Some((3, text)));
-    assert!(repository.journal_rows().is_empty());
 }
 
 #[test]
@@ -409,7 +442,22 @@ fn every_change_error_has_its_agreed_code() {
     );
     for (error, expected, field) in [
         (MutationError::InvalidRequest, Code::Invalid, None),
-        (MutationError::McpUnavailable, Code::Invalid, None),
+        (
+            MutationError::NotFound(MissingItem::McpServer),
+            Code::NotFound,
+            None,
+        ),
+        (
+            MutationError::Rejected {
+                place: SettingsPlace::McpServer {
+                    id: McpServerId::new("files").unwrap(),
+                    field: "headers",
+                },
+                problem: ChangeProblem::NewOrigin,
+            },
+            Code::Invalid,
+            Some("headers"),
+        ),
         (
             MutationError::NotFound(MissingItem::Instance),
             Code::NotFound,

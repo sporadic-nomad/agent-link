@@ -2,6 +2,7 @@
 //! `mutation/apply.rs` has what each one does.
 
 mod apply;
+mod mcp;
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
@@ -231,14 +232,18 @@ pub enum SettingsMutation {
         key: String,
     },
     /// Adds an MCP server, or replaces all of one, so any entry that's left out is removed.
-    /// **MCP changes aren't available yet**, so this and the next two always fail with
-    /// [`McpUnavailable`](MutationError::McpUnavailable).
+    /// Its name, program, arguments and address are saved exactly. Only the limits that
+    /// every agent shares can refuse it. A conflict with one agent's own rules is shown on
+    /// that instance, which can't launch until the server is turned off for it or changed.
+    ///
+    /// If an HTTP server's scheme, host or port changes, **every secret header needs a new
+    /// value**, so that a saved secret is never sent to another server.
     UpsertMcpServer {
         /// The server to replace, which must exist. Without one, a new server is added, and
         /// the app creates its random ID. So a save can't replace another new server, or
         /// bring back a removed one.
         server_id: Option<McpServerId>,
-        /// Its name.
+        /// Its name, which agents see.
         display_name: String,
         /// Whether any agent can use it.
         enabled: bool,
@@ -246,7 +251,8 @@ pub enum SettingsMutation {
         #[serde(deserialize_with = "object")]
         transport: McpTransportChange,
     },
-    /// Removes an MCP server.
+    /// Removes an MCP server, and turns it on again for each instance that turned it off.
+    /// Node settings that name it aren't changed, and their launches fail.
     RemoveMcpServer {
         /// The server.
         server_id: McpServerId,
@@ -359,13 +365,17 @@ impl fmt::Debug for McpTransportChange {
 }
 
 /// A variable or header of a changed MCP server. `Debug` hides it all.
+///
+/// It's linked to a saved entry of the same server and kind: the one in `previous_name`,
+/// or for [`Keep`](ValueChange::Keep), the one with the same name. Each saved entry can be
+/// linked once, and saved entries that no change links to are removed.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct McpValueChange {
     /// Its name.
     pub name: String,
     /// The saved entry that this one replaces, if its name is different. Then
-    /// [`Keep`](ValueChange::Keep) keeps that entry's value.
+    /// [`Keep`](ValueChange::Keep) keeps that entry's value. It must exist.
     pub previous_name: Option<String>,
     /// Whether its value is a secret.
     pub secret: bool,
@@ -464,6 +474,8 @@ pub struct MutationOutcome {
     pub settings: AgentSettings,
     /// The new account.
     pub created_instance: Option<InstanceId>,
+    /// The new MCP server.
+    pub created_mcp_server: Option<McpServerId>,
     /// A removed account's folders, which can still have its logins. **Show them to the
     /// user, but never log them.** The first is the one it used.
     pub kept_folders: Vec<String>,
@@ -475,6 +487,7 @@ impl fmt::Debug for MutationOutcome {
             .field("revision", &self.revision)
             .field("settings", &self.settings)
             .field("created_instance", &self.created_instance)
+            .field("created_mcp_server", &self.created_mcp_server)
             .finish_non_exhaustive()
     }
 }
@@ -487,9 +500,6 @@ pub enum MutationError {
     /// The request doesn't have the right form.
     #[error("the request isn't valid")]
     InvalidRequest,
-    /// MCP servers can't be changed yet.
-    #[error("MCP servers can't be changed yet")]
-    McpUnavailable,
     /// The change is for something that doesn't exist.
     #[error("{0} doesn't exist")]
     NotFound(MissingItem),
@@ -559,6 +569,12 @@ pub enum MissingItem {
     /// The instance doesn't have this custom model.
     #[error("the custom model")]
     CustomModel,
+    /// There's no such MCP server.
+    #[error("the MCP server")]
+    McpServer,
+    /// The MCP server has no saved variable or header to keep or rename.
+    #[error("the MCP server's variable or header")]
+    McpValue,
 }
 
 /// Why a change isn't allowed. It holds only valid IDs.
@@ -600,6 +616,13 @@ pub enum ChangeProblem {
     /// A secret can't become plain unless there's a new value.
     #[error("a secret can't become a plain value without a new one")]
     SecretNeedsValue,
+    /// Two of an MCP server's new entries are linked to the same saved one.
+    #[error("each saved variable or header can be kept or renamed only once")]
+    RepeatedPreviousName,
+    /// The MCP server's scheme, host or port changes, so each secret header needs a new
+    /// value.
+    #[error("the address has a new origin, so each secret header needs its value again")]
+    NewOrigin,
     /// The change breaks one of the driver's own rules.
     #[error(transparent)]
     Driver(#[from] DriverProblem),
@@ -611,6 +634,14 @@ pub enum ChangeProblem {
 fn list(roles: &[RoleId]) -> String {
     let roles: Vec<_> = roles.iter().map(RoleId::as_str).collect();
     roles.join(", ")
+}
+
+/// The random IDs that a change creates. Only the saved change can have them, so a later
+/// document with one proves that it was saved.
+#[derive(Clone, Copy)]
+struct Created<'a> {
+    account: Option<&'a InstanceId>,
+    server: Option<&'a McpServerId>,
 }
 
 /// What's known about a save, after reading the row again if its result was unknown.
@@ -661,15 +692,17 @@ impl SettingsStore {
             context,
             account_ids: self.account_ids,
             settings: before.clone(),
-            write: None,
+            writes: Vec::new(),
             created_instance: None,
+            created_mcp_server: None,
             kept_folders: Vec::new(),
         };
         change.apply(request.mutation)?;
         let Change {
-            write,
+            writes,
             settings,
             created_instance,
+            created_mcp_server,
             kept_folders,
             ..
         } = change;
@@ -680,10 +713,12 @@ impl SettingsStore {
             .difference(&after)
             .map(|r| (**r).clone())
             .collect();
-        let introduced: Vec<_> = write.iter().map(|w| w.reference.clone()).collect();
+        let introduced: Vec<_> = writes.iter().map(|w| w.reference.clone()).collect();
         // Keep one admission through cleanup. A timed-out call may still own its write
         // guard on the worker, so deletion is always queued behind it.
-        let ticket = if let Some(write) = write {
+        let ticket = if writes.is_empty() {
+            None
+        } else {
             if !self.worker.supported {
                 return Err(MutationError::SecretStoreUnavailable);
             }
@@ -691,10 +726,8 @@ impl SettingsStore {
                 .worker
                 .admit()
                 .map_err(|_| MutationError::SecretStoreUnavailable)?;
-            self.write_reserved(write, &ticket)?;
+            self.write_reserved(writes, &ticket)?;
             Some(ticket)
-        } else {
-            None
         };
 
         let account = created_instance.as_ref();
@@ -703,9 +736,13 @@ impl SettingsStore {
             let folder = own_folder(self.host(), id);
             accounts::create(root, Path::new(&folder)).map_err(MutationError::AccountFolder)?;
         }
+        let created = Created {
+            account,
+            server: created_mcp_server.as_ref(),
+        };
         let saved = self.save(
             SettingsCommit::new(revision, &json),
-            account,
+            created,
             &introduced,
             &retired,
         );
@@ -731,6 +768,7 @@ impl SettingsStore {
                 revision,
                 settings: newer.unwrap_or(settings),
                 created_instance,
+                created_mcp_server,
                 kept_folders,
             }),
             // Even now, another engine may use the new folder, so it stays.
@@ -739,39 +777,54 @@ impl SettingsStore {
         }
     }
 
+    /// Reserves and writes each new secret, in order. After a failure, every reservation so
+    /// far is cleaned up, including one whose result isn't known. Nothing is committed yet,
+    /// so the saved secrets stay as they are.
     fn write_reserved(
         &self,
-        write: SecretWrite,
+        writes: Vec<SecretWrite>,
         ticket: &Arc<Ticket>,
     ) -> Result<(), MutationError> {
-        let reference = write.reference;
-        let guard = match self
-            .repository
-            .reserve_secret(&reference, self.worker.clock.now())
-        {
-            Ok(guard) => guard,
-            Err(crate::ReserveError::Failed(error)) => {
-                return Err(MutationError::Repository(error));
+        let mut reserved = Vec::new();
+        let result = self.write_each(writes, ticket, &mut reserved);
+        if result.is_err() && !reserved.is_empty() {
+            let scope = CleanupScope::Reservations(reserved);
+            self.schedule_cleanup(ticket.clone(), vec![scope]);
+        }
+        result
+    }
+
+    fn write_each(
+        &self,
+        writes: Vec<SecretWrite>,
+        ticket: &Arc<Ticket>,
+        reserved: &mut Vec<SecretRef>,
+    ) -> Result<(), MutationError> {
+        for write in writes {
+            let reference = write.reference;
+            let guard = match self
+                .repository
+                .reserve_secret(&reference, self.worker.clock.now())
+            {
+                Ok(guard) => guard,
+                Err(crate::ReserveError::Failed(error)) => {
+                    return Err(MutationError::Repository(error));
+                }
+                Err(crate::ReserveError::Unknown) => {
+                    reserved.push(reference);
+                    return Err(MutationError::Repository(RepositoryError::Unavailable));
+                }
+            };
+            reserved.push(reference.clone());
+            let id = reference.id;
+            let value = write.value;
+            let result = self.worker.call(ticket.clone(), move |backend| {
+                let _guard = guard;
+                backend.put(&id, &value)
+            });
+            if result.is_err() {
+                return Err(MutationError::SecretStoreUnavailable);
             }
-            Err(crate::ReserveError::Unknown) => {
-                self.schedule_cleanup(
-                    ticket.clone(),
-                    vec![CleanupScope::Reservations(vec![reference])],
-                );
-                return Err(MutationError::Repository(RepositoryError::Unavailable));
-            }
-        };
-        let id = reference.id.clone();
-        let result = self.worker.call(ticket.clone(), move |backend| {
-            let _guard = guard;
-            backend.put(&id, &write.value)
-        });
-        if result.is_err() {
-            self.schedule_cleanup(
-                ticket.clone(),
-                vec![CleanupScope::Reservations(vec![reference])],
-            );
-            return Err(MutationError::SecretStoreUnavailable);
         }
         Ok(())
     }
@@ -780,7 +833,7 @@ impl SettingsStore {
     fn save(
         &self,
         commit: SettingsCommit<'_>,
-        account: Option<&InstanceId>,
+        created: Created<'_>,
         introduced: &[SecretRef],
         retired: &[SecretRef],
     ) -> Saved {
@@ -801,7 +854,7 @@ impl SettingsStore {
                 },
                 Err(error) => MutationError::Repository(error),
             }),
-            Ok(CommitOutcome::Unknown) => self.find_out(revision, commit.json, account, introduced),
+            Ok(CommitOutcome::Unknown) => self.find_out(revision, commit.json, created, introduced),
             Err(error) => Saved::No(MutationError::Repository(error)),
         }
     }
@@ -812,7 +865,7 @@ impl SettingsStore {
         &self,
         revision: u64,
         json: &str,
-        account: Option<&InstanceId>,
+        created: Created<'_>,
         introduced: &[SecretRef],
     ) -> Saved {
         let Ok(Some(row)) = self.repository.load() else {
@@ -828,9 +881,11 @@ impl SettingsStore {
             };
         }
         // A later document can prove this save succeeded by retaining one of its fresh IDs.
+        let Created { account, server } = created;
         let newer = self.settings_in(&row).filter(|settings| {
             row.revision > revision
                 && (account.is_some_and(|account| settings.instances.contains_key(account))
+                    || server.is_some_and(|server| settings.mcp_servers.contains_key(server))
                     || introduced.iter().any(|r| settings.secrets().contains(r)))
         });
         match newer {

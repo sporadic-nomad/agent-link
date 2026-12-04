@@ -147,6 +147,22 @@ pub enum SettingsProblem {
     /// The MCP server isn't in the document.
     #[error("an MCP server doesn't exist")]
     NoServer,
+    /// An MCP server's name isn't one that agents accept.
+    #[error("it must have 1 to 64 ASCII letters, digits, _ or -")]
+    InvalidServerName,
+    /// An MCP server's address isn't an http or https URL with a valid host, or has
+    /// spaces, a user name or a fragment.
+    #[error("it must be an http or https URL with a host, and no spaces, user or fragment")]
+    InvalidUrl,
+    /// An MCP server's variable has a name that's reserved for launches.
+    #[error("this name is reserved")]
+    Reserved,
+    /// A header has a control character.
+    #[error("it can't have control characters")]
+    ControlCharacter,
+    /// An MCP server breaks another of `agent-link`'s shared limits.
+    #[error("it breaks agent-link's MCP limits")]
+    McpLimit,
 }
 
 use SettingsProblem as Problem;
@@ -202,6 +218,8 @@ pub(crate) fn to_json(
             return invalid(SettingsPlace::McpServer { id, field }, problem);
         }
     }
+    // Then `agent-link`'s limits for all of them together, without secret values.
+    crate::mcp::check_shared(settings, &Default::default())?;
     // Only now is it safe to copy the settings. Before the checks, a value that's nested
     // too deeply could overflow the stack.
     let json = if left_out.is_empty() {
@@ -446,9 +464,9 @@ pub(crate) fn check_json(value: &Value) -> Result {
     Ok(())
 }
 
-/// Checks only this document's rules. `agent-link` has its own limits for MCP servers,
-/// which must not be copied here.
-fn check_server(server: &McpServerConfig) -> InField {
+/// Checks this document's own rules for one server. `agent-link`'s shared limits for all
+/// servers come after these, in `mcp::check_shared`, and must never be copied here.
+pub(crate) fn check_server(server: &McpServerConfig) -> InField {
     let at = |field| move |problem| (field, problem);
     check_text(&server.display_name).map_err(at("display_name"))?;
     match &server.transport {

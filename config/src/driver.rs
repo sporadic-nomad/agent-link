@@ -69,7 +69,9 @@ pub struct TransportSupport {
     /// [`RpcOverrides::extra_args`](agent_link::agent::RpcOverrides::extra_args).
     /// Registration tries no extra arguments, so check the real ones before each launch.
     pub extra_args: bool,
-    /// Whether MCP servers can be attached. Always `false` for now.
+    /// Whether MCP servers can be attached: whether the profile has an MCP mapping
+    /// ([`AgentProfile::mcp_backend`]) for this transport. Among the built-ins, that's
+    /// Claude, Codex and Pi everywhere, and OpenCode only in app sessions.
     pub mcp: bool,
 }
 
@@ -308,7 +310,11 @@ impl Driver {
             (Transport::Terminal, terminal),
         ]
         .into_iter()
-        .filter_map(|(transport, support)| Some((transport, support?)))
+        .filter_map(|(transport, support)| {
+            let mut support = support?;
+            support.mcp = crate::mcp::backend(profile, transport).is_some();
+            Some((transport, support))
+        })
         .collect();
         (transports, launch_env)
     }
@@ -342,6 +348,7 @@ impl Driver {
             model,
             efforts,
             extra_args,
+            // `transports` sets it for each one.
             mcp: false,
         })
     }

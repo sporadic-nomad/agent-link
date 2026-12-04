@@ -4,7 +4,7 @@
 //! Never use a check's raw text. The matches on this crate's types have no wildcard, so a
 //! new variant needs a decision here.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use agent_link::probe::{ModelProbeError, ModelSource, SignInMethod};
 use agent_link::program::ProgramError;
@@ -76,7 +76,7 @@ pub(super) fn snapshot(
         checking: instances.iter().any(|it| it.checking || it.models.checking),
         instances,
         mcp_servers: McpServersSnapshot {
-            available: false,
+            available: true,
             servers: settings.mcp_servers.iter().map(mcp_server).collect(),
         },
         secret_backend: SecretBackendSnapshot {
@@ -475,7 +475,34 @@ impl Rows<'_> {
         if let Some(other) = other.filter(|_| !errors.iter().any(is_known)) {
             errors.push(wrong_store(other, selected));
         }
+        errors.extend(driver.and_then(|driver| self.mcp_conflict(it, driver)));
         errors
+    }
+
+    /// The servers that are on for the instance and break its agent's own rules, on any
+    /// transport where it has MCP. Values that are secrets aren't known here, so launches
+    /// check again with them.
+    fn mcp_conflict(
+        &self,
+        it: &AgentInstanceConfig,
+        driver: &DriverDescriptor,
+    ) -> Option<InstanceErrorSnapshot> {
+        let settings = &self.enabled;
+        let profile = self.host.drivers().profile(&it.driver_id)?;
+        let servers: Vec<_> = crate::mcp::enabled(settings, it)
+            .map(|id| (id.clone(), settings.mcp_servers[id].clone()))
+            .collect();
+        let mut ids = BTreeSet::new();
+        for (&transport, support) in &driver.transports {
+            let backend = crate::mcp::backend(profile.as_ref(), transport);
+            let Some(backend) = backend.filter(|_| support.mcp && !servers.is_empty()) else {
+                continue;
+            };
+            if let Err(found) = crate::mcp::conflicts(&servers, backend) {
+                ids.extend(found);
+            }
+        }
+        (!ids.is_empty()).then(|| InstanceErrorSnapshot::mcp_conflict(ids))
     }
 
     fn previews(
@@ -613,8 +640,8 @@ impl InstanceErrorSnapshot {
         }
     }
 
-    /// An error that names the servers that can't be used together. Nothing returns it
-    /// until MCP is available.
+    /// An error that names the servers that break this agent's own rules, together or
+    /// alone. The instance can't launch until one is turned off for it or changed.
     pub fn mcp_conflict(servers: impl IntoIterator<Item = McpServerId>) -> Self {
         let message = "these MCP servers can't be used together with this agent";
         let mut error = Self::new(Code::McpConflict, message);
@@ -833,7 +860,10 @@ fn preview_error(error: &ResolveError) -> PreviewSnapshot {
         | ResolveError::MissingProgram
         | ResolveError::AppSession(_)
         | ResolveError::UnsupportedTransport
-        | ResolveError::UnsupportedMcp => PreviewErrorCode::Unavailable,
+        | ResolveError::UnsupportedMcp
+        | ResolveError::MissingMcpServer(_)
+        | ResolveError::DisabledMcpServer(_)
+        | ResolveError::McpConflict(_) => PreviewErrorCode::Unavailable,
     };
     PreviewSnapshot::Error {
         code,

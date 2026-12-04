@@ -960,7 +960,7 @@ fn an_mcp_server_has_exactly_its_saved_values() {
     assert_eq!(
         serde_json::to_value(shown).unwrap(),
         json!({
-            "available": false,
+            "available": true,
             "servers": [
                 {
                     "id": "files", "display_name": "Server files", "enabled": true,

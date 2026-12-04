@@ -17,8 +17,9 @@ categories = ["config", "development-tools"]
 include = ["/src/**", "/tests/**", "/Cargo.toml", "/README.md", "/LICENSE", "!**/.DS_Store", "!/tests/separation_live.rs"]
 
 [dependencies]
-# Profile launch builders, owned RPC launches, version checks and model lookups.
-agent-link = { version = "0.3.1", path = "..", default-features = false, features = ["probe-models", "serde"] }
+# Profile launch builders, owned RPC launches, version checks, model lookups, and MCP
+# attachments with their shared limits.
+agent-link = { version = "0.3.1", path = "..", default-features = false, features = ["probe-models", "serde", "tools"] }
 # Random IDs for new accounts. `agent-link` uses the same version; MSRV 1.85.
 getrandom = "0.4"
 serde = { version = "1", features = ["derive"] }
@@ -28,6 +29,8 @@ serde_json = { version = "1", features = ["float_roundtrip"] }
 thiserror = "2"
 # SHA-256 fingerprints for account and launch keys.
 sha2 = "0.10.9"
+# Compares an MCP server's old and new origins. `agent-link` uses the same version.
+url = "2.5.8"
 
 [target.'cfg(unix)'.dependencies]
 # This process's user ID, to check who owns the accounts folder and the folders above it.

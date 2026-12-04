@@ -393,7 +393,7 @@ fn transient_secret_and_settings_errors_are_evidence_for_launch() {
 }
 
 #[test]
-fn peer_folders_only_change_checks_and_unsupported_servers_have_no_effect() {
+fn peer_folders_only_change_checks_and_servers_only_change_agents_with_mcp() {
     let f = Fixture::new(&["pi"]);
     let mut old = f.settings.clone();
     let first = id("pi_0123456789abcdef");
@@ -406,7 +406,7 @@ fn peer_folders_only_change_checks_and_unsupported_servers_have_no_effect() {
     new.instances.insert(second.clone(), account);
     let changes = reconcile(&old, &new);
     assert_eq!(changes.launches, [second.clone()].into());
-    assert_eq!(changes.checks, [first, second].into());
+    assert_eq!(changes.checks, [first.clone(), second.clone()].into());
     let before = new.clone();
     new.mcp_servers.insert(
         McpServerId::new("one").unwrap(),
@@ -419,7 +419,24 @@ fn peer_folders_only_change_checks_and_unsupported_servers_have_no_effect() {
             },
         },
     );
-    assert_eq!(reconcile(&before, &new), InstanceChanges::default());
+    // Cursor and Antigravity have no MCP, so their launches stay.
+    let with_mcp: std::collections::BTreeSet<_> =
+        ["claude", "codex", "opencode", "pi"].map(id).into();
+    let with_mcp: std::collections::BTreeSet<_> =
+        with_mcp.into_iter().chain([first, second]).collect();
+    assert_eq!(reconcile(&before, &new).launches, with_mcp);
+    // Agents see the name, so renaming it changes their launches too.
+    let before = new.clone();
+    let server = new.mcp_servers.values_mut().next().unwrap();
+    server.display_name = "two".into();
+    assert_eq!(reconcile(&before, &new).launches, with_mcp);
+    // A server that's off has no effect.
+    let before = new.clone();
+    new.mcp_servers.values_mut().next().unwrap().enabled = false;
+    let off = new.clone();
+    new.mcp_servers.values_mut().next().unwrap().display_name = "three".into();
+    assert_eq!(reconcile(&off, &new), InstanceChanges::default());
+    assert_eq!(reconcile(&before, &off).launches, with_mcp);
 }
 
 #[test]

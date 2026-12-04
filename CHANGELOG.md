@@ -8,6 +8,30 @@ format. Versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### Added
 
+- `agent-link::tools` has pure checks that create no files: `McpServer::check` and
+  `AgentTools::check` for the limits that every backend shares, and
+  `AgentTools::check_backend` for one backend's own rules. Their errors,
+  `ToolsProblem` and `McpConflict`, name the server, part and rule, and never a value.
+  Attachments use the same checks, with the same messages. The fixed limits are public:
+  `MAX_MCP_NAME_BYTES`, `MAX_MCP_ARGS`, `MAX_NAMED_VALUES` and `RESERVED_ENV_PREFIX`.
+  [Application tools](docs/application-tools.md)
+
+- `agent-link-config` saves, replaces and removes MCP servers, and turns them on or off
+  for each instance. A save checks the document's rules and `agent-link`'s shared limits
+  for all servers together, with every value that the change sets. Secret values follow
+  the instance variables' rules. Each `previous_name` links to one saved entry, and a new
+  scheme, host or port (compared as parsed URLs) needs every secret header again
+  (`ChangeProblem::NewOrigin`). One agent's own rules never stop a save: the snapshot
+  shows an `mcp_conflict` on each affected instance, and its launches fail with
+  `ResolveError::McpConflict`. Claude, Codex and Pi have MCP in app sessions and
+  terminals, and OpenCode in app sessions. A node's subset must name servers that are on
+  for its instance (`MissingMcpServer`, `DisabledMcpServer`). Launches read the secret
+  values, check everything again (`MaterializeError::McpConflict`) and own the private
+  files until the process ends. `MutationOutcome::created_mcp_server` and
+  `MutationResponse::with_created_mcp_server_id` give a new server's random ID.
+  `MutationError::McpUnavailable` is gone.
+  [Settings changes](docs/workspace-crates.md#changing-settings)
+
 - `agent-link-config::DriverRegistry::builtin_wrapped` builds the built-in drivers with each
   profile passed through a function first. The driver keeps the built-in version line and
   fields. Live validation tests use it to give a profile evidence it doesn't have yet. The
@@ -65,8 +89,7 @@ format. Versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   JSON examples cover every variant. `CheckedStatus::folder_problem` says why an
   account's folder is blocked, including when it's shared. A driver's `new_accounts` uses
   the built-in instance's version only if none of its settings that reach the program
-  lookup, including its folder and variable fields, are set. Changes to MCP servers have
-  their final form, but fail with `McpUnavailable` for now. If a change's error has a
+  lookup, including its folder and variable fields, are set. If a change's error has a
   code, that change wasn't saved. If a snapshot showed a check or lookup, a notice says
   when it ends. If the settings couldn't be read or were locked, that's
   `CheckChange::Withdrawn`, so `Status` always means that a check finished. Withdrawn

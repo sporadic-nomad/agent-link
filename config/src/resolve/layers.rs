@@ -60,11 +60,13 @@ pub(super) fn select<'a>(
     (target, retained)
 }
 
-/// The model and effort for one launch.
+/// The model, effort and MCP subset for one launch.
 pub(super) struct Choices {
     pub model: Option<agent_link::agent::ModelChoice>,
     /// It's the instance's own, so a preview can offer to remove it.
     pub is_instance: bool,
+    /// The last layer's exact subset. `None` means every server that's on for the instance.
+    pub servers: Option<Vec<McpServerId>>,
 }
 
 /// The last choice wins as a whole, so an effort is only ever used with the model that it
@@ -86,10 +88,7 @@ pub(super) fn choices(
             servers = value.as_ref();
         }
     }
-    // Attachment support is off on every transport until the MCP admission checks exist.
-    if servers.is_some_and(|ids| !ids.is_empty()) {
-        return Err(ResolveError::UnsupportedMcp);
-    }
+    let servers = servers.cloned();
     let is_instance = chosen.is_none();
     let mut choice = chosen.or(instance.model_choice.as_ref()).cloned();
     if let Some(ModelChoice { model, effort }) = &mut choice {
@@ -118,6 +117,7 @@ pub(super) fn choices(
     Ok(Choices {
         model: choice.map(Into::into),
         is_instance,
+        servers,
     })
 }
 
