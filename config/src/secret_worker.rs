@@ -103,6 +103,7 @@ impl Worker {
         sender.try_send(job).map_err(|_| SecretError::Unavailable)
     }
     pub fn admit(&self) -> Result<Arc<Ticket>, SecretError> {
+        #[allow(deprecated, reason = "try_update is unavailable on the Rust 1.85 MSRV")]
         self.admission
             .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
                 (n < CAPACITY).then_some(n + 1)
