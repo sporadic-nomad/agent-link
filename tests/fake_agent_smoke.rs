@@ -10,14 +10,14 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use agent_link::agent::{AgentProfile, Dialog, DialogKind, ScreenState, ShellKind, TrustKey};
-use agent_link::screen::ScreenSnapshot;
+use agent_link::screen::{ScreenModel, ScreenSnapshot, Vt100Model};
 use agent_link::{Event, ForegroundOwner, ProgressState, PtySize, SpawnSpec, Terminal};
 use common::fake::{
     FAKE_SCENES, QUESTION_FOOTER, answer_question, fake_profile, launch_line, unlaunchable_profile,
 };
 use common::{
-    LAUNCH_WAIT, WAIT, bottom_rows, fake_agent_path, logger, screen_contains, start_shell,
-    wait_event, wait_screen, wait_until,
+    LAUNCH_WAIT, WAIT, bottom_rows, fake_agent_path, logger, output_until, screen_contains,
+    start_shell, wait_event, wait_screen, wait_until,
 };
 use crossbeam_channel::Receiver;
 use tempfile::TempDir;
@@ -594,7 +594,6 @@ fn backspace_removes_characters_then_the_chip() {
 
 #[test]
 fn new_resets_after_the_silence_and_the_delay() {
-    // The silence is long, so a loaded host's late look still falls inside it.
     let flags = ["--reset-silence-ms", "1000", "--reset-delay-ms", "200"];
     let fake = Fake::launch("ready", &flags);
     fake.ready();
@@ -608,18 +607,23 @@ fn new_resets_after_the_silence_and_the_delay() {
     );
     assert_eq!(fake.profile.reset_command(), Some("/new"));
 
+    let events = fake.term.subscribe();
     let sent = Instant::now();
-    fake.term.write(b"\r").unwrap();
-    // The fake read the Enter after `sent`, so it stays silent until at least sent + 1 s.
-    std::thread::sleep(Duration::from_millis(150));
-    assert!(
-        fake.screen().text().contains("> /new"),
-        "drew during the silence"
+    // Queue input with Enter so it reaches the fake while the reset drops keystrokes.
+    fake.term.write(b"\rx").unwrap();
+    let reset = "resetting conversation\x1b[J";
+    let output = output_until(&events, reset);
+    let end = output.find(reset).unwrap() + reset.len();
+    assert!(sent.elapsed() >= Duration::from_secs(1));
+    // Replay the complete reset screen before the next redraw, even if the PTY
+    // delivered both frames in one chunk before the test could sample either one.
+    let mut replay = Vt100Model::new(screen.size, 0, None);
+    replay.process(&output.as_bytes()[..end]);
+    assert_eq!(
+        fake.profile.classify(&replay.snapshot().text()),
+        ScreenState::Unknown
     );
-    // Input during the reset is dropped.
-    fake.term.write(b"x").unwrap();
-    let screen = fake.contains("resetting conversation");
-    assert_eq!(fake.profile.classify(&screen.text()), ScreenState::Unknown);
+    drop(events);
     let screen = fake.ready();
     assert!(sent.elapsed() >= Duration::from_millis(1200));
     assert_eq!(content(&screen), ["fake-agent v1 (ready)", ">", FOOTER]);

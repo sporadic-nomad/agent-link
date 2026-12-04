@@ -23,8 +23,8 @@ use agent_link::agent::{
 use agent_link::{Event, ForegroundOwner};
 use common::agent::states_until;
 use common::delivery::{
-    DELIVERY_WAIT, drained_input_log, enter_once, fake, long_window, outcome, outcome_with_states,
-    shell, submit, unreadable_fake,
+    DELIVERY_WAIT, drained_input_log, enter_once, fake, long_window, outcome, outcome_with_output,
+    outcome_with_states, shell, submit, unreadable_fake,
 };
 use common::fake::{QUESTION_FOOTER, READY_MARKER, RESET_REFUSAL, answer_question, fake_profile};
 use common::{
@@ -257,62 +257,53 @@ fn reset_and_send_delivers_the_message_to_the_fresh_conversation() {
     assert!(at("then the message") < at("Delivered"));
 }
 
-/// `--reset-silence-ms 1000`: after Enter on `/new` the fake draws nothing (its composer
-/// still shows `> /new`) and drops input until its fresh screen. Verification uses the
-/// longer startup window and sends no repeated Enter while reset may be executing.
-/// Silence and background title updates never count as reset completion, so the message
-/// is pasted only once the fresh readable composer is up; earlier input would be lost.
+/// After Enter on `/new` the fake leaves the old composer up and drops input until its
+/// fresh screen. The reset silence exceeds the follow-up's verification window. Title
+/// changes during the silence and the intermediate redraw do not authorize a follow-up.
 #[test]
 fn reset_and_send_waits_through_a_silent_reset() {
     logger::install();
-    let (term, events, _home) = shell(AgentSpec {
-        timing: long_window(),
+    let (term, events, home) = shell(AgentSpec {
+        timing: Timing {
+            startup_max: Duration::from_secs(10),
+            submit_verify_window: Duration::from_secs(2),
+            ..long_window()
+        },
         trace: Some(true),
         ..AgentSpec::new(fake_profile(
             "composer",
-            &["--reset-silence-ms", "1000", "--background-title"],
+            &[
+                "--reset-silence-ms",
+                "2500",
+                "--background-title",
+                "--input-log",
+                "input.bin",
+            ],
         ))
     });
     term.launch().unwrap();
     states_until(&term, &events, LAUNCH_WAIT, |s, _| s == AgentState::Ready);
     let id = term.terminal().id();
     let both = term.reset_and_send("the instruction", submit());
-    let pasted = || {
+    let mut output = String::new();
+    let result = outcome_with_output(&term, &events, &both, &mut output);
+    assert_eq!(
+        result,
+        Delivered,
+        "PTY output: {output:?}; trace: {:#?}",
         logger::lines_for(id)
-            .iter()
-            .filter(|l| l.ends_with("delivery #1: pasted"))
-            .count()
-    };
-    // Sample until the delivery ends: the message's paste (the second) only once the fresh
-    // screen is up, after `resetting conversation`.
-    let (mut silent, mut resetting, mut fresh_seen) = (false, false, false);
-    let deadline = Instant::now() + DELIVERY_WAIT;
-    while both.try_outcome().is_none() {
-        assert!(Instant::now() < deadline, "the delivery did not end");
-        // The lines first: a paste traced before this screen read had the fresh screen.
-        let pastes = pasted();
-        let text = term.terminal().screen().unwrap().text();
-        silent |= text.contains("> /new");
-        resetting |= text.contains("resetting conversation");
-        fresh_seen |= resetting && !text.contains("resetting") && text.contains(READY_MARKER);
-        assert!(
-            pastes < 2 || fresh_seen,
-            "the message was pasted before the fresh screen: {text}"
-        );
-        std::thread::sleep(Duration::from_millis(10));
-    }
-    assert!(
-        silent && resetting,
-        "silent {silent}, resetting {resetting}"
     );
-    assert_eq!(outcome(&term, &events, &both), Delivered);
-    screen_contains(term.terminal(), "you: the instruction", WAIT);
-    let lines = logger::lines_for(id);
-    assert!(
-        !lines
-            .iter()
-            .any(|l| l.contains("delivery #1: the text is still in the composer: Enter again")),
-        "{lines:#?}"
+    let (_, after_draft) = output.split_once("> /new").expect("the reset draft");
+    let (_, after_reset) = after_draft
+        .split_once("resetting conversation")
+        .expect("the reset redraw");
+    let (_, after_ready) = after_reset
+        .split_once(READY_MARKER)
+        .expect("the fresh screen");
+    assert!(after_ready.contains("you: the instruction"), "{output:?}");
+    assert_eq!(
+        drained_input(&term, home.path()),
+        b"\x1b[200~/new\x1b[201~\r\x1b[200~the instruction\x1b[201~\r~"
     );
 }
 
