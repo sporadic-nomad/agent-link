@@ -674,9 +674,14 @@ mod unix {
                 "fish" => "kill -9 $fish_pid",
                 _ => "kill -9 $$",
             };
+            // Fish 4.2 can continue to the command after `exit` in a startup file.
+            // Replace the shell so the fixture causes the intended process exit.
             for (script, expected) in [
-                ("exit 0", ProgramError::NoResult),
-                ("exit 3", ProgramError::ShellFailed { code: Some(3) }),
+                ("exec /bin/sh -c 'exit 0'", ProgramError::NoResult),
+                (
+                    "exec /bin/sh -c 'exit 3'",
+                    ProgramError::ShellFailed { code: Some(3) },
+                ),
                 (kill_itself, ProgramError::ShellFailed { code: None }),
             ] {
                 f.startup(&shell, script);
