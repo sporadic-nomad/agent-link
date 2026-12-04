@@ -670,7 +670,7 @@ fn private_text_never_leaves() {
         (
             "files",
             McpTransport::Stdio {
-                executable: "/fixture/bin/files".into(),
+                executable: MCP_EXECUTABLE.into(),
                 args: vec![],
                 environment: vec![private_secret()],
             },

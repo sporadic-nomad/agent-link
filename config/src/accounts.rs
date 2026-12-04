@@ -371,32 +371,40 @@ pub(crate) fn inside_shared_login(folder: &Path, paths: &[PathBuf]) -> bool {
     })
 }
 
-/// Whether `folder` is `other` or inside it, as the disk compares names, so creating it
-/// with the missing folders on its way would create `other`. Both come from [`real_path`],
-/// so the parts that exist have their real case. The missing parts can only be the same if
-/// they're created in the same existing folder, whose disk then decides whether case
-/// matters.
+/// Whether creating `folder` also creates `other`, as the disk compares names. Both
+/// paths come from [`real_path`]. If one existing prefix goes farther than the other,
+/// start at the shallower prefix so a missing name can match an existing component
+/// in the other path. Two distinct existing prefixes at the same depth stay distinct.
 fn creates(folder: &Path, other: &Path) -> bool {
-    let (Some((at, created)), Some((other_at, missing))) =
-        (after_existing(folder), after_existing(other))
+    let (Some(at), Some(other_at)) = (nearest_existing(folder), nearest_existing(other)) else {
+        return false;
+    };
+    let (base, other_base) = if let Some(base) = at.ancestors().find(|base| is_same(base, other_at))
+    {
+        (base, other_at)
+    } else if let Some(base) = other_at.ancestors().find(|base| is_same(at, base)) {
+        (at, base)
+    } else {
+        return false;
+    };
+    let (Ok(created), Ok(missing)) = (folder.strip_prefix(base), other.strip_prefix(other_base))
     else {
         return false;
     };
-    if missing.len() > created.len() || !is_same(at, other_at) {
+    if missing.components().count() > created.components().count() {
         return false;
     }
-    let ignores_case = may_ignore_case(at);
+    let ignores_case = may_ignore_case(base);
     let same_case = |one: &OsStr, other: &OsStr| {
         fold_case(one).is_some_and(|one| Some(one) == fold_case(other))
     };
-    let mut names = created.iter().zip(&missing);
-    names.all(|(&one, &other)| one == other || (ignores_case && same_case(one, other)))
+    let mut names = created.iter().zip(missing.iter());
+    names.all(|(one, other)| one == other || (ignores_case && same_case(one, other)))
 }
 
-/// The nearest part of a path that exists, even as a broken link, and the names after it.
-fn after_existing(path: &Path) -> Option<(&Path, Vec<&OsStr>)> {
-    let at = path.ancestors().find(|it| it.symlink_metadata().is_ok())?;
-    Some((at, path.strip_prefix(at).ok()?.iter().collect()))
+/// The nearest part of a path that exists, even as a broken link.
+fn nearest_existing(path: &Path) -> Option<&Path> {
+    path.ancestors().find(|it| it.symlink_metadata().is_ok())
 }
 
 /// A name with its case removed, or `None` if it isn't Unicode. Upper case first, so that

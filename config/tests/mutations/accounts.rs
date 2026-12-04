@@ -501,6 +501,28 @@ fn an_accounts_folder_that_is_a_shared_login_in_another_case_creates_nothing() {
 }
 
 #[test]
+fn an_existing_accounts_parent_cannot_create_a_case_variant_of_a_shared_login() {
+    let engine = Engine::without_accounts();
+    let home = engine.folder.join("home");
+    std::fs::create_dir(home.join(".SHARED")).unwrap();
+    let ignores_case = home.join(".shared").symlink_metadata().is_ok();
+    let accounts = home.join(".SHARED/LOGIN/accounts");
+    let mut other = Engine::at(&engine.folder);
+    other.store = test_store(host(&accounts, drivers()), other.repository.clone());
+    other.store.load().unwrap();
+    if ignores_case || !cfg!(target_os = "macos") {
+        assert_eq!(
+            other.refuse(create("Second")),
+            MutationError::AccountFolder(FolderProblem::SharedLogin)
+        );
+        assert!(accounts.symlink_metadata().is_err());
+    } else {
+        other.change(create("Second"));
+    }
+    assert!(home.join(".shared/login").symlink_metadata().is_err());
+}
+
+#[test]
 fn an_invalid_account_creates_nothing() {
     let engine = with_fixed_id(Engine::without_accounts());
     let with_color = |color| {

@@ -15,6 +15,8 @@ use serde_json::{Value, json};
 
 pub const EPOCH: &str = "00112233445566778899aabbccddeeff";
 pub const ACCOUNT: &str = "robot_0123456789abcdef";
+// An absolute Unix path and, on Windows, a UNC path. The file is never accessed.
+pub const MCP_EXECUTABLE: &str = "//fixture/bin/files";
 pub const PLATFORM: Platform = Platform::new("fixture-os", "fixture-cpu");
 
 const EVIDENCE: &[SeparationEvidence] = &[
@@ -319,7 +321,7 @@ fn healthy() -> AgentSettingsSnapshot {
                 display_name: "Files".into(),
                 enabled: true,
                 transport: McpTransport::Stdio {
-                    executable: "/fixture/bin/files".into(),
+                    executable: MCP_EXECUTABLE.into(),
                     args: vec!["--read-only".into()],
                     environment: vec![NamedValue::new("FILES_TOKEN", secret("files-token"))],
                 },

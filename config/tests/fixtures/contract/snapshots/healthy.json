@@ -809,7 +809,7 @@
         "enabled": true,
         "transport": {
           "type": "stdio",
-          "executable": "/fixture/bin/files",
+          "executable": "//fixture/bin/files",
           "args": [
             "--read-only"
           ],
