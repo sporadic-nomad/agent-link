@@ -25,7 +25,11 @@ use crate::settings::AgentSettings;
 use crate::store::{LoadError, LoadedSettings, LockedSettings, SettingsStore};
 use crate::{CleanupScope, SecretRef};
 use apply::{Change, SecretWrite, own_folder};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+
+/// A reservation's guard, shared by the change and the worker call that writes it. The
+/// mutex only makes it `Sync`, so it can be shared.
+type Guard = Arc<Mutex<Box<dyn Send>>>;
 
 /// A change, and the revision that it's based on. It can hold a secret, so it can't be
 /// copied or saved, and `Debug` shows only which change it is.
@@ -716,6 +720,9 @@ impl SettingsStore {
         let introduced: Vec<_> = writes.iter().map(|w| w.reference.clone()).collect();
         // Keep one admission through cleanup. A timed-out call may still own its write
         // guard on the worker, so deletion is always queued behind it.
+        // Each reservation stays guarded until the commit, so that no engine's recovery
+        // takes over an earlier one while later values are still being written.
+        let mut guards = Vec::new();
         let ticket = if writes.is_empty() {
             None
         } else {
@@ -726,7 +733,7 @@ impl SettingsStore {
                 .worker
                 .admit()
                 .map_err(|_| MutationError::SecretStoreUnavailable)?;
-            self.write_reserved(writes, &ticket)?;
+            guards = self.write_reserved(writes, &ticket)?;
             Some(ticket)
         };
 
@@ -746,6 +753,8 @@ impl SettingsStore {
             &introduced,
             &retired,
         );
+        // Cleanup skips guarded reservations.
+        drop(guards);
         if let Some(ticket) = ticket {
             let mut scopes = Vec::new();
             if !matches!(saved, Saved::Yes { .. }) && !introduced.is_empty() {
@@ -777,21 +786,28 @@ impl SettingsStore {
         }
     }
 
-    /// Reserves and writes each new secret, in order. After a failure, every reservation so
-    /// far is cleaned up, including one whose result isn't known. Nothing is committed yet,
-    /// so the saved secrets stay as they are.
+    /// Reserves and writes each new secret, in order, and returns their guards. After a
+    /// failure, every reservation so far is cleaned up, including one whose result isn't
+    /// known. Nothing is committed yet, so the saved secrets stay as they are.
     fn write_reserved(
         &self,
         writes: Vec<SecretWrite>,
         ticket: &Arc<Ticket>,
-    ) -> Result<(), MutationError> {
+    ) -> Result<Vec<Guard>, MutationError> {
         let mut reserved = Vec::new();
-        let result = self.write_each(writes, ticket, &mut reserved);
-        if result.is_err() && !reserved.is_empty() {
+        let mut guards = Vec::new();
+        let result = self.write_each(writes, ticket, &mut reserved, &mut guards);
+        if result.is_ok() {
+            return Ok(guards);
+        }
+        // Cleanup skips guarded reservations. A write that timed out still has its guard
+        // on the worker, so its cleanup waits behind it.
+        drop(guards);
+        if !reserved.is_empty() {
             let scope = CleanupScope::Reservations(reserved);
             self.schedule_cleanup(ticket.clone(), vec![scope]);
         }
-        result
+        result.map(|()| Vec::new())
     }
 
     fn write_each(
@@ -799,6 +815,7 @@ impl SettingsStore {
         writes: Vec<SecretWrite>,
         ticket: &Arc<Ticket>,
         reserved: &mut Vec<SecretRef>,
+        guards: &mut Vec<Guard>,
     ) -> Result<(), MutationError> {
         for write in writes {
             let reference = write.reference;
@@ -816,6 +833,8 @@ impl SettingsStore {
                 }
             };
             reserved.push(reference.clone());
+            let guard: Guard = Arc::new(Mutex::new(guard));
+            guards.push(guard.clone());
             let id = reference.id;
             let value = write.value;
             let result = self.worker.call(ticket.clone(), move |backend| {

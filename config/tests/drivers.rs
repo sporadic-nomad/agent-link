@@ -182,12 +182,18 @@ fn mcp_is_offered_only_where_the_profile_maps_it() {
     registry
         .register(TestProfile::full("robot").driver())
         .unwrap();
+    // A terminal never sends ACP's session requests.
+    let acp = TestProfile {
+        mcp: Some(agent_link::tools::McpBackend::Acp),
+        ..TestProfile::full("acp")
+    };
+    registry.register(acp.driver()).unwrap();
     for driver in registry.descriptors() {
         assert!(!driver.transports.is_empty(), "{}", driver.id);
         for (transport, support) in &driver.transports {
             let expected = match driver.id.as_str() {
                 "claude" | "codex" | "pi" => true,
-                "opencode" => *transport == Transport::AppSession,
+                "opencode" | "acp" => *transport == Transport::AppSession,
                 _ => false,
             };
             assert_eq!(support.mcp, expected, "{} {transport:?}", driver.id);

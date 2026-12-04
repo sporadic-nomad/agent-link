@@ -482,7 +482,7 @@ impl SettingsStore {
         }
         let (mut env, without_inherited) =
             self.launch_env(resolved, context, &command, deadline)?;
-        let tools = self.mcp_tools(resolved, &command, deadline)?;
+        let tools = self.mcp_tools(resolved, &command, (&env, &without_inherited), deadline)?;
         // The shared login check looked in this home. A set value survives shell startup.
         if let Some((name, home)) = account.as_ref().and_then(|a| a.pinned_home.as_ref()) {
             set_value(&mut env, name, home);
@@ -634,10 +634,14 @@ impl SettingsStore {
     /// A session's or terminal's MCP tools, with their secret values, checked again now
     /// that the values are known. Other actions never read them. **Never show or log
     /// the tools.**
+    ///
+    /// A server can't set a variable that this launch already decides (`env` and the
+    /// inherited ones it removes), or that any launch of the agent decides.
     fn mcp_tools(
         &self,
         resolved: &ResolvedLaunch,
         command: &CommandPlan<'_>,
+        (env, without): (&EnvPolicy, &[OsString]),
         deadline: Option<Instant>,
     ) -> Result<Option<(McpBackend, AgentTools)>, MaterializeError> {
         if !matches!(command, CommandPlan::Rpc(_) | CommandPlan::Direct { .. }) {
@@ -650,7 +654,15 @@ impl SettingsStore {
             let secret = self.read_secret_until(reference, deadline)?;
             Ok(secret.expose().to_owned())
         };
-        match crate::mcp::launch_tools(launch, read) {
+        let profile = resolved.profile();
+        let managed = |name: &str| {
+            let key = OsStr::new(name);
+            let removed = env.remove.iter().chain(without);
+            crate::mcp::managed_by_launch(profile.as_ref(), name)
+                || env.sets(key)
+                || removed.into_iter().any(|old| same_key(old, key))
+        };
+        match crate::mcp::launch_tools(launch, &managed, read) {
             Ok(tools) => Ok(Some((launch.backend, tools))),
             Err(LaunchProblem::Secret(error)) => Err(error.into()),
             Err(LaunchProblem::Conflict(ids)) => Err(MaterializeError::McpConflict(ids)),

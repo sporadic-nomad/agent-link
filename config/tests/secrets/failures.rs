@@ -439,6 +439,8 @@ fn aged_reservation_reclaimed_between_put_and_commit_rejects_the_mutation() {
         app.repo.before_write(move || {
             let new = repo.journal_rows().pop().unwrap();
             assert_eq!(second.read_secret(&new).unwrap().expose(), "replace-me");
+            // The mutation holds its guard until here, so only a lost owner lets this happen.
+            repo.lose_owners();
             clock.advance(600);
             second.start_secret_recovery();
             assert_eq!(second.read_secret(&new).unwrap_err(), SecretError::Missing);

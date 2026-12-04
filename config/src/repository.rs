@@ -53,7 +53,8 @@ pub trait SettingsRepository: Send + Sync {
 
     /// Atomically inserts a fresh pending row for this reference, keeping all of its fields,
     /// including its `store`. Report a lost insertion result as [`ReserveError::Unknown`].
-    /// The guard excludes cleanup by *all* engines until the backend write has stopped.
+    /// The guard excludes cleanup by *all* engines until it's dropped, which a mutation
+    /// does only after its commit, so a recovery never deletes a value the new row names.
     /// Process exit releases it. Never return an open database transaction or settings lock.
     fn reserve_secret(
         &self,

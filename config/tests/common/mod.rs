@@ -73,6 +73,8 @@ pub struct TestProfile {
     pub terminal_env: &'static [&'static str],
     /// Variables that its terminal launches set only if the host doesn't.
     pub terminal_env_defaults: &'static [&'static str],
+    /// Its MCP mapping, the same for both kinds of launch.
+    pub mcp: Option<agent_link::tools::McpBackend>,
 }
 
 impl TestProfile {
@@ -127,6 +129,13 @@ impl TestProfile {
 impl AgentProfile for TestProfile {
     fn id(&self) -> &str {
         &self.id
+    }
+
+    fn mcp_backend(
+        &self,
+        _: agent_link::tools::ToolTransport,
+    ) -> Option<agent_link::tools::McpBackend> {
+        self.mcp
     }
 
     fn dialog(&self, _: &str) -> Option<Dialog> {

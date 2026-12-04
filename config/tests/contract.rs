@@ -205,7 +205,15 @@ fn a_normal_snapshot_has_every_agreed_field_and_driver() {
 #[test]
 fn every_mcp_change_example_is_saved() {
     use common::repository::MemoryRepository;
+    use common::secret_store::MemorySecrets;
+    use std::sync::Arc;
 
+    // The saved samples use Unix paths, which aren't absolute on Windows.
+    let program = if cfg!(windows) {
+        r"C:\fixture\bin\files"
+    } else {
+        "/fixture/bin/files"
+    };
     let host = examples::builtin_host();
     let mut settings = AgentSettings::new(host.drivers());
     // The server that the examples change, with the entry that one renames.
@@ -215,7 +223,7 @@ fn every_mcp_change_example_is_saved() {
         display_name: "Archive".into(),
         enabled: true,
         transport: McpTransport::Stdio {
-            executable: "/fixture/bin/files".into(),
+            executable: program.into(),
             args: vec![],
             environment: vec![token],
         },
@@ -233,9 +241,16 @@ fn every_mcp_change_example_is_saved() {
         }
         tried += 1;
         let repository = MemoryRepository::with_row(3, text.clone());
-        let store = SettingsStore::new(examples::builtin_host(), repository.clone());
+        // Never the system's store: the examples replace and remove saved secrets.
+        let secrets = Arc::new(MemorySecrets::default());
+        let store = SettingsStore::new(examples::builtin_host(), repository.clone())
+            .with_secret_store(secrets, Arc::new(SystemSecretClock));
         let context = MutationContext::new(store.host().drivers(), None, |_| None);
-        let json: Value = serde_json::from_str(&example.text).unwrap();
+        let mut json: Value = serde_json::from_str(&example.text).unwrap();
+        let transport = json["mutation"].get_mut("transport");
+        if let Some(transport) = transport.filter(|it| it["type"] == "stdio") {
+            transport["executable"] = program.into();
+        }
         // Only an upsert without an ID adds a server.
         let adds = json["mutation"]["type"] == "upsert_mcp_server"
             && json["mutation"]["server_id"].is_null();

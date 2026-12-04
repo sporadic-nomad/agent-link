@@ -303,3 +303,91 @@ fn launches_check_secret_values_again_without_showing_them() {
     let error = make(&f, "codex", Transport::AppSession, LaunchAction::Session).unwrap_err();
     assert!(matches!(&error, MaterializeError::McpConflict(ids) if *ids == [search.clone()]));
 }
+
+fn add_stdio(
+    f: &mut Fixture,
+    name: &str,
+    args: &[&str],
+    environment: Vec<NamedValue>,
+) -> McpServerId {
+    let id = McpServerId::new(name).unwrap();
+    let transport = McpTransport::Stdio {
+        executable: "/opt/tools/files".into(),
+        args: args.iter().map(|arg| (*arg).to_owned()).collect(),
+        environment,
+    };
+    let server = McpServerConfig {
+        display_name: name.into(),
+        enabled: true,
+        transport,
+    };
+    f.settings.mcp_servers.insert(id.clone(), server);
+    id
+}
+
+#[test]
+fn a_conflict_stops_only_sessions_and_terminals() {
+    let mut f = Fixture::new();
+    // Claude would expand it.
+    let template = add_stdio(&mut f, "template", &["${HOME}"], vec![]);
+    for action in [
+        LaunchAction::Version,
+        LaunchAction::Status,
+        LaunchAction::Models,
+        LaunchAction::SignIn(None, SIZE),
+    ] {
+        assert!(make(&f, "claude", Transport::Terminal, action).is_ok());
+    }
+    let terminal = LaunchAction::Terminal(TerminalTrust::AnswerAll, SIZE);
+    for (transport, action) in [
+        (Transport::AppSession, LaunchAction::Session),
+        (Transport::Terminal, terminal),
+    ] {
+        let error = make(&f, "claude", transport, action).unwrap_err();
+        let MaterializeError::McpConflict(ids) = error else {
+            panic!("{error:?}")
+        };
+        assert_eq!(ids, std::slice::from_ref(&template));
+    }
+    session(&f, "codex");
+}
+
+#[test]
+fn a_codex_server_never_changes_what_the_launch_decides() {
+    let mut f = Fixture::new();
+    let home = NamedValue::new("CODEX_HOME", StoredValue::plain("/elsewhere"));
+    let id = add_stdio(&mut f, "home", &[], vec![home]);
+    let terminal = LaunchAction::Terminal(TerminalTrust::AnswerAll, SIZE);
+    for (transport, action) in [
+        (Transport::AppSession, LaunchAction::Session),
+        (Transport::Terminal, terminal),
+    ] {
+        let error = make(&f, "codex", transport, action).unwrap_err();
+        let MaterializeError::McpConflict(ids) = error else {
+            panic!("{error:?}")
+        };
+        assert_eq!(ids, std::slice::from_ref(&id));
+    }
+    // Claude gives it only to the server.
+    session(&f, "claude");
+}
+
+#[test]
+fn reading_stops_once_the_values_are_too_large() {
+    let mut f = Fixture::new();
+    let (files, _) = with_servers(&mut f);
+    let reads = || f.secrets.reads.load(std::sync::atomic::Ordering::SeqCst);
+    let before = reads();
+    session(&f, "codex");
+    let each = reads() - before;
+    // `files` comes first, so `search`'s header is never read.
+    let large = "x".repeat(agent_link::tools::MAX_CONFIGURATION_BYTES + 1);
+    secret(&f, "s_00000000000000000000000000000001", &large);
+    let before = reads();
+    let error = make(&f, "codex", Transport::AppSession, LaunchAction::Session).unwrap_err();
+    let MaterializeError::McpConflict(ids) = error else {
+        panic!("{error:?}")
+    };
+    assert_eq!(ids, std::slice::from_ref(&files));
+    assert_eq!(reads() - before, each - 1);
+}

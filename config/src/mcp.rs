@@ -1,13 +1,18 @@
-//! MCP servers as `agent-link` sees them. Saves check the limits that every backend shares,
-//! resolutions check the selected backend's own rules, and launches check both again with
-//! the secret values. Every rule comes from `agent-link`'s pure checks, never a copy.
+//! MCP servers as `agent-link` sees them. Saves check the limits that every backend shares.
+//! Snapshots show each instance's conflicts with its backend's own rules, without secret
+//! values. Sessions and terminals check both again with the values, so a conflict never
+//! stops a status check, a model lookup or a sign-in. Every rule comes from `agent-link`'s
+//! pure checks, never a copy.
 //!
 //! Agents see a server's `display_name`, never its ID. IDs are random and never reused.
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use agent_link::agent::AgentProfile;
-use agent_link::tools::{AgentTools, McpBackend, McpServer, ToolPart, ToolRule, ToolTransport};
+use agent_link::env::same_key;
+use agent_link::tools::{
+    AgentTools, MAX_CONFIGURATION_BYTES, McpBackend, McpServer, ToolPart, ToolRule, ToolTransport,
+};
 
 use crate::check::{InvalidSettings, SettingsPlace, SettingsProblem};
 use crate::id::{McpServerId, SecretId};
@@ -31,9 +36,47 @@ pub(crate) fn tool_transport(transport: Transport) -> ToolTransport {
     }
 }
 
-/// The profile's MCP mapping for this transport, if it has one.
+/// The profile's MCP mapping for this transport, if it has one. ACP sends servers in its
+/// session requests, which a terminal never makes, so a terminal never has that one.
 pub(crate) fn backend(profile: &dyn AgentProfile, transport: Transport) -> Option<McpBackend> {
-    profile.mcp_backend(tool_transport(transport))
+    let backend = profile.mcp_backend(tool_transport(transport));
+    backend.filter(|&backend| transport == Transport::AppSession || backend != McpBackend::Acp)
+}
+
+/// Whether the launch itself decides this variable, whatever the instance's settings: the
+/// profile refuses it, or it's `PATH`, the home folder, the config folder, a login, a key,
+/// a route, or one that every launch sets.
+pub(crate) fn managed_by_launch(profile: &dyn AgentProfile, name: &str) -> bool {
+    let lists = [
+        crate::field::HOME_ENV,
+        profile.login_storage_env(),
+        profile.api_key_env(),
+        profile.routing_env(),
+        profile.managed_launch_env(),
+    ];
+    let names = lists.into_iter().flatten().copied().chain(["PATH"]);
+    let mut names = names.chain(profile.config_dir_env());
+    names.any(|managed| same_key(managed.as_ref(), name.as_ref()))
+        || profile.check_user_env(name).is_err()
+}
+
+/// The variables that the backend sets in the agent's own process, with their server's
+/// position. Only Codex does, for a stdio server's variables, so one that the launch
+/// manages would change the agent itself, such as its config folder.
+fn forwarded(
+    servers: &[(McpServerId, McpServerConfig)],
+    backend: McpBackend,
+) -> impl Iterator<Item = (usize, &str)> {
+    let servers = servers.iter().enumerate();
+    let servers = servers.filter(move |_| backend == McpBackend::Codex);
+    servers.flat_map(|(at, (_, server))| {
+        match &server.transport {
+            McpTransport::Stdio { environment, .. } => environment.as_slice(),
+            McpTransport::Http { .. } => &[],
+        }
+        .iter()
+        .map(move |entry| (at, entry.name.as_str()))
+    })
 }
 
 /// A new server's ID, from 64 random bits. Like an account's, it's never used again.
@@ -51,9 +94,9 @@ pub(crate) fn same_origin(old: &str, new: &str) -> bool {
     }
 }
 
-/// What a secret's value is when building tools: `Some` uses that text, and `None` leaves
-/// the entry out.
-type SecretText<'a, E> = &'a mut dyn FnMut(&SecretRef) -> Result<Option<String>, E>;
+/// What a secret's value is when building tools, given its server's position: `Some` uses
+/// that text, and `None` leaves the entry out.
+type SecretText<'a, E> = &'a mut dyn FnMut(usize, &SecretRef) -> Result<Option<String>, E>;
 
 /// Builds `agent-link`'s tools, with each server's name as agents see it.
 fn tools<'a, E>(
@@ -61,7 +104,7 @@ fn tools<'a, E>(
     secret: SecretText<'_, E>,
 ) -> Result<AgentTools, E> {
     let mut tools = AgentTools::new();
-    for server in servers {
+    for (at, server) in servers.into_iter().enumerate() {
         let name = server.display_name.as_str();
         let mut values = |entries: &[NamedValue]| -> Result<Vec<_>, E> {
             let mut known = Vec::new();
@@ -69,7 +112,7 @@ fn tools<'a, E>(
                 let text = match &entry.value {
                     // The document's rules make it text.
                     StoredValue::Plain { value } => value.as_str().map(String::from),
-                    StoredValue::Secret { reference } => secret(reference)?,
+                    StoredValue::Secret { reference } => secret(at, reference)?,
                 };
                 known.extend(text.map(|text| (entry.name.clone(), text)));
             }
@@ -104,7 +147,7 @@ pub(crate) fn check_shared(
     settings: &AgentSettings,
     pending: &BTreeMap<&SecretId, &str>,
 ) -> Result<(), InvalidSettings> {
-    let mut secret = |reference: &SecretRef| {
+    let mut secret = |_, reference: &SecretRef| {
         let known = pending.get(&reference.id).copied().unwrap_or_default();
         Ok::<_, ()>(Some(known.to_owned()))
     };
@@ -159,8 +202,8 @@ fn settings_problem(part: ToolPart, rule: ToolRule) -> (&'static str, SettingsPr
 }
 
 /// The servers that an instance's launch on `transport` attaches: an exact subset, or
-/// every one that's on for it. Checks the backend's own rules without secret values, so
-/// only values that are saved in the document can conflict here.
+/// every one that's on for it. Their conflicts are checked by [`launch_tools`], so that
+/// they never stop the instance's other actions.
 pub(crate) fn select(
     settings: &AgentSettings,
     instance: &AgentInstanceConfig,
@@ -195,13 +238,20 @@ pub(crate) fn select(
         .into_iter()
         .map(|id| (id.clone(), settings.mcp_servers[id].clone()))
         .collect();
-    conflicts(&servers, backend).map_err(E::McpConflict)?;
     Ok(Some(McpLaunch { backend, servers }))
 }
 
 fn is_on(settings: &AgentSettings, instance: &AgentInstanceConfig, id: &McpServerId) -> bool {
     let server = settings.mcp_servers.get(id);
     server.is_some_and(|server| server.enabled) && !instance.disabled_mcp_servers.contains(id)
+}
+
+/// A server's variables or headers.
+pub(crate) fn entries(server: &McpServerConfig) -> &[NamedValue] {
+    match &server.transport {
+        McpTransport::Stdio { environment, .. } => environment,
+        McpTransport::Http { headers, .. } => headers,
+    }
 }
 
 /// Every server that's on for the instance.
@@ -213,19 +263,45 @@ pub(crate) fn enabled<'a>(
     ids.filter(|id| is_on(settings, instance, id))
 }
 
-/// The backend's own rules, with secret entries left out because their values aren't
-/// known. Returns the servers that conflict.
+/// Every server that breaks the backend's own rules, or forwards a variable that `managed`
+/// says the launch decides. Secret entries are left out, because their values aren't
+/// known.
 pub(crate) fn conflicts(
     servers: &[(McpServerId, McpServerConfig)],
     backend: McpBackend,
+    managed: &dyn Fn(&str) -> bool,
 ) -> Result<(), Vec<McpServerId>> {
-    let mut omit = |_: &SecretRef| Ok::<_, ()>(None);
-    let configs = servers.iter().map(|(_, server)| server);
-    let tools = tools(configs, &mut omit).expect("never fails");
-    match tools.check_backend(Some(backend)) {
-        Ok(()) => Ok(()),
-        Err(conflict) => Err(named(servers, &conflict.servers)),
+    let mut found: BTreeSet<usize> = forwarded(servers, backend)
+        .filter(|(_, name)| managed(name))
+        .map(|(at, _)| at)
+        .collect();
+    // `agent-link` reports one conflict at a time, so leave its servers out and check the
+    // rest again. Each round leaves out at least one, so this ends.
+    let mut left: Vec<usize> = (0..servers.len())
+        .filter(|at| !found.contains(at))
+        .collect();
+    loop {
+        let mut omit = |_, _: &SecretRef| Ok::<_, ()>(None);
+        let configs = left.iter().map(|&at| &servers[at].1);
+        let tools = tools(configs, &mut omit).expect("never fails");
+        let Err(conflict) = tools.check_backend(Some(backend)) else {
+            break;
+        };
+        let mut positions: Vec<usize> = conflict
+            .servers
+            .iter()
+            .filter_map(|&i| left.get(i).copied())
+            .collect();
+        if positions.is_empty() {
+            positions.clone_from(&left);
+        }
+        found.extend(&positions);
+        left.retain(|at| !positions.contains(at));
     }
+    if found.is_empty() {
+        return Ok(());
+    }
+    Err(found.into_iter().map(|at| servers[at].0.clone()).collect())
 }
 
 /// The IDs at these positions, in ID order.
@@ -246,19 +322,35 @@ pub(crate) enum LaunchProblem {
     Conflict(Vec<McpServerId>),
 }
 
-/// The tools for one launch, with every secret value, checked again as a whole. **Never
-/// show or log them.**
+/// The tools for one launch, with every secret value, checked again as a whole. `managed`
+/// says which variables the launch decides, which a server can't change. **Never show or
+/// log the tools.**
 pub(crate) fn launch_tools(
     launch: &McpLaunch,
+    managed: &dyn Fn(&str) -> bool,
     mut read: impl FnMut(&SecretRef) -> Result<String, SecretError>,
 ) -> Result<AgentTools, LaunchProblem> {
-    let mut secret = |reference: &SecretRef| match read(reference) {
-        Ok(text) if text.is_empty() => Err(SecretError::Missing),
-        Ok(text) => Ok(Some(text)),
-        Err(error) => Err(error),
+    let id = |at: usize| launch.servers[at].0.clone();
+    let names = forwarded(&launch.servers, launch.backend).filter(|(_, name)| managed(name));
+    let collisions: BTreeSet<_> = names.map(|(at, _)| id(at)).collect();
+    if !collisions.is_empty() {
+        return Err(LaunchProblem::Conflict(collisions.into_iter().collect()));
+    }
+    // The values alone can't be over the shared size, so reading stops there.
+    let mut size = 0usize;
+    let mut secret = |at: usize, reference: &SecretRef| {
+        let text = read(reference).map_err(LaunchProblem::Secret)?;
+        if text.is_empty() {
+            return Err(LaunchProblem::Secret(SecretError::Missing));
+        }
+        size = size.saturating_add(text.len());
+        if size > MAX_CONFIGURATION_BYTES {
+            return Err(LaunchProblem::Conflict(vec![id(at)]));
+        }
+        Ok(Some(text))
     };
     let configs = launch.servers.iter().map(|(_, server)| server);
-    let tools = tools(configs, &mut secret).map_err(LaunchProblem::Secret)?;
+    let tools = tools(configs, &mut secret)?;
     if let Err(problem) = tools.check() {
         let at: Vec<_> = problem.server.into_iter().collect();
         return Err(LaunchProblem::Conflict(named(&launch.servers, &at)));

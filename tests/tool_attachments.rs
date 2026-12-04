@@ -769,7 +769,29 @@ mod checks {
         McpServer::stdio(name, program())
     }
 
-    /// Temporary tool folders, which no check may create.
+    /// Set in the child process that [`in_own_temp`] starts.
+    const OWN_TEMP: &str = "AGENT_LINK_TEST_OWN_TEMP";
+
+    /// Whether this is the copy of `test` that runs with a temp folder of its own. Otherwise
+    /// it runs that copy and checks that it passed. Other tests and processes create tool
+    /// folders in the shared one at any time, so counting them there is never reliable.
+    fn in_own_temp(test: &str) -> bool {
+        if std::env::var_os(OWN_TEMP).is_some() {
+            return true;
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", test, "--test-threads=1"])
+            .env(OWN_TEMP, "1")
+            .envs(["TMPDIR", "TMP", "TEMP"].map(|name| (name, temp.path())))
+            .status()
+            .unwrap();
+        assert!(status.success(), "{test}: {status}");
+        false
+    }
+
+    /// Temporary tool folders, which no check may create. Count them only in a test that
+    /// runs [`in_own_temp`].
     fn tool_folders() -> usize {
         let entries = std::fs::read_dir(std::env::temp_dir()).unwrap();
         entries
@@ -918,6 +940,9 @@ mod checks {
 
     #[test]
     fn backend_conflicts_name_their_servers_and_create_no_files() {
+        if !in_own_temp("checks::backend_conflicts_name_their_servers_and_create_no_files") {
+            return;
+        }
         let before = tool_folders();
         let template = stdio("template").env("TOKEN", "${HOME}");
         let dollar = McpServer::http("dollar", "https://example.com").header("H", "$HOME");

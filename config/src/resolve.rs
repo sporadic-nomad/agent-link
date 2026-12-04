@@ -152,10 +152,7 @@ pub enum ResolveError {
     /// A node's MCP subset names a server that's off, or off for this instance.
     #[error("the MCP server {0} is turned off for this agent")]
     DisabledMcpServer(McpServerId),
-    /// These servers break the selected agent's own rules, together or alone. Turn one
-    /// off for this instance, or change it. Other agents can still use them.
-    #[error("these MCP servers can't be used with this agent: {}", server_list(.0))]
-    McpConflict(Vec<McpServerId>),
+
     /// Malformed or conflicting extra arguments.
     #[error(transparent)]
     Arguments(#[from] ArgumentProblem),
@@ -168,11 +165,6 @@ pub enum ResolveError {
     /// The profile refused the resolved settings for this transport.
     #[error("the profile refuses the selected launch options")]
     ProfileChoice,
-}
-
-fn server_list(servers: &[McpServerId]) -> String {
-    let servers: Vec<_> = servers.iter().map(McpServerId::as_str).collect();
-    servers.join(", ")
 }
 
 fn problem_list(problems: &[(DriverSetting, DriverProblem)]) -> String {

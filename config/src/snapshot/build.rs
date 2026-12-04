@@ -6,6 +6,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use agent_link::env::same_key;
 use agent_link::probe::{ModelProbeError, ModelSource, SignInMethod};
 use agent_link::program::ProgramError;
 
@@ -362,7 +363,7 @@ impl Rows<'_> {
             .filter_map(driver_problem)
             .collect();
         let errors = match driver {
-            Some(_) => self.errors(it, driver, status, is_account),
+            Some(_) => self.errors(id, it, driver, status, is_account),
             None => Vec::new(),
         };
         let profile = drivers.profile(&it.driver_id);
@@ -448,6 +449,7 @@ impl Rows<'_> {
 
     fn errors(
         &self,
+        id: &InstanceId,
         it: &AgentInstanceConfig,
         driver: Option<&DriverDescriptor>,
         status: Option<&CheckedStatus>,
@@ -462,9 +464,14 @@ impl Rows<'_> {
         // This needs no check, so it's also known for a disabled instance.
         let fields = driver.into_iter().flat_map(|driver| &driver.fields);
         let fields = fields.filter_map(|field| it.driver_fields.get(&field.key));
+        // And the servers that its launches would attach.
+        let has_mcp = driver.is_some_and(|driver| driver.transports.values().any(|t| t.mcp));
+        let servers = crate::mcp::enabled(&self.enabled, it).filter(|_| has_mcp);
+        let servers = servers.flat_map(|id| crate::mcp::entries(&self.enabled.mcp_servers[id]));
         let mut values = it
             .environment
             .iter()
+            .chain(servers)
             .map(|entry| &entry.value)
             .chain(fields);
         let other = values.find_map(|value| match value {
@@ -475,15 +482,16 @@ impl Rows<'_> {
         if let Some(other) = other.filter(|_| !errors.iter().any(is_known)) {
             errors.push(wrong_store(other, selected));
         }
-        errors.extend(driver.and_then(|driver| self.mcp_conflict(it, driver)));
+        errors.extend(driver.and_then(|driver| self.mcp_conflict(id, it, driver)));
         errors
     }
 
-    /// The servers that are on for the instance and break its agent's own rules, on any
-    /// transport where it has MCP. Values that are secrets aren't known here, so launches
-    /// check again with them.
+    /// The servers that are on for the instance and break its agent's own rules, or would
+    /// change a variable that its launches decide, on any transport where it has MCP.
+    /// Values that are secrets aren't known here, so launches check again with them.
     fn mcp_conflict(
         &self,
+        id: &InstanceId,
         it: &AgentInstanceConfig,
         driver: &DriverDescriptor,
     ) -> Option<InstanceErrorSnapshot> {
@@ -492,13 +500,20 @@ impl Rows<'_> {
         let servers: Vec<_> = crate::mcp::enabled(settings, it)
             .map(|id| (id.clone(), settings.mcp_servers[id].clone()))
             .collect();
+        let drivers = self.host.drivers();
+        let managed = |name: &str| {
+            let mut own = it.environment.iter();
+            crate::mcp::managed_by_launch(profile.as_ref(), name)
+                || it.check_variable(id, name, drivers).is_err()
+                || own.any(|e| same_key(e.name.as_ref(), name.as_ref()))
+        };
         let mut ids = BTreeSet::new();
         for (&transport, support) in &driver.transports {
             let backend = crate::mcp::backend(profile.as_ref(), transport);
             let Some(backend) = backend.filter(|_| support.mcp && !servers.is_empty()) else {
                 continue;
             };
-            if let Err(found) = crate::mcp::conflicts(&servers, backend) {
+            if let Err(found) = crate::mcp::conflicts(&servers, backend, &managed) {
                 ids.extend(found);
             }
         }
@@ -862,8 +877,7 @@ fn preview_error(error: &ResolveError) -> PreviewSnapshot {
         | ResolveError::UnsupportedTransport
         | ResolveError::UnsupportedMcp
         | ResolveError::MissingMcpServer(_)
-        | ResolveError::DisabledMcpServer(_)
-        | ResolveError::McpConflict(_) => PreviewErrorCode::Unavailable,
+        | ResolveError::DisabledMcpServer(_) => PreviewErrorCode::Unavailable,
     };
     PreviewSnapshot::Error {
         code,

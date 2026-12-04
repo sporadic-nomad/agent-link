@@ -996,13 +996,15 @@ fn conflicts_with_one_agent_never_stop_a_save_or_another_agent() {
     // Claude and Pi would expand this. Codex and ACP use it as it is.
     let template = f.add(stdio("template", &["${HOME}"], json!([])));
     use Transport::{AppSession, Terminal};
-    let conflict = |id: &str, transport| f.resolve(id, transport, None).map(drop).unwrap_err();
+    // Resolving still works, so checks and sign-in do too. Sessions and terminals check
+    // again when they're made (`tests/materialize/mcp.rs`).
     for id in ["claude", "pi"] {
         for transport in [AppSession, Terminal] {
-            let expected = ResolveError::McpConflict(vec![template.clone()]);
-            assert_eq!(conflict(id, transport), expected, "{id}");
+            let servers = f.servers(id, transport);
+            assert_eq!(servers, std::slice::from_ref(&template), "{id}");
         }
     }
+    let conflict = |id: &str| f.row_errors(id)[0]["mcp_server_ids"].clone();
     assert_eq!(
         f.servers("codex", AppSession),
         std::slice::from_ref(&template)
@@ -1027,10 +1029,7 @@ fn conflicts_with_one_agent_never_stop_a_save_or_another_agent() {
     f.change(turn("claude", &template, false));
     assert!(f.servers("claude", AppSession).is_empty());
     assert!(f.row_errors("claude").is_empty());
-    assert_eq!(
-        conflict("pi", AppSession),
-        ResolveError::McpConflict(vec![template.clone()])
-    );
+    assert_eq!(json!(f.row_errors("pi")), named);
     // An empty subset avoids it too.
     assert!(f.resolve("pi", AppSession, Some(Some(vec![]))).is_ok());
     f.change(remove(&template));
@@ -1040,10 +1039,7 @@ fn conflicts_with_one_agent_never_stop_a_save_or_another_agent() {
     let second = f.add(stdio("one_two", &[], json!([])));
     let mut both = vec![first.clone(), second.clone()];
     both.sort();
-    assert_eq!(
-        conflict("pi", AppSession),
-        ResolveError::McpConflict(both.clone())
-    );
+    assert_eq!(conflict("pi"), json!(both));
     assert_eq!(f.servers("claude", AppSession), both);
     f.change(remove(&second));
 
@@ -1055,13 +1051,8 @@ fn conflicts_with_one_agent_never_stop_a_save_or_another_agent() {
         &first,
         stdio("one-two", &[], json!([set("SHARED", false, "1")])),
     ));
-    assert_eq!(
-        conflict("codex", Terminal),
-        ResolveError::McpConflict(ids.clone())
-    );
-    assert_eq!(f.servers("claude", Terminal), ids);
-    let errors = f.row_errors("codex");
-    assert_eq!(errors[0]["mcp_server_ids"], json!(ids));
+    assert_eq!(f.servers("codex", Terminal), ids);
+    assert_eq!(conflict("codex"), json!(ids));
     // A secret's value isn't known yet, so only a launch can check it.
     f.change(of(
         &first,
@@ -1072,6 +1063,48 @@ fn conflicts_with_one_agent_never_stop_a_save_or_another_agent() {
     let mut all = vec![first, shared, secret];
     all.sort();
     assert_eq!(f.servers("claude", AppSession), all);
+    assert!(f.row_errors("claude").is_empty());
+    // Every server that conflicts is named, not only the first.
+    let one = f.add(stdio("one", &["${A}"], json!([])));
+    let two = f.add(stdio("two", &["${B}"], json!([])));
+    let mut both = vec![one, two];
+    both.sort();
+    assert_eq!(conflict("claude"), json!(both));
+}
+
+#[test]
+fn codex_servers_cant_change_what_its_launch_decides() {
+    let f = Fixture::new();
+    // Codex gives a server's variables to its own process.
+    let home = f.add(stdio(
+        "home",
+        &[],
+        json!([set("CODEX_HOME", false, "/elsewhere")]),
+    ));
+    let key = f.add(stdio(
+        "key",
+        &[],
+        json!([set("OPENAI_API_KEY", true, PRIVATE)]),
+    ));
+    let mut ids = vec![home.clone(), key.clone()];
+    ids.sort();
+    let conflict = |id: &str| f.row_errors(id)[0]["mcp_server_ids"].clone();
+    assert_eq!(conflict("codex"), json!(ids));
+    // Others give them only to the server.
+    for id in ["claude", "pi", "opencode"] {
+        assert!(f.row_errors(id).is_empty(), "{id}");
+    }
+    f.change(remove(&home));
+    f.change(remove(&key));
+    // Nor can it change one of the instance's own variables.
+    let region = f.add(stdio("region", &[], json!([set("REGION", false, "us")])));
+    assert!(f.row_errors("codex").is_empty());
+    let mutation = json!({
+        "type": "set_instance_env", "instance_id": "codex", "name": "REGION",
+        "secret": false, "value": { "op": "set", "value": "eu" },
+    });
+    f.change(mutation);
+    assert_eq!(conflict("codex"), json!([region]));
 }
 
 #[test]

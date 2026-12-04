@@ -685,7 +685,7 @@ fn server_text_is_within_the_limit() {
         after_server("files", |server| server.display_name = name),
         Ok(())
     );
-    let longest_program = padded("/");
+    let longest_program = padded(if cfg!(windows) { r"C:\" } else { "/" });
     assert_eq!(
         after_stdio(|executable, _, _| *executable = longest_program),
         Ok(())

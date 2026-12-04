@@ -800,6 +800,38 @@ fn a_secret_in_another_store_names_that_store() {
     );
 }
 
+/// A server's secrets count for each instance that uses it, and only for those.
+#[test]
+fn a_server_secret_in_another_store_stops_only_the_instances_that_use_it() {
+    let host = plaintext_host();
+    let pi_row = |enabled: bool| {
+        let mut settings = AgentSettings::new(host.drivers());
+        let server = McpServerConfig {
+            display_name: "Files".into(),
+            enabled: true,
+            transport: McpTransport::Stdio {
+                executable: "/fixture/bin/files".into(),
+                args: vec![],
+                environment: vec![NamedValue::new("TOKEN", secret("files-token"))],
+            },
+        };
+        let files = McpServerId::new("files").unwrap();
+        settings.mcp_servers.insert(files.clone(), server);
+        let pi = settings.instances.get_mut(&id("pi")).unwrap();
+        if !enabled {
+            pi.disabled_mcp_servers.insert(files);
+        }
+        let observed = ready(settings).with_instance(id("pi"), checked(Ok(evidence("1.7.0"))));
+        row(snapshot(&host, observed), "pi")
+    };
+    let row = pi_row(true);
+    assert_eq!(row.state, InstanceState::Error);
+    assert_eq!(row.errors.len(), 1);
+    assert_eq!(row.errors[0].code, InstanceErrorCode::SecretWrongStore);
+    assert!(row.errors[0].message.contains("keychain"));
+    assert_eq!(pi_row(false).errors, []);
+}
+
 /// Another folder or Keychain service is another store, even of the same kind.
 #[test]
 fn a_secret_in_another_folder_of_the_same_kind_is_in_another_store() {

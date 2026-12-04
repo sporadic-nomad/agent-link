@@ -1,7 +1,7 @@
 //! A settings row in memory. It can fail, lose results and let another engine go first.
 
 use std::collections::{BTreeMap, VecDeque};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, Weak};
 
 use agent_link_config::ReserveError;
 use agent_link_config::{
@@ -45,7 +45,7 @@ struct DeferredWrite {
 struct JournalRow {
     deleting: bool,
     created: SystemTime,
-    owner: std::sync::Weak<()>,
+    owner: Weak<()>,
 }
 #[derive(Default)]
 struct State {
@@ -107,6 +107,14 @@ impl MemoryRepository {
 
     pub fn journal_rows(&self) -> Vec<SecretRef> {
         self.state().journal.keys().cloned().collect()
+    }
+    /// Lets cleanups claim every reservation, as if the engines that hold them had stopped.
+    pub fn lose_owners(&self) {
+        let mut state = self.state();
+        state
+            .journal
+            .values_mut()
+            .for_each(|row| row.owner = Weak::new());
     }
     pub fn next_journal_fault(&self, fault: JournalFault) {
         self.state().journal_faults.push_back(fault);
@@ -387,6 +395,18 @@ impl SettingsRepository for MemoryRepository {
         introduced: &[SecretRef],
         retired: &[SecretRef],
     ) -> Result<CommitOutcome, RepositoryError> {
+        // A guard dropped before this would let a recovery delete a new value that the
+        // row is about to name. Cleanups can still claim rows whose owner is lost.
+        let state = self.state();
+        for r in introduced {
+            let reserved = state.journal.get(r).filter(|row| !row.deleting);
+            let dropped = reserved.is_some_and(|row| row.owner.upgrade().is_none());
+            assert!(
+                !dropped,
+                "a new secret's guard was dropped before the commit"
+            );
+        }
+        drop(state);
         self.write(
             Some(commit.expected_revision),
             commit.json,
