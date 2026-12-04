@@ -113,6 +113,13 @@ impl Shared {
                         state.running += 1;
                         break Next::Withdrawn(id);
                     }
+                    let now = Instant::now();
+                    let expired = |job: &VersionJob| job.deadline.is_some_and(|d| d <= now);
+                    if state.versions.iter().any(expired) {
+                        // Their callers return Timeout when they wake.
+                        state.versions.retain(|job| !expired(job));
+                        self.changed.notify_all();
+                    }
                     if let Some(job) = state.versions.pop_front() {
                         state.running += 1;
                         if let Some(wait) = state.version_waits.get_mut(&job.serial) {

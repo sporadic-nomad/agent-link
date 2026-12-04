@@ -285,7 +285,7 @@ exec /bin/sh -c "$4"
         env: BTreeMap<String, String>,
     }
     impl Capture {
-        fn var(&self, name: &str) -> &str {
+        pub(crate) fn var(&self, name: &str) -> &str {
             self.env.get(name).map_or("unset", String::as_str)
         }
     }

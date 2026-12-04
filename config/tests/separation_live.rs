@@ -23,7 +23,6 @@
 mod common;
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
@@ -38,13 +37,13 @@ use agent_link::agent::{
 use agent_link::claude::{self, ClaudeSession};
 use agent_link::codex::{self, CodexAppServer, CodexEvents, CodexOptions};
 use agent_link::portable::{CompletionStatus, EventKind};
-use agent_link::rpc::RpcSpawn;
+use agent_link::rpc::{RpcChild, RpcEvent, RpcSpawn};
 use agent_link::{PtySize, SpawnMode, SpawnSpec};
 use agent_link_config::{
     AgentSettings, DriverRegistry, Host, HostConfig, InstanceId, LaunchAction, LaunchContext,
     LaunchStatus, LaunchTarget, LoadedSettings, MaterializeError, MaterializedLaunch,
-    MutationContext, MutationRequest, Platform, ResolvedLaunch, SecretBackendConfig, SettingsStore,
-    StatusCoordinator, Transport, resolve,
+    MutationContext, MutationRequest, Platform, ProgramIdentity, ResolvedLaunch,
+    SecretBackendConfig, SettingsStore, StatusCoordinator, Transport, resolve,
 };
 use common::repository::MemoryRepository;
 use serde_json::{Value, json};
@@ -61,6 +60,10 @@ const IDENTITY_LIMIT: Duration = Duration::from_secs(30);
 const START: Duration = Duration::from_secs(90);
 const TURN: Duration = Duration::from_secs(180);
 const SIZE: PtySize = PtySize { rows: 24, cols: 80 };
+
+/// The versions whose key, routing and login-storage lists were checked. Evidence is
+/// recorded only for one of these.
+const REVIEWED: &[(&str, &str)] = &[("claude", "2.1.336"), ("codex", "0.172.0")];
 
 /// A failed step. Only this fixed label is printed.
 type Step<T> = Result<T, &'static str>;
@@ -81,15 +84,36 @@ fn codex() {
     run("codex");
 }
 
+/// What became of the test account's folder.
+enum Kept {
+    Nothing,
+    /// Created, and no sign-in started.
+    Unused(PathBuf),
+    /// A sign-in started. It may or may not have finished.
+    SignInStarted(PathBuf),
+}
+
 fn run(agent: &'static str) {
-    let mut folder = None;
-    let result = separation(agent, &mut folder);
-    if let Some(folder) = &folder {
-        println!(
-            "The test account's folder stays at {}. It's still signed in: sign out there \
-             yourself, then delete it. Never reuse it for another run.",
+    let mut kept = Kept::Nothing;
+    let result = separation(agent, &mut kept);
+    match &kept {
+        Kept::Nothing => {}
+        Kept::Unused(folder) => println!(
+            "The test account's folder stays at {}. Nothing signed in to it. Delete it \
+             before another run.",
             folder.display()
-        );
+        ),
+        // Advice to sign out is given only after a pass: after a failure, a sign-out in
+        // that folder might reach a login that the accounts share.
+        Kept::SignInStarted(folder) if result.is_ok() => println!(
+            "The test account's folder stays at {}, signed in. Sign out there yourself, \
+             then delete it. Never reuse it for another run.",
+            folder.display()
+        ),
+        Kept::SignInStarted(folder) => println!(
+            "The test account's folder stays at {}. Never reuse it for another run.",
+            folder.display()
+        ),
     }
     match result {
         Ok(()) => say(agent, "result", "passed"),
@@ -100,7 +124,7 @@ fn run(agent: &'static str) {
     }
 }
 
-fn separation(agent: &'static str, kept: &mut Option<PathBuf>) -> Step<()> {
+fn separation(agent: &'static str, kept: &mut Kept) -> Step<()> {
     let root = PathBuf::from(std::env::var_os("SEPARATION_DIR").ok_or("SEPARATION_DIR")?);
     if !root.is_absolute() {
         return Err("SEPARATION_DIR must be absolute");
@@ -129,6 +153,10 @@ fn separation(agent: &'static str, kept: &mut Option<PathBuf>) -> Step<()> {
         .ok_or("new account's version unreadable")?;
     coordinator.shutdown();
     say(agent, "version", &version);
+    // Evidence is only for a version whose variable lists were checked.
+    if !REVIEWED.contains(&(agent, version.as_str())) {
+        return Err("not a version whose variable lists were reviewed");
+    }
 
     // 2. A registry whose profile has evidence for exactly this version, and the account.
     let version: &'static str = Box::leak(version.into_boxed_str());
@@ -149,8 +177,10 @@ fn separation(agent: &'static str, kept: &mut Option<PathBuf>) -> Step<()> {
     });
     let mut app = engine(drivers, &base)?;
     app.context = context();
+    app.version = Some(version);
     let extra = app.create_account(agent, version)?;
-    *kept = Some(base.join("accounts").join(extra.as_str()));
+    let folder = base.join("accounts").join(extra.as_str());
+    *kept = Kept::Unused(folder.clone());
     let main = InstanceId::new(agent).map_err(|_| "instance ID")?;
 
     // 3. Before the sign-in: the main account is signed in, and the new one isn't.
@@ -165,11 +195,13 @@ fn separation(agent: &'static str, kept: &mut Option<PathBuf>) -> Step<()> {
 
     // 4. The developer signs in, in this terminal, with the app's sign-in command.
     let spec = app.sign_in_spec(&extra, &extra_status.launch)?;
+    let terminal = Terminal::open()?;
     println!(
         "\nSign in to {agent} now with a DIFFERENT account from your main one. The app's \
          sign-in command starts here.\n"
     );
-    sign_in(&spec)?;
+    *kept = Kept::SignInStarted(folder);
+    sign_in(&spec, terminal)?;
 
     // 5. Afterwards both are signed in, and for Claude, as different people.
     let main_status = app.check(&main)?;
@@ -177,15 +209,17 @@ fn separation(agent: &'static str, kept: &mut Option<PathBuf>) -> Step<()> {
     let extra_status = app.check(&extra)?;
     expect(agent, "extra-after", extra_status.signed_in, true)?;
     if let Some(before) = main_before {
+        // All three first: if one can't be read, neither comparison is shown.
         let after = app.identity(&main, &main_status.launch)?;
+        let other = app.identity(&extra, &extra_status.launch)?;
         let same = before == after;
+        // A different person, not the same email in another organization.
+        let different = other.email != after.email;
         say(
             agent,
             "main-identity",
             if same { "same" } else { "different" },
         );
-        let other = app.identity(&extra, &extra_status.launch)?;
-        let different = other != after;
         say(
             agent,
             "main-and-extra",
@@ -268,6 +302,10 @@ struct Engine {
     settings: AgentSettings,
     revision: u64,
     context: LaunchContext,
+    /// Every check must read exactly this version, so evidence is for the file that ran.
+    version: Option<&'static str>,
+    /// The file that the first check ran. Every later check must run the same one.
+    program: Option<ProgramIdentity>,
 }
 
 fn engine(drivers: DriverRegistry, base: &Path) -> Step<Engine> {
@@ -291,6 +329,8 @@ fn engine(drivers: DriverRegistry, base: &Path) -> Step<Engine> {
         settings,
         revision,
         context: LaunchContext::new(base),
+        version: None,
+        program: None,
     })
 }
 
@@ -365,7 +405,28 @@ impl Engine {
 
     /// As the app's status runner: the version first, then the status check of the file
     /// that the version came from.
-    fn check(&self, id: &InstanceId) -> Step<Checked> {
+    /// Fails if the version or the file differs from every earlier check's, as after an
+    /// update during the sign-in.
+    fn same_program(
+        &mut self,
+        version: Option<&str>,
+        program: Option<&ProgramIdentity>,
+    ) -> Step<()> {
+        let program = program.ok_or("program file unreadable")?;
+        if version != self.version {
+            return Err("the version changed");
+        }
+        match &self.program {
+            Some(first) if first != program => Err("the program file changed"),
+            Some(_) => Ok(()),
+            None => {
+                self.program = Some(program.clone());
+                Ok(())
+            }
+        }
+    }
+
+    fn check(&mut self, id: &InstanceId) -> Step<Checked> {
         let blank = self.resolve(id, Transport::AppSession, None)?;
         let MaterializedLaunch::Status(ready) = self.materialize(&blank, LaunchAction::Version)?
         else {
@@ -375,6 +436,10 @@ impl Engine {
         if version.blocked.is_some() {
             return Err("account blocked by its version");
         }
+        self.same_program(
+            version.cli_version.as_deref(),
+            version.checked_program.as_ref(),
+        )?;
         let launch = LaunchStatus {
             cli_version: version.cli_version,
             checked_program: version.checked_program,
@@ -387,6 +452,10 @@ impl Engine {
             return Err("status check");
         };
         let status = ready.run().map_err(|_| "status check")?;
+        self.same_program(
+            status.cli_version.as_deref(),
+            status.checked_program.as_ref(),
+        )?;
         Ok(Checked {
             signed_in: status.report.result.signed_in,
             launch,
@@ -401,23 +470,53 @@ impl Engine {
         }
     }
 
-    /// Claude's `email` and `orgId`, from `auth status --json` with the account's sign-in
-    /// program and environment. Nothing else is kept, and neither is ever shown.
+    /// Claude's `email` and `orgId`, from `auth status --json`. It runs exactly as the
+    /// account's app session would, through the login shell and the final environment, so it
+    /// sees the same account as the status check. Nothing else is kept, and neither is ever
+    /// shown. stderr is never read.
     fn identity(&self, id: &InstanceId, status: &LaunchStatus) -> Step<Identity> {
-        let spec = self.sign_in_spec(id, status)?;
-        let SpawnMode::Direct { program, .. } = &spec.mode else {
-            return Err("sign-in launch");
+        let session = self.resolve(id, Transport::AppSession, Some(status))?;
+        let MaterializedLaunch::Session(mut spawn) =
+            self.materialize(&session, LaunchAction::Session)?
+        else {
+            return Err("identity check");
         };
-        let mut command = Command::new(program);
-        command
-            .args(["auth", "status", "--json"])
-            .current_dir(&spec.cwd)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null());
-        spec.env.apply(&mut command);
-        let stdout = output_within(command, IDENTITY_LIMIT).ok_or("identity check")?;
-        let value: Value = serde_json::from_slice(&stdout).map_err(|_| "identity unreadable")?;
+        spawn.spec.launch.args = ["auth", "status", "--json"].map(String::from).to_vec();
+        spawn.spec.trace = false;
+        spawn.spec.trace_stderr = false;
+        let (child, events) = RpcChild::spawn(spawn).map_err(|_| "identity check")?;
+        let _ = child.close_stdin();
+        let by = Instant::now() + IDENTITY_LIMIT;
+        let mut lines = Vec::new();
+        let mut size = 0;
+        loop {
+            match events.recv_deadline(by) {
+                Ok(RpcEvent::Line { line, .. }) => {
+                    size += line.len();
+                    if size > 64 * 1024 {
+                        return Err("identity unreadable");
+                    }
+                    lines.push(line);
+                }
+                Ok(RpcEvent::StdinError { .. }) => {}
+                Ok(RpcEvent::Exit { .. }) => break,
+                // A transport error or the time limit. Dropping the child ends its group.
+                _ => return Err("identity check"),
+            }
+        }
+        // stdout can close a moment before the exit is visible.
+        let exited = loop {
+            match child.try_wait() {
+                Ok(Some(code)) => break code,
+                Ok(None) if Instant::now() < by => std::thread::sleep(Duration::from_millis(20)),
+                _ => return Err("identity check"),
+            }
+        };
+        if exited != Some(0) {
+            return Err("identity check");
+        }
+        let value: Value =
+            serde_json::from_str(&lines.join("\n")).map_err(|_| "identity unreadable")?;
         let text = |key: &str| {
             value
                 .get(key)
@@ -440,38 +539,40 @@ struct Identity {
     org: Option<String>,
 }
 
-/// Runs `command` and returns up to 64 KiB of its stdout if it exits with 0 in time.
-fn output_within(mut command: Command, limit: Duration) -> Option<Vec<u8>> {
-    let mut child = command.spawn().ok()?;
-    let mut stdout = child.stdout.take()?;
-    let reader = std::thread::spawn(move || {
-        let mut buffer = Vec::new();
-        let _ = (&mut stdout).take(64 * 1024).read_to_end(&mut buffer);
-        buffer
-    });
-    let by = Instant::now() + limit;
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break Some(status),
-            Ok(None) if Instant::now() < by => std::thread::sleep(Duration::from_millis(50)),
-            _ => {
-                let _ = child.kill();
-                let _ = child.wait();
-                break None;
-            }
-        }
-    };
-    let buffer = reader.join().ok()?;
-    status.filter(|s| s.success()).map(|_| buffer)
+/// The developer's controlling terminal, opened before anything is shown, so that the
+/// sign-in's links and codes go only there, never into the test's own output, which may be
+/// saved.
+struct Terminal(std::fs::File);
+
+impl Terminal {
+    fn open() -> Step<Self> {
+        std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open("/dev/tty")
+            .map(Self)
+            .map_err(|_| "no terminal for the sign-in")
+    }
 }
 
-/// The app's sign-in command, in this terminal. The developer does the sign-in.
-fn sign_in(spec: &SpawnSpec) -> Step<()> {
+/// The app's sign-in command, on the developer's terminal. The developer does the sign-in.
+fn sign_in(spec: &SpawnSpec, terminal: Terminal) -> Step<()> {
     let SpawnMode::Direct { program, args } = &spec.mode else {
         return Err("sign-in launch");
     };
+    let tty = |file: &std::fs::File| file.try_clone().map(Stdio::from);
+    let (Ok(input), Ok(output), Ok(errors)) =
+        (tty(&terminal.0), tty(&terminal.0), tty(&terminal.0))
+    else {
+        return Err("no terminal for the sign-in");
+    };
     let mut command = Command::new(program);
-    command.args(args).current_dir(&spec.cwd);
+    command
+        .args(args)
+        .current_dir(&spec.cwd)
+        .stdin(input)
+        .stdout(output)
+        .stderr(errors);
     spec.env.apply(&mut command);
     let status = command.status().map_err(|_| "sign-in start")?;
     if status.success() {

@@ -167,6 +167,9 @@ struct AccountFolder {
     /// The profile's shared login folders, in the inherited home. `None` if there are some
     /// but the home isn't known.
     shared_logins: Option<Vec<PathBuf>>,
+    /// The home that `shared_logins` are in, if there are any. Launches set it, so that a
+    /// login shell's startup files can't point the agent at another home's shared login.
+    pinned_home: Option<(&'static str, PathBuf)>,
     platform: Platform,
 }
 impl AccountFolder {
@@ -176,7 +179,8 @@ impl AccountFolder {
         }
         let profile = resolved.profile();
         let inherited = |name: &str| base.child_var(name.as_ref());
-        let home = inherited(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).map(PathBuf::from);
+        let home_name = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
+        let home = inherited(home_name).map(PathBuf::from);
         let default = accounts::default_folder(profile.as_ref(), home.as_deref(), inherited);
         let peers = resolved
             .peer_folders()
@@ -199,10 +203,14 @@ impl AccountFolder {
             ),
             None => None,
         };
+        let pinned_home = home
+            .filter(|_| !shared.is_empty())
+            .map(|home| (home_name, home));
         Ok(Some(Self {
             folder: accounts::without_end(Path::new(folder)),
             peers,
             shared_logins,
+            pinned_home,
             platform: resolved.platform,
         }))
     }
@@ -480,6 +488,10 @@ impl SettingsStore {
         }
         let (mut env, without_inherited) =
             self.launch_env(resolved, context, &command, deadline)?;
+        // The shared login check looked in this home. A set value survives shell startup.
+        if let Some((name, home)) = account.as_ref().and_then(|a| a.pinned_home.as_ref()) {
+            set_value(&mut env, name, home);
+        }
         let mut options = ProgramOptions::default();
         options.cwd = Some(context.cwd.clone());
         options.shell.clone_from(&context.shell);

@@ -18,14 +18,17 @@ format. Versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   is its Anthropic profiles folder, `.config/anthropic` (`AppData/Roaming/Anthropic` on
   Windows). In `agent-link-config`, an extra account is blocked while one exists, with
   `FolderProblem::SharedLogin` and the snapshot reason `shared_login`, as for a shared
-  folder. Main accounts aren't affected.
+  folder. Main accounts aren't affected. The check uses the inherited home, and the
+  account's processes get that home as a set value, so login shell startup files can't move
+  it. A moved `%APPDATA%` on Windows isn't handled yet.
   [Profile facts](docs/permissions-and-probes.md#profile-facts)
 
 - `agent-link-config::StatusCoordinator::new_account_version` checks the version of a
   driver's default program for a new account in one of the coordinator's three check
   slots, so a host never runs more than three agent processes at once. It goes before
   queued checks, waits up to the given time for a slot, and otherwise leaves the queue and
-  returns `CheckFailure::Timeout`. A check that has started always finishes. Each call is a
+  returns `CheckFailure::Timeout`. No worker starts it after that time, even one that
+  takes the queue first. A check that has started always finishes. Each call is a
   new check, without the engine's keys, routing or login-storage variables.
   `CheckRunner::new_account_version` runs it, and returns `None` by default.
   [Status and model checks](docs/workspace-crates.md#status-and-model-checks)

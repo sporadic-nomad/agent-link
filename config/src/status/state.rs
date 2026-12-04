@@ -67,6 +67,9 @@ pub(super) enum Kind {
 pub(super) struct VersionJob {
     pub serial: u64,
     pub driver_id: String,
+    /// When its caller stops waiting for a slot. A worker never starts it after that, even
+    /// if it takes the queue's lock before the caller does.
+    pub deadline: Option<Instant>,
 }
 /// Where a caller's version check is. Only its caller removes it, or shutdown.
 pub(super) enum VersionWait {

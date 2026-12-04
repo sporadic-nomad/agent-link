@@ -52,3 +52,39 @@ fn a_shared_login_folder_made_after_preparation_stops_the_next_command() {
     }
     assert!(f.capture().is_empty());
 }
+
+#[test]
+fn a_startup_file_cannot_move_the_home_where_the_shared_login_was_checked() {
+    let f = Fixture::new();
+    let root = f.root.path();
+    // As in the app: HOME is inherited, not set, and a startup file moves it.
+    let shell = root.join("moving-shell");
+    fs::write(
+        &shell,
+        format!(
+            "#!/bin/sh\nexport PATH='{}' HOME=/moved-home\nexec /bin/sh -c \"$4\"\n",
+            root.display()
+        ),
+    )
+    .unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(&shell, fs::Permissions::from_mode(0o700)).unwrap();
+    let mut context = LaunchContext::new(root);
+    context.shell = Some(shell.to_str().unwrap().into());
+    context.env.set("CAPTURE", root.join("capture"));
+    let home = std::env::var("HOME").unwrap();
+    for id in [EXTRA, "robot"] {
+        let resolved = f.resolve(id, Transport::Terminal, "2.0.0");
+        let Ok(MaterializedLaunch::Status(probe)) =
+            f.store
+                .materialize(&resolved, LaunchAction::Version, &context)
+        else {
+            panic!("{id} was blocked")
+        };
+        probe.run().unwrap();
+    }
+    let calls = f.capture();
+    // The extra account keeps the home that was checked. The main account isn't pinned.
+    assert_eq!(calls[0].var("HOME"), home);
+    assert_eq!(calls[1].var("HOME"), "/moved-home");
+}
