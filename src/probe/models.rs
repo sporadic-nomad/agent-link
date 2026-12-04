@@ -47,7 +47,7 @@ const PAGE_SIZE: u32 = 100;
 pub struct ModelProbeOptions {
     /// One deadline for the whole lookup, up to one day. The default is 30 seconds.
     pub timeout: Duration,
-    /// The Unix login shell. `None` uses [`login_shell`](crate::shell::login_shell). Use
+    /// The Unix login shell. `None` uses `shell::login_shell()`. Use
     /// the same one as the program lookup. Ignored on Windows.
     pub shell: Option<String>,
 }

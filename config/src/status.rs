@@ -201,7 +201,7 @@ impl StatusCoordinator {
     /// Create a production coordinator with the launch context for this host.
     ///
     /// On Unix, a context without a `shell` gets the process's
-    /// [login shell](agent_link::shell::login_shell) here, once. Every check and lookup
+    /// login shell here, once. Every check and lookup
     /// then runs that shell, and its saved model lists are only for engines that use the
     /// same one, because its startup files can give the agent other credentials.
     pub fn new(

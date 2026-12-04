@@ -68,7 +68,7 @@ pub struct ProgramOptions {
     /// How long the login shell can take, up to one day. The default is 8 seconds. Not
     /// used on Windows.
     pub timeout: Duration,
-    /// The Unix login shell. `None` uses [`login_shell`](crate::shell::login_shell). Use
+    /// The Unix login shell. `None` uses `shell::login_shell()`. Use
     /// the launch's own shell. Ignored on Windows.
     pub shell: Option<String>,
     /// The shell's working folder, which startup files can use to choose a `PATH`. `None`
