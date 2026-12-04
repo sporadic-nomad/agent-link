@@ -40,6 +40,7 @@ fn a_three_method_host_profile_has_no_facts_and_accepts_every_input() {
     assert_eq!(host.homepage(), None);
     assert_eq!(host.config_dir_env(), None);
     assert_eq!(host.default_config_dir(), None);
+    assert!(host.shared_login_dirs().is_empty());
     assert!(host.api_key_env().is_empty());
     assert!(host.routing_env().is_empty());
     assert!(host.login_storage_env().is_empty());
@@ -109,6 +110,20 @@ fn builtins_give_their_default_config_folder_only_if_it_is_known() {
 }
 
 #[test]
+fn only_claude_has_a_login_folder_that_every_config_folder_shares() {
+    for id in ["codex", "opencode", "cursor", "pi", "antigravity"] {
+        assert!(profile(id).shared_login_dirs().is_empty(), "{id}");
+    }
+    // Anthropic profiles, which Claude reads whatever `CLAUDE_CONFIG_DIR` is.
+    let expected = if cfg!(windows) {
+        "AppData/Roaming/Anthropic"
+    } else {
+        ".config/anthropic"
+    };
+    assert_eq!(profile("claude").shared_login_dirs(), [expected]);
+}
+
+#[test]
 fn only_claude_lists_its_default_model_under_another_name() {
     for id in ["claude", "codex", "opencode", "cursor", "pi", "antigravity"] {
         let expected = (id == "claude").then_some("default");
@@ -150,7 +165,13 @@ fn builtins_keep_key_routing_and_login_storage_variables_apart() {
              CLAUDE_SESSION_INGRESS_TOKEN_FILE CLAUDE_CODE_WEBSOCKET_AUTH_FILE_DESCRIPTOR \
              AZURE_CLIENT_CERTIFICATE_PATH AZURE_CLIENT_CERTIFICATE_PASSWORD \
              AZURE_PASSWORD AZURE_FEDERATED_TOKEN_FILE IDENTITY_HEADER MSI_SECRET \
-             CLOUDSDK_AUTH_ACCESS_TOKEN CLOUDSDK_AUTH_ACCESS_TOKEN_FILE",
+             CLOUDSDK_AUTH_ACCESS_TOKEN CLOUDSDK_AUTH_ACCESS_TOKEN_FILE \
+             CLOUDSDK_AUTH_CREDENTIAL_FILE_OVERRIDE CLOUDSDK_AUTH_AUTHORIZATION_TOKEN_FILE \
+             GOOGLE_OAUTH_ACCESS_TOKEN GOOGLE_GHA_CREDS_PATH AWS_SECURITY_TOKEN \
+             CLAUDE_CODE_MARL_SORREL CLAUDE_CODE_MARL_SORREL_UNTIL CLAUDE_TRUSTED_DEVICE_TOKEN \
+             CLAUDE_BRIDGE_OAUTH_TOKEN CLAUDE_BG_SESSION_CREDENTIAL CLAUDE_BG_AUTH_SNAPSHOT_PATH \
+             CLAUDE_CODE_ARTIFACTS_API_TOKEN CLAUDE_CODE_MEMORY_API_TOKEN \
+             CLAUDE_CODE_MESSAGING_TOKEN CLAUDE_CODE_SLACK_TAG_TOKEN",
             "ANTHROPIC_BASE_URL ANTHROPIC_CUSTOM_HEADERS ANTHROPIC_SCOPE ANTHROPIC_PROFILE \
              ANTHROPIC_FEDERATION_RULE_ID ANTHROPIC_ORGANIZATION_ID ANTHROPIC_SERVICE_ACCOUNT_ID \
              ANTHROPIC_WORKSPACE_ID CLAUDE_CODE_USE_BEDROCK CLAUDE_CODE_USE_VERTEX \
@@ -176,7 +197,17 @@ fn builtins_keep_key_routing_and_login_storage_variables_apart() {
              AZURE_POD_IDENTITY_AUTHORITY_HOST IDENTITY_ENDPOINT MSI_ENDPOINT \
              IMDS_ENDPOINT GCE_METADATA_IP GCE_METADATA_ROOT \
              GOOGLE_API_CERTIFICATE_CONFIG CLOUDSDK_CONFIG CLOUDSDK_ACTIVE_CONFIG_NAME \
-             CLOUDSDK_CORE_ACCOUNT CLOUDSDK_CORE_PROJECT",
+             CLOUDSDK_CORE_ACCOUNT CLOUDSDK_CORE_PROJECT AZD_CONFIG_DIR \
+             AWS_EC2_METADATA_SERVICE_ENDPOINT_MODE AWS_CREDENTIAL_SCOPE \
+             AWS_CREDENTIAL_EXPIRATION METADATA_SERVER_DETECTION \
+             GOOGLE_EXTERNAL_ACCOUNT_ALLOW_EXECUTABLES IDENTITY_SERVER_THUMBPRINT \
+             _CLAUDE_CODE_ASSUME_FIRST_PARTY_BASE_URL CLAUDE_CODE_MEMORY_API_BASE_URL \
+             CLAUDE_CODE_ARTIFACTS_API_BASE_URL CLAUDE_CODE_ARTIFACT_ASSET_BASE_URL \
+             CLAUDE_CODE_ARTIFACT_LIVE_BASE_URL CLAUDE_CODE_ARTIFACT_SYNC_BASE_URL \
+             CLAUDE_CODE_ARTIFACT_VIEWER_BASE_URL CLAUDE_BRIDGE_BASE_URL \
+             CLAUDE_BRIDGE_SESSION_INGRESS_URL CLAUDE_REMOTE_TOOLS_BRIDGE_URL \
+             CLAUDE_CODE_GB_BASE_URL CLAUDE_CODE_RUNNER_MODEL_SOCKET USE_LOCAL_OAUTH \
+             USE_STAGING_OAUTH LOCAL_BRIDGE",
             "CLAUDE_SECURESTORAGE_CONFIG_DIR ANTHROPIC_CONFIG_DIR XDG_CONFIG_HOME \
              CLAUDE_CODE_FEDERATION_CACHE_DIR CLAUDE_CODE_FORCE_WINDOWS_CREDMAN",
         ),
@@ -278,7 +309,7 @@ fn builtins_keep_key_routing_and_login_storage_variables_apart() {
         for name in all {
             let mut chars = name.bytes();
             let first = chars.next().unwrap_or(b'0');
-            assert!(first.is_ascii_uppercase(), "{id} {name}");
+            assert!(first.is_ascii_uppercase() || first == b'_', "{id} {name}");
             assert!(
                 chars.all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_'),
                 "{id} {name}"

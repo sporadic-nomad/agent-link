@@ -164,6 +164,9 @@ pub struct TerminalLaunch {
 struct AccountFolder {
     folder: PathBuf,
     peers: Vec<PathBuf>,
+    /// The profile's shared login folders, in the inherited home. `None` if there are some
+    /// but the home isn't known.
+    shared_logins: Option<Vec<PathBuf>>,
     platform: Platform,
 }
 impl AccountFolder {
@@ -183,9 +186,23 @@ impl AccountFolder {
         let folder = resolved
             .config_dir()
             .ok_or(MaterializeError::MissingFolder)?;
+        // Extra accounts never inherit the variables that move these, nor can they set
+        // `HOME`, so the inherited home is the one that the agent uses.
+        let shared = profile.shared_login_dirs();
+        let shared_logins = match &home {
+            _ if shared.is_empty() => Some(Vec::new()),
+            Some(home) => Some(
+                shared
+                    .iter()
+                    .map(|path| path.split('/').fold(home.clone(), |p, part| p.join(part)))
+                    .collect(),
+            ),
+            None => None,
+        };
         Ok(Some(Self {
             folder: accounts::without_end(Path::new(folder)),
             peers,
+            shared_logins,
             platform: resolved.platform,
         }))
     }
@@ -201,13 +218,35 @@ impl AccountFolder {
         match self.folder.symlink_metadata() {
             Ok(about) if about.is_symlink() => Some(FolderProblem::Link),
             Ok(about) if !about.is_dir() => Some(FolderProblem::NotFolder),
-            Ok(_) => accounts::is_shared(&self.folder, self.peers.iter().map(PathBuf::as_path))
-                .then_some(FolderProblem::Shared),
+            Ok(_) if accounts::is_shared(&self.folder, self.peers.iter().map(PathBuf::as_path)) => {
+                Some(FolderProblem::Shared)
+            }
+            Ok(_) => self.shared_login(),
             Err(error) => Some(match error.kind() {
                 ErrorKind::NotFound | ErrorKind::NotADirectory => FolderProblem::Missing,
                 _ => FolderProblem::Unavailable,
             }),
         }
+    }
+}
+
+impl AccountFolder {
+    /// Whether a shared login folder exists, as anything, even a broken link.
+    fn shared_login(&self) -> Option<FolderProblem> {
+        let Some(paths) = &self.shared_logins else {
+            return Some(FolderProblem::HomeUnknown);
+        };
+        let exists = |path: &PathBuf| match path.symlink_metadata() {
+            Ok(_) => Some(true),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Some(false),
+            // A folder on the way that isn't one, or can't be read.
+            Err(_) => None,
+        };
+        paths.iter().find_map(|path| match exists(path) {
+            Some(false) => None,
+            Some(true) => Some(FolderProblem::SharedLogin),
+            None => Some(FolderProblem::Unavailable),
+        })
     }
 }
 

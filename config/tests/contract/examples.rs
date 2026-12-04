@@ -782,6 +782,7 @@ fn accounts() -> Vec<AccountSnapshot> {
         folder(Some(FolderProblem::Missing)),
         folder(Some(FolderProblem::Link)),
         folder(Some(FolderProblem::Shared)),
+        folder(Some(FolderProblem::SharedLogin)),
         folder(None),
         account_row(account(), ObservedInstance::default()),
         account_row(account(), version(Some("2.0.0"), None)),

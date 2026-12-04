@@ -121,6 +121,21 @@ const API_KEY_ENV: &[&str] = with_aws_keys![
     "MSI_SECRET",
     "CLOUDSDK_AUTH_ACCESS_TOKEN",
     "CLOUDSDK_AUTH_ACCESS_TOKEN_FILE",
+    "CLOUDSDK_AUTH_CREDENTIAL_FILE_OVERRIDE",
+    "CLOUDSDK_AUTH_AUTHORIZATION_TOKEN_FILE",
+    "GOOGLE_OAUTH_ACCESS_TOKEN",
+    "GOOGLE_GHA_CREDS_PATH",
+    "AWS_SECURITY_TOKEN",
+    "CLAUDE_CODE_MARL_SORREL",
+    "CLAUDE_CODE_MARL_SORREL_UNTIL",
+    "CLAUDE_TRUSTED_DEVICE_TOKEN",
+    "CLAUDE_BRIDGE_OAUTH_TOKEN",
+    "CLAUDE_BG_SESSION_CREDENTIAL",
+    "CLAUDE_BG_AUTH_SNAPSHOT_PATH",
+    "CLAUDE_CODE_ARTIFACTS_API_TOKEN",
+    "CLAUDE_CODE_MEMORY_API_TOKEN",
+    "CLAUDE_CODE_MESSAGING_TOKEN",
+    "CLAUDE_CODE_SLACK_TAG_TOKEN",
 ];
 
 const ROUTING_ENV: &[&str] = with_aws_routing![
@@ -192,9 +207,31 @@ const ROUTING_ENV: &[&str] = with_aws_routing![
     "CLOUDSDK_CORE_ACCOUNT",
     "CLOUDSDK_CORE_PROJECT",
     "ANTHROPIC_SCOPE",
+    "AZD_CONFIG_DIR",
+    "AWS_EC2_METADATA_SERVICE_ENDPOINT_MODE",
+    "AWS_CREDENTIAL_SCOPE",
+    "AWS_CREDENTIAL_EXPIRATION",
+    "METADATA_SERVER_DETECTION",
+    "GOOGLE_EXTERNAL_ACCOUNT_ALLOW_EXECUTABLES",
+    "IDENTITY_SERVER_THUMBPRINT",
+    "_CLAUDE_CODE_ASSUME_FIRST_PARTY_BASE_URL",
+    "CLAUDE_CODE_MEMORY_API_BASE_URL",
+    "CLAUDE_CODE_ARTIFACTS_API_BASE_URL",
+    "CLAUDE_CODE_ARTIFACT_ASSET_BASE_URL",
+    "CLAUDE_CODE_ARTIFACT_LIVE_BASE_URL",
+    "CLAUDE_CODE_ARTIFACT_SYNC_BASE_URL",
+    "CLAUDE_CODE_ARTIFACT_VIEWER_BASE_URL",
+    "CLAUDE_BRIDGE_BASE_URL",
+    "CLAUDE_BRIDGE_SESSION_INGRESS_URL",
+    "CLAUDE_REMOTE_TOOLS_BRIDGE_URL",
+    "CLAUDE_CODE_GB_BASE_URL",
+    "CLAUDE_CODE_RUNNER_MODEL_SOCKET",
+    "USE_LOCAL_OAUTH",
+    "USE_STAGING_OAUTH",
+    "LOCAL_BRIDGE",
 ];
 
-/// Claude can also sign in with Anthropic profiles. 2.1.332 looks for them in
+/// Claude can also sign in with Anthropic profiles. 2.1.336 looks for them in
 /// `ANTHROPIC_CONFIG_DIR`, then `$XDG_CONFIG_HOME/anthropic`, then `~/.config/anthropic`.
 /// **Every `CLAUDE_CONFIG_DIR` shares that last folder.**
 const LOGIN_STORAGE_ENV: &[&str] = &[
@@ -865,6 +902,18 @@ impl AgentProfile for ClaudeProfile {
 
     fn default_config_dir(&self) -> Option<&'static str> {
         Some(DEFAULT_CONFIG_DIR)
+    }
+
+    /// Anthropic profiles. Every `CLAUDE_CONFIG_DIR` reads this folder, and a profile can
+    /// sign Claude in instead of its own login. `ANTHROPIC_CONFIG_DIR` and
+    /// `XDG_CONFIG_HOME` move it, but extra accounts never inherit them. On Windows, it's
+    /// `%APPDATA%\Anthropic`, which is only this path if `APPDATA` has its default value.
+    fn shared_login_dirs(&self) -> &'static [&'static str] {
+        if cfg!(windows) {
+            &["AppData/Roaming/Anthropic"]
+        } else {
+            &[".config/anthropic"]
+        }
     }
 
     fn api_key_env(&self) -> &'static [&'static str] {

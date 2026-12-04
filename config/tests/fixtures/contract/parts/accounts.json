@@ -36,6 +36,11 @@
   },
   {
     "status": "blocked",
+    "reason": "shared_login",
+    "message": "a login that every account of this agent would share exists"
+  },
+  {
+    "status": "blocked",
     "reason": "folder_unavailable",
     "message": "this account's folder can't be used"
   },

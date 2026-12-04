@@ -764,6 +764,10 @@ fn folder_block(problem: Option<FolderProblem>) -> AccountSnapshot {
             Reason::FolderShared,
             "another instance of this agent uses this account's folder",
         ),
+        Some(FolderProblem::SharedLogin) => (
+            Reason::SharedLogin,
+            "a login that every account of this agent would share exists",
+        ),
         // It isn't a folder or can't be read, or the reason isn't known. The others are
         // about choosing or creating a folder.
         None

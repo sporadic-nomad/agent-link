@@ -6,13 +6,17 @@ use agent_link_config::*;
 use common::TestProfile;
 
 #[cfg(unix)]
+#[path = "materialize/shared_login.rs"]
+mod shared_login;
+
+#[cfg(unix)]
 mod launches {
     use super::*;
     use agent_link::env::EnvPolicy;
     use agent_link::{PtySize, SpawnMode};
     use common::{repository::MemoryRepository, secret_store::MemorySecrets};
     use std::{collections::BTreeMap, fs, os::unix::fs::PermissionsExt, path::Path, sync::Arc};
-    const SIZE: PtySize = PtySize { rows: 24, cols: 80 };
+    pub(crate) const SIZE: PtySize = PtySize { rows: 24, cols: 80 };
     const EVIDENCE: &[agent_link::agent::SeparationEvidence] =
         &[agent_link::agent::SeparationEvidence::passed(
             "2.0.0",
@@ -20,23 +24,23 @@ mod launches {
             "cpu",
             "2026-01-01",
         )];
-    const EXTRA: &str = "robot_0123456789abcdef";
+    pub(crate) const EXTRA: &str = "robot_0123456789abcdef";
 
     fn executable(file: &Path, script: &str) {
         fs::write(file, script).unwrap();
         fs::set_permissions(file, fs::Permissions::from_mode(0o700)).unwrap();
     }
 
-    struct Fixture {
-        root: tempfile::TempDir,
-        store: SettingsStore,
+    pub(crate) struct Fixture {
+        pub(crate) root: tempfile::TempDir,
+        pub(crate) store: SettingsStore,
         settings: AgentSettings,
         secrets: Arc<MemorySecrets>,
-        context: LaunchContext,
+        pub(crate) context: LaunchContext,
     }
 
     impl Fixture {
-        fn new() -> Self {
+        pub(crate) fn new() -> Self {
             let root = tempfile::tempdir().unwrap();
             let cwd = root.path();
             let mut drivers = DriverRegistry::builtin_on(Platform::new("fixture", "cpu"));
@@ -52,6 +56,7 @@ mod launches {
                 login_storage: &["LOGIN_STORE", "CLAUDE_SECURESTORAGE_CONFIG_DIR"],
                 config_dir: Some("ROBOT_HOME"),
                 default_config_dir: Some(".robot"),
+                shared_logins: &[".shared/login", ".second-login"],
                 sign_in: Some(agent_link::agent::SignInCommand::Fixed(&["login"])),
                 evidence: EVIDENCE,
                 ..TestProfile::full("robot")
@@ -130,7 +135,12 @@ exec /bin/sh -c "$4"
                 .unwrap()
         }
         /// As after a status check of the fixture's program that read `version`.
-        fn resolve(&self, id: &str, transport: Transport, version: &str) -> ResolvedLaunch {
+        pub(crate) fn resolve(
+            &self,
+            id: &str,
+            transport: Transport,
+            version: &str,
+        ) -> ResolvedLaunch {
             let program = ProgramIdentity::of(&self.root.path().join("fixture-agent"));
             self.resolve_checked(id, transport, version, program)
         }
@@ -270,7 +280,7 @@ exec /bin/sh -c "$4"
         }
     }
 
-    struct Capture {
+    pub(crate) struct Capture {
         args: Vec<String>,
         env: BTreeMap<String, String>,
     }
@@ -280,7 +290,7 @@ exec /bin/sh -c "$4"
         }
     }
     impl Fixture {
-        fn capture(&self) -> Vec<Capture> {
+        pub(crate) fn capture(&self) -> Vec<Capture> {
             let path = self.root.path().join("capture");
             if !path.exists() {
                 return vec![];
@@ -885,7 +895,7 @@ exec /bin/sh -c "$4"
         }
     }
 
-    fn assert_folder_blocked(f: &Fixture, r: &ResolvedLaunch) {
+    pub(crate) fn assert_folder_blocked(f: &Fixture, r: &ResolvedLaunch) {
         for action in [
             LaunchAction::Version,
             LaunchAction::Status,

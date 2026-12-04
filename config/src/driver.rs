@@ -434,13 +434,31 @@ impl DriverRegistry {
     /// The built-in drivers, with account support for `platform`. Tests can use this to get
     /// the same result everywhere.
     pub fn builtin_on(platform: Platform) -> Self {
+        Self::builtin_wrapped(platform, |profile| profile)
+    }
+
+    /// The built-in drivers, with each profile passed through `wrap` first. The driver keeps
+    /// the built-in version line and fields for the wrapped profile's ID. Live validation
+    /// tests use this to give a profile facts it doesn't have yet, such as separation
+    /// evidence. `wrap` must keep each profile's ID.
+    pub fn builtin_wrapped(
+        platform: Platform,
+        mut wrap: impl FnMut(Arc<dyn AgentProfile>) -> Arc<dyn AgentProfile>,
+    ) -> Self {
         let mut registry = Self {
             platform,
             drivers: Vec::new(),
         };
         for profile in profiles::builtin() {
+            let id = profile.id().to_owned();
+            let wrapped = wrap(profile);
+            assert_eq!(
+                wrapped.id(),
+                id,
+                "a wrapped built-in profile changed its ID"
+            );
             registry
-                .register(Driver::builtin(profile))
+                .register(Driver::builtin(wrapped))
                 .expect("the tests register every built-in driver");
         }
         registry

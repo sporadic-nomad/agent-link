@@ -392,6 +392,9 @@ pub enum AccountBlockReason {
     FolderLink,
     /// Another instance of this agent uses the same folder.
     FolderShared,
+    /// A login folder that every account of this agent reads exists, such as Claude's
+    /// Anthropic profiles, so accounts could share a login.
+    SharedLogin,
     /// Its folder can't be used for another reason, or the reason isn't known.
     FolderUnavailable,
 }

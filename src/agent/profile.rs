@@ -974,6 +974,15 @@ pub trait AgentProfile: Send + Sync {
         None
     }
 
+    /// Paths in the home folder, with `/` between their parts, that the CLI reads whatever
+    /// its config folder is, and that can sign it in. Default: none.
+    ///
+    /// **A host that offers other config folders must not run them while one exists,**
+    /// because each of them could use the same login. Removing variables doesn't help.
+    fn shared_login_dirs(&self) -> &'static [&'static str] {
+        &[]
+    }
+
     /// Inherited variables that override a managed session or terminal's launch policy.
     /// Hosts should remove these before and after shell startup, then apply the profile's launch.
     fn managed_launch_env(&self) -> &'static [&'static str] {

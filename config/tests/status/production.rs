@@ -37,6 +37,7 @@ impl Programs {
             routing: &["FIXTURE_PROVIDER"],
             config_dir: Some("ROBOT_HOME"),
             default_config_dir: Some(".robot"),
+            shared_logins: &[".shared-login"],
             ..TestProfile::full("robot")
         };
         drivers
@@ -442,6 +443,14 @@ fn a_blocked_account_keeps_the_reason_its_folder_failed() {
     fs::remove_file(&folder).unwrap();
     fs::rename(path.join("elsewhere"), &folder).unwrap();
     assert_eq!(problem(&p), None);
+
+    // A login that every account would share, whatever its folder.
+    let calls = p.calls().len();
+    fs::create_dir(path.join(".shared-login")).unwrap();
+    assert_eq!(problem(&p), Some(FolderProblem::SharedLogin));
+    assert_eq!(p.calls().len(), calls);
+    let main = p.refresh(&id("robot"));
+    assert_eq!((main.launch_block, main.folder_problem), (None, None));
 }
 
 #[test]

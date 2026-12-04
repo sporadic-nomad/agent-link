@@ -337,6 +337,7 @@ fn a_blocked_account_says_why() {
         (Some(FolderProblem::Missing), "folder_missing"),
         (Some(FolderProblem::Link), "folder_link"),
         (Some(FolderProblem::Shared), "folder_shared"),
+        (Some(FolderProblem::SharedLogin), "shared_login"),
         (Some(FolderProblem::NotFolder), "folder_unavailable"),
         (None, "folder_unavailable"),
     ] {

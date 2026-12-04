@@ -232,6 +232,11 @@ pub enum FolderProblem {
     /// Another instance of the same driver uses it.
     #[error("another instance of this agent uses the same folder")]
     Shared,
+    /// A login folder that every config folder of this driver reads exists, such as
+    /// Claude's Anthropic profiles, so this account could use another account's login.
+    /// See [`AgentProfile::shared_login_dirs`](agent_link::agent::AgentProfile::shared_login_dirs).
+    #[error("a login that every account of this agent would share exists")]
+    SharedLogin,
     /// A new account's path, or its ID, is already used. Nothing there was changed.
     #[error("the new account's path is already used")]
     Exists,

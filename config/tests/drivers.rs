@@ -572,6 +572,61 @@ fn accounts_need_a_config_folder_and_a_pass_on_this_platform() {
 }
 
 #[test]
+fn a_wrapped_builtin_keeps_its_fields_and_place() {
+    const PASS: &[SeparationEvidence] = &[SeparationEvidence::passed(
+        "1.0.0",
+        "macos",
+        "aarch64",
+        "2026-01-01",
+    )];
+    let platform = Platform::new("macos", "aarch64");
+    let mut seen = Vec::new();
+    let registry = DriverRegistry::builtin_wrapped(platform, |profile| {
+        seen.push(profile.id().to_owned());
+        if profile.id() != "claude" {
+            return profile;
+        }
+        // A stand-in that has evidence and a config folder, but nothing else of Claude's.
+        std::sync::Arc::new(TestProfile {
+            config_dir: Some("CLAUDE_CONFIG_DIR"),
+            evidence: PASS,
+            ..TestProfile::new("claude")
+        })
+    });
+    let plain = DriverRegistry::builtin_on(platform);
+    let ids = |r: &DriverRegistry| r.descriptors().map(|d| d.id.clone()).collect::<Vec<_>>();
+    assert_eq!(
+        seen,
+        ids(&plain),
+        "every built-in passes through once, in order"
+    );
+    assert_eq!(ids(&registry), ids(&plain));
+
+    let claude = registry.get("claude").unwrap();
+    assert!(claude.accounts, "the wrapped profile's evidence counts");
+    assert!(!plain.get("claude").unwrap().accounts);
+    // The built-in's fields. Parts of them depend on the profile, so compare their keys.
+    let keys = |d: &DriverDescriptor| d.fields.iter().map(|f| f.key.clone()).collect::<Vec<_>>();
+    assert_eq!(keys(claude), keys(plain.get("claude").unwrap()));
+    assert!(!claude.fields.is_empty());
+    for driver in plain.descriptors().filter(|d| d.id != "claude") {
+        assert_eq!(registry.get(&driver.id), Some(driver), "{}", driver.id);
+    }
+}
+
+#[test]
+#[should_panic(expected = "changed its ID")]
+fn a_wrapped_builtin_cannot_change_its_id() {
+    DriverRegistry::builtin_wrapped(Platform::current(), |profile| {
+        if profile.id() == "codex" {
+            std::sync::Arc::new(TestProfile::new("robot"))
+        } else {
+            profile
+        }
+    });
+}
+
+#[test]
 fn driver_ids_leave_room_for_the_account_suffix() {
     let longest = "a".repeat(47);
     let too_long = "a".repeat(48);

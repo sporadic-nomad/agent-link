@@ -168,6 +168,7 @@ variants!(block: AccountBlockReason {
     AccountBlockReason::FolderMissing => "folder_missing",
     AccountBlockReason::FolderLink => "folder_link",
     AccountBlockReason::FolderShared => "folder_shared",
+    AccountBlockReason::SharedLogin => "shared_login",
     AccountBlockReason::FolderUnavailable => "folder_unavailable",
 });
 

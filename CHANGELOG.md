@@ -8,6 +8,19 @@ format. Versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### Added
 
+- `agent-link-config::DriverRegistry::builtin_wrapped` builds the built-in drivers with each
+  profile passed through a function first. The driver keeps the built-in version line and
+  fields. Live validation tests use it to give a profile evidence it doesn't have yet. The
+  function must keep each profile's ID.
+
+- `AgentProfile::shared_login_dirs` names folders in the home folder that a CLI reads
+  whatever its config folder is, and that can sign it in. Its default is empty. Claude's
+  is its Anthropic profiles folder, `.config/anthropic` (`AppData/Roaming/Anthropic` on
+  Windows). In `agent-link-config`, an extra account is blocked while one exists, with
+  `FolderProblem::SharedLogin` and the snapshot reason `shared_login`, as for a shared
+  folder. Main accounts aren't affected.
+  [Profile facts](docs/permissions-and-probes.md#profile-facts)
+
 - `agent-link-config::StatusCoordinator::new_account_version` checks the version of a
   driver's default program for a new account in one of the coordinator's three check
   slots, so a host never runs more than three agent processes at once. It goes before
@@ -408,6 +421,14 @@ format. Versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   subagent's updates and requests, which have the main session's ID and an
   `_meta["opencode/child-session"]` mark.
   [ACP sessions for OpenCode](docs/rpc-and-native-adapters.md#opencode)
+
+### Changed
+
+- Claude's variable lists now include the names in 2.1.336 that hold a credential or
+  choose a route, such as `CLAUDE_CODE_MARL_SORREL`, `AZD_CONFIG_DIR`,
+  `AWS_SECURITY_TOKEN` and the bridge and artifact tokens and URLs. Extra accounts and
+  model lookups remove them.
+  [Profile facts](docs/permissions-and-probes.md#profile-facts)
 
 ### Fixed
 

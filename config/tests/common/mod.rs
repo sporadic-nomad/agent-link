@@ -48,6 +48,8 @@ pub struct TestProfile {
     pub compatibility: &'static [Evidence],
     pub config_dir: Option<&'static str>,
     pub default_config_dir: Option<&'static str>,
+    /// Folders in the home folder that can sign in every config folder.
+    pub shared_logins: &'static [&'static str],
     pub keys: &'static [&'static str],
     pub routing: &'static [&'static str],
     pub login_storage: &'static [&'static str],
@@ -195,6 +197,10 @@ impl AgentProfile for TestProfile {
 
     fn default_config_dir(&self) -> Option<&'static str> {
         self.default_config_dir
+    }
+
+    fn shared_login_dirs(&self) -> &'static [&'static str] {
+        self.shared_logins
     }
 
     fn api_key_env(&self) -> &'static [&'static str] {
