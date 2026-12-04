@@ -287,6 +287,25 @@ mod unix {
     /// The start of each program's variable, before `_` and its number.
     pub(super) const PROGRAM_VAR: &str = "AGENT_LINK_LOOKUP_PROGRAM";
 
+    #[cfg(target_os = "linux")]
+    macro_rules! confirm_exported_path {
+        () => {
+            concat!(
+                r#"case $(unset PATH; PATH=$marker$marker; export -p) in *"$marker$marker"*) "#,
+                r#"for grep in /usr/bin/grep /bin/grep; do if test -x "$grep"; then "#,
+                r#"if "$grep" -zq '^PATH=' "/proc/$$/environ" >/dev/null 2>&1; then exported=x; fi; "#,
+                r#"break; fi; done;; *) exported=x;; esac; "#,
+            )
+        };
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    macro_rules! confirm_exported_path {
+        () => {
+            "exported=x; "
+        };
+    }
+
     /// Arguments: the marker, then the name of each program's variable. `PATH` values stay
     /// out of them, because other processes can see arguments.
     ///
@@ -323,10 +342,8 @@ mod unix {
         "final=${PATH-}; ",
         "case ${AGENT_LINK_LOOKUP_BASE+x} in x) final=$AGENT_LINK_LOOKUP_BASE;; ",
         r#"*) exported=; case $(PATH=$marker$marker; export -p) in *"$marker$marker"*) "#,
-        r#"case $(unset PATH; PATH=$marker$marker; export -p) in *"$marker$marker"*) "#,
-        r#"for grep in /usr/bin/grep /bin/grep; do if test -x "$grep"; then "#,
-        r#"if "$grep" -zq '^PATH=' "/proc/$$/environ" >/dev/null 2>&1; then exported=x; fi; "#,
-        r#"break; fi; done;; *) exported=x;; esac;; esac; "#,
+        confirm_exported_path!(),
+        ";; esac; ",
         r#"case $exported in "") printf "\000%s\000no PATH\000%s\000" "$marker" "$marker"; exit 0;; esac;; esac; "#,
         "case ${AGENT_LINK_LOOKUP_PREFIX+x} in ",
         "x) final=$AGENT_LINK_LOOKUP_PREFIX${final:+:$final};; esac; ",
