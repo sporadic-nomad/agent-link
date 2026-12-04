@@ -205,29 +205,48 @@ fn timed_out_success_and_failure_remain_owned_until_the_call_returns() {
         }
     }
 }
-/// A save's secret writes share one limit. Each write here fits in it alone, but the second
-/// one runs out, so nothing is saved, and the third one is never reserved or written.
+/// A save's secret writes share one limit. The second runs out, so nothing is saved
+/// and the third is never reserved or written.
 #[test]
 fn a_saves_secret_writes_share_one_wait_limit() {
-    struct SlowPuts {
+    struct SharedWait(AtomicUsize);
+    impl SecretClock for SharedWait {
+        fn now(&self) -> SystemTime {
+            SystemTime::UNIX_EPOCH
+        }
+        fn wait_limit(&self) -> Duration {
+            // The save gets one deadline. No individual put's wait limit can cause
+            // the failure, even if a future save stops sharing its deadline.
+            if self.0.fetch_add(1, Ordering::SeqCst) == 0 {
+                Duration::from_secs(3)
+            } else {
+                Duration::from_secs(30)
+            }
+        }
+    }
+
+    struct PauseSecondPut {
         inner: Arc<dyn SecretStore>,
-        delay: Duration,
+        after_second: Mutex<Option<Hook>>,
         puts: AtomicUsize,
     }
-    impl SecretStore for SlowPuts {
+    impl SecretStore for PauseSecondPut {
         fn get(&self, id: &SecretId) -> Result<SecretValue, SecretError> {
             self.inner.get(id)
         }
         fn put(&self, id: &SecretId, v: &SecretValue) -> Result<(), SecretError> {
-            self.puts.fetch_add(1, Ordering::SeqCst);
-            // The store's own time, not synchronization: a sleep never ends early.
-            std::thread::sleep(self.delay);
-            self.inner.put(id, v)
+            let previous = self.puts.fetch_add(1, Ordering::SeqCst);
+            self.inner.put(id, v)?;
+            if previous == 1 {
+                Controlled::fire(&self.after_second)?;
+            }
+            Ok(())
         }
         fn delete(&self, id: &SecretId) -> Result<SecretDeletion, SecretError> {
             self.inner.delete(id)
         }
     }
+
     let executable = if cfg!(windows) {
         r"C:\tools\server.exe"
     } else {
@@ -244,30 +263,53 @@ fn a_saves_secret_writes_share_one_wait_limit() {
     for file in [false, true] {
         let mut app = App::new(file);
         let row = app.repo.row();
-        let limit = Duration::from_millis(400);
-        let slow = Arc::new(SlowPuts {
+        let backend = Arc::new(PauseSecondPut {
             inner: app.backend.clone(),
-            delay: limit * 5 / 8,
+            after_second: Mutex::default(),
             puts: 0.into(),
         });
-        let clock = Arc::new(ShortWait((limit.as_millis() as usize).into()));
         app.store = app
             .store
             .clone()
-            .with_secret_store(slow.clone(), clock.clone());
-        assert_eq!(
-            app.change(server.clone()).unwrap_err(),
-            MutationError::SecretStoreUnavailable
-        );
-        assert_eq!(app.repo.row(), row);
-        clock.0.store(30_000, Ordering::SeqCst);
-        // The late second write still finishes, and then both are removed.
+            .with_secret_store(backend.clone(), Arc::new(SharedWait(0.into())));
+        let pending = std::thread::scope(|scope| {
+            let (entered, release) = pause(&backend.after_second, Ok(()));
+            let (resolved, result) = mpsc::channel();
+            let app = &app;
+            let request = server.clone();
+            scope.spawn(move || {
+                let _ = resolved.send(app.change(request));
+            });
+            entered
+                .recv_timeout(Duration::from_secs(3))
+                .expect("second put did not reach the backend");
+            let result = result.recv_timeout(Duration::from_secs(6));
+            let pending = app.repo.journal_rows();
+            release.send(()).unwrap();
+            assert_eq!(
+                result
+                    .expect("save did not honor its shared deadline")
+                    .unwrap_err(),
+                MutationError::SecretStoreUnavailable
+            );
+            assert_eq!(pending.len(), 2);
+            assert_eq!(app.repo.row(), row);
+            pending
+        });
+
+        // Both writes are removed once the second put releases its guard.
         app.drain();
-        assert_eq!(slow.puts.load(Ordering::SeqCst), 2);
+        assert_eq!(backend.puts.load(Ordering::SeqCst), 2);
         assert!(app.repo.journal_rows().is_empty());
+        for reference in pending {
+            assert_eq!(
+                app.backend.get(&reference.id).unwrap_err(),
+                SecretError::Missing
+            );
+        }
         // With room for all three, the same change is saved.
         app.change(server.clone()).unwrap();
-        assert_eq!(slow.puts.load(Ordering::SeqCst), 5);
+        assert_eq!(backend.puts.load(Ordering::SeqCst), 5);
         assert_eq!(app.repo.row().unwrap().0, row.as_ref().unwrap().0 + 1);
     }
 }
