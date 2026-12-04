@@ -493,6 +493,11 @@ explicit `.into()` becomes ambiguous.
 
 ### Fixed
 
+- A direct Windows PTY supplies its live launch root to the controller's heuristic
+  foreground check. With explicit `ForegroundPolicy::AcceptHeuristic`, the controller
+  can observe and answer questions on that terminal.
+  [PTY questions](docs/agents-and-delivery.md#best-effort-ambient-questions)
+
 - A refused or timed-out loopback connection to an OpenCode TUI server now reports
   `NotListening`. Startup retries continue on the next wake, including on Windows
   where connecting to an unused port can time out.

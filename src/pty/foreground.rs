@@ -10,8 +10,8 @@
 //! opened with `code .`) is not below the shell and does not count, job member or not.
 //!
 //! A query also names the program in front ([`ProgramId`]) when it is not the shell: unix
-//! its process group; Windows the shell's one direct child in the tree (none when the shell
-//! runs several).
+//! its process group; Windows the direct launch's live root or the shell's one direct
+//! child in the tree (none when the shell runs several).
 
 #[cfg(windows)]
 use super::SessionId;
@@ -132,10 +132,30 @@ pub(crate) fn tree_program(entries: &[ProcEntry], shell_pid: u32, procs: &[u32])
     children.next().is_none().then_some(child)
 }
 
+/// A heuristic foreground classification and the program it can identify. A direct
+/// session names its launch root only while that process is present in the tree.
+#[cfg(any(windows, test))]
+fn classify_tree_program(
+    kind: ChildKind,
+    child_pid: u32,
+    procs: &[u32],
+    entries: &[ProcEntry],
+) -> (Foreground, Option<ProgramId>) {
+    let answer = classify_tree(kind, child_pid, procs);
+    let program = match (kind, answer.owner) {
+        (ChildKind::Direct, ForegroundOwner::Agent) if procs.contains(&child_pid) => {
+            Some(child_pid)
+        }
+        (ChildKind::Shell, ForegroundOwner::Agent) => tree_program(entries, child_pid, procs),
+        _ => None,
+    };
+    (answer, program.map(ProgramId))
+}
+
 /// The foreground of session `id` while it is still `open` — [`classify_tree`] over
-/// [`tree_procs`] of a fresh snapshot, with `job`'s members when its query works — and, for
-/// a shell running a program, that program ([`tree_program`]). A failed snapshot, a closed
-/// session or an unknown pid ⇒ `Unknown`.
+/// [`tree_procs`] of a fresh snapshot, with `job`'s members when its query works — and the
+/// program it can identify. A failed snapshot, a closed session or an unknown pid ⇒
+/// `Unknown`.
 #[cfg(windows)]
 pub(crate) fn query(
     id: SessionId,
@@ -158,21 +178,16 @@ pub(crate) fn query(
             None
         }
     });
-    // No member but the child (the shell at its prompt): the answer needs no snapshot.
+    // With only the launch root in the Job Object, no snapshot is needed.
     if let Some(members) = &members {
         if members.iter().all(|&m| m == pid) {
-            return (classify_tree(kind, pid, members), None);
+            return classify_tree_program(kind, pid, members, &[]);
         }
     }
     match job::snapshot() {
         Ok(entries) => {
             let procs = tree_procs(&entries, pid, members.as_deref());
-            let answer = classify_tree(kind, pid, &procs);
-            let program = (kind == ChildKind::Shell && answer.owner == ForegroundOwner::Agent)
-                .then(|| tree_program(&entries, pid, &procs))
-                .flatten()
-                .map(ProgramId);
-            (answer, program)
+            classify_tree_program(kind, pid, &procs, &entries)
         }
         Err(e) => {
             log::debug!("[agent-link:{id}] process snapshot failed: {e}");
@@ -291,6 +306,21 @@ mod tests {
             tree_owner(ChildKind::Direct, &[4242, 4300]),
             ForegroundOwner::Agent
         );
+    }
+
+    #[test]
+    fn the_live_root_names_the_direct_windows_program() {
+        let root = 4242;
+        let descendant = 4300;
+        let named = |procs: &[u32]| {
+            let (answer, program) = classify_tree_program(ChildKind::Direct, root, procs, &[]);
+            assert_eq!(answer.confidence, Confidence::Heuristic);
+            program
+        };
+        assert_eq!(named(&[root]), Some(ProgramId(root)));
+        assert_eq!(named(&[root, descendant]), Some(ProgramId(root)));
+        assert_eq!(named(&[descendant]), None);
+        assert_eq!(named(&[]), None);
     }
 
     #[test]
