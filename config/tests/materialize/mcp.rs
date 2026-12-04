@@ -230,6 +230,10 @@ fn a_codex_model_lookup_starts_without_the_servers() {
         let call = &calls[0];
         let args = call.args().join(" ");
         assert!(!args.contains("mcp_servers"), "{args}");
+        // No secret under any other argument either.
+        for arg in call.args() {
+            assert!(!arg.contains(PRIVATE) && !arg.contains("header-value"));
+        }
         for (name, value) in call.env() {
             assert!(
                 !name.starts_with(agent_link::tools::RESERVED_ENV_PREFIX),
