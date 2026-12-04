@@ -22,7 +22,8 @@ format. Versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   account's processes get that home as a set value, so login shell startup files can't move
   it. A home that isn't absolute blocks the account with `FolderProblem::HomeUnknown`.
   Creating an extra account is refused too, with `MutationError::AccountFolder`, so none is
-  saved that would be blocked at once. A path whose parent is a file can't hold a login, so
+  saved that would be blocked at once. So is one whose folder would be in a shared login
+  folder, even through a link. A path whose parent is a file can't hold a login, so
   it doesn't block. A driver's `new_accounts` doesn't show this yet. A moved `%APPDATA%` on
   Windows isn't handled yet.
   [Profile facts](docs/permissions-and-probes.md#profile-facts)

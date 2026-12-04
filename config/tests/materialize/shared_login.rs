@@ -53,8 +53,31 @@ fn a_shared_login_folder_made_after_preparation_stops_the_next_command() {
     assert!(f.capture().is_empty());
 }
 
+/// Set in the child that [`a_startup_file_cannot_move_the_home_where_the_shared_login_was_checked`]
+/// starts.
+const CHILD: &str = "SHARED_LOGIN_TEST_CHILD";
+
 #[test]
 fn a_startup_file_cannot_move_the_home_where_the_shared_login_was_checked() {
+    // HOME must be inherited, and the fake agent saves its whole environment. So this runs
+    // again in a child with only a temporary HOME and a marker, and none of the test
+    // runner's values, such as tokens, can be saved.
+    if std::env::var_os(CHILD).is_none() {
+        let home = tempfile::tempdir().unwrap();
+        let name =
+            "shared_login::a_startup_file_cannot_move_the_home_where_the_shared_login_was_checked";
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([name, "--exact", "--test-threads=1"])
+            .env_clear()
+            .env("HOME", home.path())
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        let shown = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "{shown}");
+        assert!(shown.contains("1 passed"), "{shown}");
+        return;
+    }
     let f = Fixture::new();
     let root = f.root.path();
     // As in the app: HOME is inherited, not set, and a startup file moves it.
@@ -72,14 +95,6 @@ fn a_startup_file_cannot_move_the_home_where_the_shared_login_was_checked() {
     let mut context = LaunchContext::new(root);
     context.shell = Some(shell.to_str().unwrap().into());
     context.env.set("CAPTURE", root.join("capture"));
-    // The fake agent saves its whole environment. Only HOME, PATH and what the shell keeps
-    // itself are inherited, so none of the test runner's other values, such as tokens, are
-    // saved.
-    const KEPT: [&str; 6] = ["HOME", "PATH", "PWD", "OLDPWD", "SHLVL", "_"];
-    context.env.remove = std::env::vars_os()
-        .map(|(name, _)| name)
-        .filter(|name| !KEPT.iter().any(|kept| name == kept))
-        .collect();
     let home = std::env::var("HOME").unwrap();
     for id in [EXTRA, "robot"] {
         let resolved = f.resolve(id, Transport::Terminal, "2.0.0");
@@ -92,15 +107,6 @@ fn a_startup_file_cannot_move_the_home_where_the_shared_login_was_checked() {
         probe.run().unwrap();
     }
     let calls = f.capture();
-    for (name, _) in std::env::vars_os() {
-        let name = name.to_string_lossy();
-        if !KEPT.contains(&name.as_ref()) {
-            assert!(
-                calls.iter().all(|call| call.var(&name) == "unset"),
-                "{name}"
-            );
-        }
-    }
     // The extra account keeps the home that was checked. The main account isn't pinned.
     assert_eq!(calls[0].var("HOME"), home);
     assert_eq!(calls[1].var("HOME"), "/moved-home");

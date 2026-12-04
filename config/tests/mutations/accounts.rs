@@ -433,6 +433,32 @@ fn a_shared_login_creates_nothing() {
     );
 }
 
+#[cfg(unix)]
+#[test]
+fn an_accounts_folder_inside_a_shared_login_creates_nothing() {
+    let engine = Engine::without_accounts();
+    let home = engine.folder.join("home");
+    std::fs::create_dir(home.join(".shared")).unwrap();
+    let alias = engine.folder.join("alias");
+    std::os::unix::fs::symlink(home.join(".shared"), &alias).unwrap();
+    // Directly, and through a link to a folder on the way.
+    for accounts in [
+        home.join(".shared/login/accounts"),
+        alias.join("login/accounts"),
+    ] {
+        let host = host(&accounts, drivers());
+        let mut other = Engine::at(&engine.folder);
+        other.store = test_store(host, other.repository.clone());
+        other.store.load().unwrap();
+        let error = other.refuse(create("Second"));
+        assert_eq!(
+            error,
+            MutationError::AccountFolder(FolderProblem::SharedLogin)
+        );
+        assert!(home.join(".shared/login").symlink_metadata().is_err());
+    }
+}
+
 #[test]
 fn an_invalid_account_creates_nothing() {
     let engine = with_fixed_id(Engine::without_accounts());

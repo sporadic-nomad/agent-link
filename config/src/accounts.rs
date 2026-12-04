@@ -353,6 +353,13 @@ pub(crate) fn shared_login(paths: Option<&[PathBuf]>) -> Result<(), FolderProble
     Ok(())
 }
 
+/// Whether `folder` is one of `paths` or inside one, also through links. Creating it would
+/// then create that shared login folder.
+pub(crate) fn inside_shared_login(folder: &Path, paths: &[PathBuf]) -> bool {
+    let folder = real_path(folder);
+    paths.iter().any(|path| folder.starts_with(real_path(path)))
+}
+
 /// Replaces a `~` at the start, alone or before a separator. Then `~name` isn't absolute,
 /// so it's refused later.
 pub(crate) fn expand(text: &str, home: &Path) -> Result<String, FolderProblem> {

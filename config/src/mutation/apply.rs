@@ -273,22 +273,28 @@ impl<'a> Change<'a> {
         if let AccountDecision::Blocked(block) = drivers.account_decision(driver, version) {
             return Err(MutationError::AccountBlocked(block));
         }
-        // Launches would refuse it at once, so nothing is saved.
-        if let Some(profile) = drivers.profile(driver) {
-            let home = self.context.home.as_deref();
-            let paths = accounts::shared_login_paths(profile.as_ref(), home);
-            accounts::shared_login(paths.as_deref()).map_err(MutationError::AccountFolder)?;
-        }
         let bits = (self.account_ids)().ok_or(MutationError::RandomUnavailable)?;
         let id = InstanceId::new(format!("{driver}_{bits:016x}"));
         let id = id.expect("registration leaves room for this");
         if self.settings.instances.contains_key(&id) {
             return Err(MutationError::AccountFolder(FolderProblem::Exists));
         }
+        let folder = own_folder(self.host, &id);
+        // Launches would refuse it at once, so nothing is saved. Nor is a folder that would
+        // create a shared login folder on its way.
+        if let Some(profile) = drivers.profile(driver) {
+            let home = self.context.home.as_deref();
+            let paths = accounts::shared_login_paths(profile.as_ref(), home);
+            accounts::shared_login(paths.as_deref()).map_err(MutationError::AccountFolder)?;
+            let paths = paths.unwrap_or_default();
+            if accounts::inside_shared_login(Path::new(&folder), &paths) {
+                return Err(MutationError::AccountFolder(FolderProblem::SharedLogin));
+            }
+        }
         let mut instance = AgentInstanceConfig::new(driver);
         instance.display_name = Some(trim(display_name));
         instance.accent_color = accent_color.map(trim);
-        instance.config_dir = Some(own_folder(self.host, &id));
+        instance.config_dir = Some(folder);
         self.settings.instances.insert(id.clone(), instance);
         self.created_instance = Some(id);
         Ok(())

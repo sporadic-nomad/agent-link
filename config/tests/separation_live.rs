@@ -3,26 +3,30 @@
 //! send one short prompt with the new account.
 //!
 //! Run one agent at a time **from your own terminal**, not from inside an agent session,
-//! whose variables would reach the agent:
+//! whose variables would reach the agent. `SEPARATION_AGENT` must name the agent, so a
+//! filter that matches both tests never starts the other one:
 //!
 //! ```text
-//! SEPARATION_DIR="$HOME/agent-link-separation" cargo test --locked -p agent-link-config \
-//!   --all-features --test separation_live -- --ignored --nocapture --test-threads=1 claude
+//! SEPARATION_AGENT=claude SEPARATION_DIR="$HOME/agent-link-separation" cargo test --locked \
+//!   -p agent-link-config --all-features --test separation_live -- --ignored --nocapture \
+//!   --test-threads=1 --exact claude
 //! ```
 //!
 //! Each step uses the app's own path: a coordinator slot for the new account's version,
 //! the `CreateInstance` change for its folder, and `resolve` and `materialize` for every
 //! process, with a login shell, the inherited environment and an 8-second check limit.
+//! There are exactly four sign-in checks: each account before and after the sign-in.
 //!
 //! **Privacy:** only fixed `RESULT` lines are printed. Status output, account details and
-//! their hashes are never printed or saved. For Claude, `auth status --json` gives `email`
-//! and `orgId`, which are compared in memory; only `same` or `different` leaves that check.
-//! The account folder stays, still signed in, and its path is printed for the developer.
+//! their hashes are never printed or saved. For Claude, each sign-in check's own output
+//! gives the verdict and, in memory, `email` and `orgId`; only `same` or `different` leaves
+//! that comparison. The account folder stays, and its path is printed for the developer.
 #![cfg(unix)]
 
 mod common;
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
@@ -37,6 +41,7 @@ use agent_link::agent::{
 use agent_link::claude::{self, ClaudeSession};
 use agent_link::codex::{self, CodexAppServer, CodexEvents, CodexOptions};
 use agent_link::portable::{CompletionStatus, EventKind};
+use agent_link::probe::classify_login;
 use agent_link::rpc::{RpcChild, RpcEvent, RpcSpawn, RpcUtf8Mode};
 use agent_link::{PtySize, SpawnMode, SpawnSpec};
 use agent_link_config::{
@@ -54,9 +59,8 @@ const PROMPT: &str = "Reply with the single word OK.";
 const SLOT_WAIT: Duration = Duration::from_secs(40);
 /// The app caps each lookup and status command at 8 seconds.
 const CHECK_LIMIT: Duration = Duration::from_secs(8);
-/// For `auth status --json`.
-const IDENTITY_LIMIT: Duration = Duration::from_secs(30);
-const IDENTITY_BYTES: usize = 64 * 1024;
+/// The most of Claude's sign-in check output that is read.
+const STATUS_BYTES: usize = 64 * 1024;
 /// Starting a session, and its one turn.
 const START: Duration = Duration::from_secs(90);
 const TURN: Duration = Duration::from_secs(180);
@@ -94,9 +98,68 @@ enum Kept {
     SignInStarted(PathBuf),
 }
 
+/// What differs between the developer's run and the fake-agent test.
+struct Setup {
+    /// `SEPARATION_DIR`. Each agent's run claims its own folder in it.
+    root: PathBuf,
+    /// The login shell that finds the agent.
+    shell: String,
+    /// Values that every process gets, such as a test's own `HOME`.
+    env: Vec<(&'static str, OsString)>,
+    secrets: SecretBackendConfig,
+    sign_in: Box<SignIn>,
+    prompt: Box<Prompt>,
+}
+
+/// Runs the app's sign-in command for an agent.
+type SignIn = dyn FnMut(&str, &SpawnSpec) -> Step<()>;
+/// Sends the prompt with the extra account's session, in the test's folder.
+type Prompt = dyn FnMut(&str, RpcSpawn, &Path) -> Step<()>;
+
+impl Setup {
+    /// The installed agent, the developer's terminal and a real prompt.
+    fn live() -> Step<Self> {
+        let root = std::env::var_os("SEPARATION_DIR").ok_or("SEPARATION_DIR")?;
+        Ok(Self {
+            root: root.into(),
+            shell: agent_link::shell::login_shell(),
+            env: Vec::new(),
+            secrets: SecretBackendConfig::OsKeychain {
+                service: "agent-link-separation-test".into(),
+            },
+            sign_in: Box::new(|agent, spec| {
+                let mut terminal = Terminal::open()?;
+                // On the terminal itself, which the developer sees even if the output is
+                // redirected.
+                terminal.say(&format!(
+                    "\nSign in to {agent} now with a DIFFERENT account from your main one. \
+                     The app's sign-in command starts here.\n\n"
+                ))?;
+                sign_in(spec, terminal)
+            }),
+            prompt: Box::new(|agent, spawn, cwd| match agent {
+                "claude" => claude_prompt(spawn),
+                _ => codex_prompt(spawn, cwd),
+            }),
+        })
+    }
+}
+
 fn run(agent: &'static str) {
+    // Only the agent that the developer named, before any process starts.
+    match std::env::var("SEPARATION_AGENT") {
+        Ok(named) if named == agent => {}
+        Ok(_) => {
+            println!("Skipped {agent}: SEPARATION_AGENT names another agent.");
+            return;
+        }
+        Err(_) => {
+            say(agent, "result", "failed at SEPARATION_AGENT");
+            panic!("{agent} failed at SEPARATION_AGENT");
+        }
+    }
     let mut kept = Kept::Nothing;
-    let result = separation(agent, &mut kept);
+    let result = Setup::live().and_then(|setup| separation(agent, &mut kept, setup));
     match &kept {
         Kept::Nothing => {}
         // A new run refuses this agent's folder in `SEPARATION_DIR`, even without it.
@@ -122,27 +185,31 @@ fn run(agent: &'static str) {
     }
 }
 
-fn separation(agent: &'static str, kept: &mut Kept) -> Step<()> {
-    let root = PathBuf::from(std::env::var_os("SEPARATION_DIR").ok_or("SEPARATION_DIR")?);
+fn separation(agent: &'static str, kept: &mut Kept, mut setup: Setup) -> Step<()> {
+    let root = setup.root.clone();
     if !root.is_absolute() {
         return Err("SEPARATION_DIR must be absolute");
     }
-    // A folder from an earlier run may hold a login: ask the developer before another run.
+    // One folder per run, claimed by a single `mkdir`: two runs can't both get it, and a
+    // folder from an earlier run may hold a login.
+    private_dirs(&root)?;
     let base = root.join(agent);
-    if base.symlink_metadata().is_ok() {
-        return Err("an earlier run's folder exists");
-    }
+    claim_dir(&base)?;
     let cwd = base.join("work");
     private_dirs(&cwd)?;
+    let (shell, env) = (setup.shell.clone(), setup.env.clone());
     let context = || {
         let mut context = LaunchContext::new(&cwd);
-        context.shell = Some(agent_link::shell::login_shell());
+        context.shell = Some(shell.clone());
         context.timeout = context.timeout.min(CHECK_LIMIT);
+        for (name, value) in &env {
+            context.env.set(name, value);
+        }
         context
     };
 
     // 1. The new account's version, in a coordinator slot, as the app checks it.
-    let plain = engine(DriverRegistry::builtin(), &base)?;
+    let plain = engine(DriverRegistry::builtin(), &base, setup.secrets.clone())?;
     let coordinator = StatusCoordinator::new(plain.store.clone(), context(), Instant::now, |_| {})
         .map_err(|_| "coordinator")?;
     let version = coordinator
@@ -173,7 +240,7 @@ fn separation(agent: &'static str, kept: &mut Kept) -> Step<()> {
             inner
         }
     });
-    let mut app = engine(drivers, &base)?;
+    let mut app = engine(drivers, &base, setup.secrets.clone())?;
     app.context = context();
     app.version = Some(version);
     let extra = app.create_account(agent, version)?;
@@ -181,26 +248,18 @@ fn separation(agent: &'static str, kept: &mut Kept) -> Step<()> {
     *kept = Kept::Unused(folder.clone());
     let main = InstanceId::new(agent).map_err(|_| "instance ID")?;
 
-    // 3. Before the sign-in: the main account is signed in, and the new one isn't.
+    // 3. Before the sign-in: the main account is signed in, and the new one isn't. For
+    // Claude, the main account's identity comes from that same check.
     let main_status = app.check(&main)?;
     expect(agent, "main-before", main_status.signed_in, true)?;
     let extra_status = app.check(&extra)?;
     expect(agent, "extra-before", extra_status.signed_in, false)?;
-    let main_before = match agent {
-        "claude" => Some(app.identity(&main, &main_status.launch)?),
-        _ => None,
-    };
+    let main_before = main_status.identity.transpose()?;
 
-    // 4. The developer signs in, in this terminal, with the app's sign-in command.
+    // 4. The developer signs in with the app's sign-in command.
     let spec = app.sign_in_spec(&extra, &extra_status.launch)?;
-    let mut terminal = Terminal::open()?;
-    // On the terminal itself, which the developer sees even if the output is redirected.
-    terminal.say(&format!(
-        "\nSign in to {agent} now with a DIFFERENT account from your main one. The app's \
-         sign-in command starts here.\n\n"
-    ))?;
     *kept = Kept::SignInStarted(folder);
-    sign_in(&spec, terminal)?;
+    (setup.sign_in)(agent, &spec)?;
 
     // 5. Afterwards both are signed in, and for Claude, as different people.
     let main_status = app.check(&main)?;
@@ -209,8 +268,8 @@ fn separation(agent: &'static str, kept: &mut Kept) -> Step<()> {
     expect(agent, "extra-after", extra_status.signed_in, true)?;
     if let Some(before) = main_before {
         // All three first: if one can't be read, neither comparison is shown.
-        let after = app.identity(&main, &main_status.launch)?;
-        let other = app.identity(&extra, &extra_status.launch)?;
+        let after = main_status.identity.ok_or("identity unreadable")??;
+        let other = extra_status.identity.ok_or("identity unreadable")??;
         let same = before == after;
         // A different person, not the same email in another organization.
         let different = other.email != after.email;
@@ -235,10 +294,7 @@ fn separation(agent: &'static str, kept: &mut Kept) -> Step<()> {
         MaterializedLaunch::Session(spawn) => spawn,
         _ => return Err("session launch"),
     };
-    match agent {
-        "claude" => claude_prompt(spawn)?,
-        _ => codex_prompt(spawn, &cwd)?,
-    }
+    (setup.prompt)(agent, spawn, &cwd)?;
     say(agent, "prompt", "completed");
     say(
         agent,
@@ -277,6 +333,16 @@ fn private_dirs(path: &Path) -> Step<()> {
         .map_err(|_| "private folder")
 }
 
+/// Creates exactly `path`, for this user only. Fails if anything is already there.
+fn claim_dir(path: &Path) -> Step<()> {
+    use std::os::unix::fs::DirBuilderExt;
+    let created = std::fs::DirBuilder::new().mode(0o700).create(path);
+    created.map_err(|error| match error.kind() {
+        std::io::ErrorKind::AlreadyExists => "an earlier run's folder exists",
+        _ => "private folder",
+    })
+}
+
 /// Today's UTC date as `YYYY-MM-DD`, from the days since 1970 (Howard Hinnant's method).
 fn today() -> String {
     let secs = SystemTime::now()
@@ -307,14 +373,8 @@ struct Engine {
     program: Option<ProgramIdentity>,
 }
 
-fn engine(drivers: DriverRegistry, base: &Path) -> Step<Engine> {
-    let config = HostConfig::new(
-        vec![],
-        base.join("accounts"),
-        SecretBackendConfig::OsKeychain {
-            service: "agent-link-separation-test".into(),
-        },
-    );
+fn engine(drivers: DriverRegistry, base: &Path, secrets: SecretBackendConfig) -> Step<Engine> {
+    let config = HostConfig::new(vec![], base.join("accounts"), secrets);
     let host = Host::new(config, drivers).map_err(|_| "host")?;
     let store = SettingsStore::new(host, MemoryRepository::empty());
     let LoadedSettings::Ready {
@@ -333,17 +393,21 @@ fn engine(drivers: DriverRegistry, base: &Path) -> Step<Engine> {
     })
 }
 
-/// A status check's result, and the launch status that later actions need.
+/// A sign-in check's result, and the launch status that later actions need.
 struct Checked {
     signed_in: Option<bool>,
     launch: LaunchStatus,
+    /// Claude's identity from the same check's output, if it said signed in.
+    identity: Option<Step<Identity>>,
 }
 
 impl Engine {
     fn create_account(&mut self, driver: &str, version: &str) -> Step<InstanceId> {
-        let home = std::env::var_os("HOME").map(PathBuf::from);
+        // The home and variables that the app's processes inherit.
+        let env = &self.context.env;
+        let home = env.child_var("HOME".as_ref()).map(PathBuf::from);
         let context = MutationContext::new(self.store.host().drivers(), home, |name| {
-            std::env::var_os(name)
+            env.child_var(name.as_ref())
         })
         .with_cli_version(version);
         let request = MutationRequest::from_json(json!({
@@ -402,8 +466,6 @@ impl Engine {
             })
     }
 
-    /// As the app's status runner: the version first, then the status check of the file
-    /// that the version came from.
     /// Fails if the version or the file differs from every earlier check's, as after an
     /// update during the sign-in.
     fn same_program(
@@ -425,6 +487,8 @@ impl Engine {
         }
     }
 
+    /// As the app's status runner: the version first, then one sign-in check of the file
+    /// that the version came from.
     fn check(&mut self, id: &InstanceId) -> Step<Checked> {
         let blank = self.resolve(id, Transport::AppSession, None)?;
         let MaterializedLaunch::Status(ready) = self.materialize(&blank, LaunchAction::Version)?
@@ -445,6 +509,14 @@ impl Engine {
             ..Default::default()
         };
         let resolved = self.resolve(id, Transport::AppSession, Some(&launch))?;
+        if resolved.profile().id() == "claude" {
+            let (signed_in, identity) = self.claude_status(&resolved)?;
+            return Ok(Checked {
+                signed_in,
+                launch,
+                identity,
+            });
+        }
         let MaterializedLaunch::Status(ready) =
             self.materialize(&resolved, LaunchAction::Status)?
         else {
@@ -458,6 +530,7 @@ impl Engine {
         Ok(Checked {
             signed_in: status.report.result.signed_in,
             launch,
+            identity: None,
         })
     }
 
@@ -469,71 +542,83 @@ impl Engine {
         }
     }
 
-    /// Claude's `email` and `orgId`, from `auth status --json`. It runs exactly as the
-    /// account's app session would, through the login shell and the final environment, so it
-    /// sees the same account as the status check. Nothing else is kept, and neither is ever
-    /// shown. stderr is never read.
-    fn identity(&self, id: &InstanceId, status: &LaunchStatus) -> Step<Identity> {
-        let session = self.resolve(id, Transport::AppSession, Some(status))?;
+    /// Claude's sign-in check, run once, so that its verdict and identity come from the
+    /// same login. It runs the profile's own check command with the account's app launch:
+    /// the login shell, the final environment and the file whose version was just read.
+    /// The profile's own rule gives the verdict (Claude's answer is on stdout; stderr is
+    /// never read). Only the verdict and the parsed identity leave; the output is dropped.
+    fn claude_status(
+        &self,
+        resolved: &ResolvedLaunch,
+    ) -> Step<(Option<bool>, Option<Step<Identity>>)> {
+        let check = resolved.profile().login_check().ok_or("status check")?;
         let MaterializedLaunch::Session(mut spawn) =
-            self.materialize(&session, LaunchAction::Session)?
+            self.materialize(resolved, LaunchAction::Session)?
         else {
-            return Err("identity check");
+            return Err("status check");
         };
-        // The session lookup is new, and a main account's isn't checked against the status
-        // check's file, so check that it found the same one.
+        // A main account's session lookup isn't checked against the version's file.
         let program = ProgramIdentity::of(Path::new(&spawn.spec.launch.launcher));
         if program.is_none() || program != self.program {
             return Err("the program file changed");
         }
-        spawn.spec.launch.args = ["auth", "status", "--json"].map(String::from).to_vec();
+        spawn.spec.launch.args = check.args.iter().map(|arg| arg.to_string()).collect();
         spawn.spec.trace = false;
         spawn.spec.trace_stderr = false;
         // Invalid bytes would otherwise become U+FFFD and could still compare.
         spawn.spec.stdout_utf8 = RpcUtf8Mode::Strict;
-        spawn.spec.limits.max_stdout_line_bytes = IDENTITY_BYTES;
-        let (child, events) = RpcChild::spawn(spawn).map_err(|_| "identity check")?;
-        let _ = child.close_stdin();
-        let by = Instant::now() + IDENTITY_LIMIT;
-        let mut lines = Vec::new();
-        let mut size = 0;
-        loop {
-            // Even while lines keep coming.
-            if Instant::now() >= by {
-                return Err("identity check");
-            }
-            match events.recv_deadline(by) {
-                Ok(RpcEvent::Line { line, .. }) => {
-                    // An empty line counts too, so many of them can't fill memory.
-                    size += line.len() + 1;
-                    if size > IDENTITY_BYTES {
-                        return Err("identity unreadable");
-                    }
-                    lines.push(line);
-                }
-                Ok(RpcEvent::StdinError { .. }) => {}
-                Ok(RpcEvent::Exit { .. }) => break,
-                // A transport error or the time limit. Dropping the child ends its group.
-                _ => return Err("identity check"),
-            }
-        }
-        // stdout can close a moment before the exit is visible.
-        let exited = loop {
-            match child.try_wait() {
-                Ok(Some(code)) => break code,
-                Ok(None) if Instant::now() < by => std::thread::sleep(Duration::from_millis(20)),
-                _ => return Err("identity check"),
-            }
+        spawn.spec.limits.max_stdout_line_bytes = STATUS_BYTES;
+        let run = stdout_and_exit(spawn)?;
+        let output = run.as_ref().map(|(_, text)| text.clone());
+        let signed_in = classify_login(&check, run);
+        let identity = match (signed_in, output) {
+            (Some(true), Some(text)) => Some(read_identity(&text)),
+            _ => None,
         };
-        if exited != Some(0) {
-            return Err("identity check");
-        }
-        read_identity(&lines.join("\n"))
+        Ok((signed_in, identity))
     }
 }
 
-/// The fields that `auth status --json` gives about who is signed in. serde refuses a field
-/// that is given twice, so two conflicting values can't be read as one.
+/// Stdout and whether the process exited with 0, or `None` if it didn't end in time, or
+/// gave too much or unreadable output. Dropping the child ends its process group.
+fn stdout_and_exit(spawn: RpcSpawn) -> Step<Option<(bool, String)>> {
+    let (child, events) = RpcChild::spawn(spawn).map_err(|_| "status check")?;
+    let _ = child.close_stdin();
+    let by = Instant::now() + CHECK_LIMIT;
+    let mut lines = Vec::new();
+    let mut size = 0;
+    loop {
+        // Even while lines keep coming.
+        if Instant::now() >= by {
+            return Ok(None);
+        }
+        match events.recv_deadline(by) {
+            Ok(RpcEvent::Line { line, .. }) => {
+                // An empty line counts too, so many of them can't fill memory.
+                size += line.len() + 1;
+                if size > STATUS_BYTES {
+                    return Ok(None);
+                }
+                lines.push(line);
+            }
+            Ok(RpcEvent::StdinError { .. }) => {}
+            Ok(RpcEvent::Exit { .. }) => break,
+            // A transport error, such as invalid UTF-8, or the time limit.
+            _ => return Ok(None),
+        }
+    }
+    // stdout can close a moment before the exit is visible.
+    loop {
+        match child.try_wait() {
+            Ok(Some(code)) => return Ok(Some((code == Some(0), lines.join("\n")))),
+            Ok(None) if Instant::now() < by => std::thread::sleep(Duration::from_millis(20)),
+            _ => return Ok(None),
+        }
+    }
+}
+
+/// The fields that Claude's sign-in check gives about who is signed in. serde refuses a
+/// field that is given twice, so two conflicting values can't be read as one.
 #[derive(serde::Deserialize)]
 struct AuthStatus {
     email: String,
@@ -541,15 +626,29 @@ struct AuthStatus {
     org: Option<String>,
 }
 
-/// Only one plain email: anything else can't prove who is signed in.
+/// Only one plain email in a JSON object: anything else can't prove who is signed in.
 fn read_identity(text: &str) -> Step<Identity> {
+    // serde would also read a list of values in the fields' order.
+    if !text.trim_start().starts_with('{') {
+        return Err("identity unreadable");
+    }
     let status: AuthStatus = serde_json::from_str(text).map_err(|_| "identity unreadable")?;
     let email = status.email;
+    // No display name, brackets, quotes or spaces: only `name@domain`.
     let plain = match email.split('@').collect::<Vec<_>>()[..] {
-        [name, domain] => !name.is_empty() && !domain.is_empty(),
+        [name, domain] => {
+            !name.is_empty()
+                && !domain.is_empty()
+                && name
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || ".!#$%&'*+/=?^_`{|}~-".contains(c))
+                && domain
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || ".-".contains(c))
+        }
         _ => false,
     };
-    if !plain || email.chars().any(|c| c.is_whitespace() || c.is_control()) {
+    if !plain {
         return Err("identity unreadable");
     }
     Ok(Identity {
@@ -912,8 +1011,106 @@ fn an_identity_is_one_plain_email_whatever_its_case() {
         r#"{"email":""}"#,
         r#"{"email":null}"#,
         r#"{"orgId":"org-1"}"#,
+        r#"["dev@example.com", null]"#,
+        r#"{"email":"<dev@example.com>"}"#,
+        r#"{"email":"Dev <dev@example.com>"}"#,
+        r#"{"email":"\"dev\"@example.com"}"#,
+        r#"{"email":"dev@example.com,other@example.com"}"#,
+        r#"{"email":"dev@example.com>"}"#,
+        r#"{"email":"dev@[192.0.2.1]"}"#,
         "not json",
     ] {
         assert!(read(refused).is_none(), "{refused}");
     }
+}
+
+/// A fake `claude` for [`a_claude_run_checks_the_sign_in_four_times`]. Each sign-in check
+/// adds a line to `log`. The main account is signed in; an extra account is signed in once
+/// its folder has `signed-in`, as whoever that file names.
+fn fake_claude(dir: &Path, log: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    let bin = dir.join("bin");
+    std::fs::create_dir(&bin).unwrap();
+    let script = format!(
+        r#"#!/bin/sh
+case "$1 $2" in
+"--version "*) echo "2.1.336 (Claude Code)" ;;
+"auth status")
+  echo status >> '{log}'
+  case "$CLAUDE_CONFIG_DIR" in
+  */accounts/*)
+    if [ -f "$CLAUDE_CONFIG_DIR/signed-in" ]; then
+      echo "{{\"loggedIn\": true, \"email\": \"$(cat "$CLAUDE_CONFIG_DIR/signed-in")\"}}"
+    else
+      echo '{{"loggedIn": false}}'; exit 1
+    fi ;;
+  *) echo '{{"loggedIn": true, "email": "main@example.test", "orgId": "org"}}' ;;
+  esac ;;
+*) exit 2 ;;
+esac
+"#,
+        log = log.display()
+    );
+    let claude = bin.join("claude");
+    std::fs::write(&claude, script).unwrap();
+    std::fs::set_permissions(&claude, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let shell = dir.join("shell");
+    let path = format!("{}:/usr/bin:/bin", bin.display());
+    std::fs::write(
+        &shell,
+        format!("#!/bin/sh\nexport PATH='{path}'\nexec /bin/sh -c \"$4\"\n"),
+    )
+    .unwrap();
+    std::fs::set_permissions(&shell, std::fs::Permissions::from_mode(0o700)).unwrap();
+}
+
+/// A run against [`fake_claude`], where the developer signs in as `who`.
+fn fake_run(dir: &Path, who: &'static str) -> Step<()> {
+    let home = dir.join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    let setup = Setup {
+        root: dir.join("runs"),
+        shell: dir.join("shell").to_str().unwrap().into(),
+        // Not the real home, whose shared login would block extra accounts.
+        env: vec![("HOME", home.into())],
+        secrets: SecretBackendConfig::PlaintextFile {
+            folder: dir.join("secrets"),
+        },
+        sign_in: Box::new(move |_, spec| {
+            let folder = spec.env.child_var("CLAUDE_CONFIG_DIR".as_ref());
+            let folder = folder.ok_or("no account folder")?;
+            std::fs::write(Path::new(&folder).join("signed-in"), who).map_err(|_| "sign-in")
+        }),
+        prompt: Box::new(|_, _, _| Ok(())),
+    };
+    let mut kept = Kept::Nothing;
+    separation("claude", &mut kept, setup)
+}
+
+#[test]
+fn a_claude_run_checks_the_sign_in_four_times() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path().canonicalize().unwrap();
+    let log = dir.join("status-log");
+    fake_claude(&dir, &log);
+    assert_eq!(fake_run(&dir, "extra@example.test"), Ok(()));
+    let checks = || std::fs::read_to_string(&log).unwrap().lines().count();
+    assert_eq!(checks(), 4);
+    // The folder is claimed, so the same `SEPARATION_DIR` can't be used again.
+    assert_eq!(
+        fake_run(&dir, "extra@example.test"),
+        Err("an earlier run's folder exists")
+    );
+    assert_eq!(checks(), 4);
+
+    // The same person in both accounts fails, after the same four checks.
+    std::fs::remove_file(&log).unwrap();
+    let other = dir.join("again");
+    std::fs::create_dir(&other).unwrap();
+    fake_claude(&other, &log);
+    assert_eq!(
+        fake_run(&other, "MAIN@example.test"),
+        Err("identity comparison")
+    );
+    assert_eq!(checks(), 4);
 }
