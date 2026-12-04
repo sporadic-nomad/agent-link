@@ -20,11 +20,12 @@ format. Versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   for each instance. A save checks the document's rules and `agent-link`'s shared limits
   for the changed server, including every value the change sets, and checks its name
   and size against the rest of the configuration. Schema version 4 preserves existing
-  MCP data and allows one server to be repaired at a time. Shared conflicts block the
-  affected sessions and terminals before any secrets are read. Secret values follow
-  the instance variables' rules. Each `previous_name` links to one saved entry, and a
-  new scheme, host or port (compared as parsed URLs) needs every secret header again
-  (`ChangeProblem::NewOrigin`). One agent's own rules never stop a save or a check: the
+  MCP data and allows one server to be repaired at a time. Shared conflicts detectable
+  from saved settings block affected sessions and terminals before any secrets are read.
+  Launches then validate the selected servers with their actual secret values. Secret
+  values follow the instance variables' rules. Each `previous_name` links to one saved
+  entry. A new scheme, host or port (compared as parsed URLs) needs every secret header
+  again (`ChangeProblem::NewOrigin`). One agent's own rules never stop a save or a check: the
   snapshot shows an `mcp_conflict` that names each conflicting server on each affected
   instance, and only its sessions and terminals fail. Codex servers can't set variables
   that its launch, the instance or its driver's fields decide. Claude, Codex and Pi have
