@@ -243,6 +243,21 @@ pub fn wait_until(what: &str, mut ready: impl FnMut() -> bool) {
     }
 }
 
+/// Waits until a new file on this filesystem can be dated after the current time.
+/// The kernel's file timestamps can lag `SystemTime::now()` even on a local disk.
+pub fn wait_for_file_clock(dir: &Path) {
+    let since = std::time::SystemTime::now();
+    wait_until(
+        "filesystem timestamps to reach the wall clock sample",
+        || {
+            let probe = tempfile::NamedTempFile::new_in(dir).expect("create timestamp probe");
+            let metadata = probe.as_file().metadata().expect("stat timestamp probe");
+            metadata.modified().expect("probe modification time") >= since
+                && !matches!(metadata.created(), Ok(created) if created < since)
+        },
+    );
+}
+
 /// Receives until an event matches `predicate` and returns it. Panics after `timeout` or
 /// on disconnect, with the number of other events and `term`'s bottom screen rows.
 pub fn wait_event(

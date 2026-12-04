@@ -458,6 +458,7 @@ fn pi_drains_the_known_session_then_the_session_selected_at_exit() {
         .unwrap();
     let old = agent.dirs[0].join("a.jsonl");
     let new = agent.dirs[0].join("b.jsonl");
+    common::wait_for_file_clock(&agent.dirs[0]);
     append(&old, &lines[..1]);
     let mut options = options();
     options.poll = Duration::from_secs(60);
@@ -468,6 +469,8 @@ fn pi_drains_the_known_session_then_the_session_selected_at_exit() {
         .iter()
         .map(|line| line.replace("first answer", "switched answer"))
         .collect();
+    // The switched transcript's birth time must place it after attachment.
+    common::wait_for_file_clock(&agent.dirs[0]);
     append(&new, &switched);
     drop(agent.term);
     status_until(&rx, "the exit drain", |s| s.is_closed());
