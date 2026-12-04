@@ -63,6 +63,17 @@ pub(super) enum Kind {
     Status,
     Models,
 }
+/// A new account's version check. It has no instance, so it has its own queue.
+pub(super) struct VersionJob {
+    pub serial: u64,
+    pub driver_id: String,
+}
+/// Where a caller's version check is. Only its caller removes it, or shutdown.
+pub(super) enum VersionWait {
+    Queued,
+    Running,
+    Done(Result<Option<String>, CheckFailure>),
+}
 #[derive(Clone)]
 pub(super) struct Job {
     pub id: InstanceId,
@@ -162,6 +173,9 @@ pub(super) struct State {
     pub settings: Option<Arc<AgentSettings>>,
     pub slots: BTreeMap<InstanceId, Slot>,
     pub queue: VecDeque<Job>,
+    // Workers take these before `queue`, because a person is waiting for each one.
+    pub versions: VecDeque<VersionJob>,
+    pub version_waits: BTreeMap<u64, VersionWait>,
     // Instances whose shown work was suspended. A worker sends each one's notice, because
     // whoever suspends the work can hold the publication gate.
     pub suspended_shown: BTreeSet<InstanceId>,
@@ -180,7 +194,10 @@ impl State {
     }
     /// Whether any work or notice is queued or running.
     pub fn busy(&self) -> bool {
-        !self.queue.is_empty() || !self.suspended_shown.is_empty() || self.running != 0
+        !self.queue.is_empty()
+            || !self.versions.is_empty()
+            || !self.suspended_shown.is_empty()
+            || self.running != 0
     }
     pub fn slot(&self, id: &InstanceId) -> Result<&Slot, CheckFailure> {
         self.live()?;

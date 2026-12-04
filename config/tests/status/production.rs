@@ -782,3 +782,44 @@ fn a_check_withdrawn_between_its_steps_restarts_nothing() {
     drop(first_step());
     c.shutdown();
 }
+
+/// It runs the driver's default program, never the instance's own, and like a new account,
+/// without the engine's keys, routing or login-storage variables. Only `--version` runs.
+#[test]
+fn a_new_accounts_version_check_runs_the_default_program_without_inherited_keys() {
+    let mut p = Programs::new();
+    p.program("claude", "#!/bin/sh\necho main-program >> \"$CALLS\"\n");
+    p.save(1);
+    let path = p.root.path();
+    let bin = path.join("bin");
+    fs::create_dir(&bin).unwrap();
+    executable(
+        &bin.join("claude"),
+        r#"#!/bin/sh
+echo "$* key=${ANTHROPIC_API_KEY:-} url=${ANTHROPIC_BASE_URL:-} store=${ANTHROPIC_CONFIG_DIR:-}" >> "$CALLS"
+[ "$1" = --version ] && echo "2.1.332 (Claude Code)"
+"#,
+    );
+    let mut ctx = LaunchContext::new(path);
+    ctx.shell = Some("/bin/sh".into());
+    ctx.env.inherit = false;
+    ctx.env
+        .set("HOME", path)
+        .set("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+        .set("CALLS", path.join("calls"))
+        .set("ANTHROPIC_API_KEY", "main-key")
+        .set("ANTHROPIC_BASE_URL", "https://main.invalid")
+        .set("ANTHROPIC_CONFIG_DIR", path.join("main"));
+    let c = StatusCoordinator::new(p.store.clone(), ctx, Instant::now, |_| {}).unwrap();
+    assert_eq!(
+        c.new_account_version("claude", WAIT),
+        Ok(Some("2.1.332".into()))
+    );
+    // A new check each time, never an earlier result.
+    assert_eq!(
+        c.new_account_version("claude", WAIT),
+        Ok(Some("2.1.332".into()))
+    );
+    assert_eq!(p.calls(), ["--version key= url= store="; 2]);
+    assert_eq!(c.new_account_version("unknown", WAIT), Ok(None));
+}

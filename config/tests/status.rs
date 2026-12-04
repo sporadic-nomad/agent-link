@@ -37,6 +37,8 @@ enum Call {
         Duration,
         mpsc::Sender<Result<ModelList, ModelProbeError>>,
     ),
+    /// A new account's version check, for this driver.
+    Version(String, mpsc::Sender<Option<String>>),
 }
 fn other_models(calls: &mpsc::Receiver<Call>) -> mpsc::Sender<Result<ModelList, ModelProbeError>> {
     let Call::Models(_, _, answer) = calls.recv_timeout(WAIT).unwrap() else {
@@ -88,6 +90,12 @@ impl CheckRunner for Runner {
             ))
             .unwrap();
         rx.recv_timeout(WAIT).unwrap().map_err(Into::into)
+    }
+    fn new_account_version(&self, driver_id: &str) -> Option<String> {
+        let (tx, rx) = mpsc::channel();
+        self.0.send(Call::Version(driver_id.into(), tx)).unwrap();
+        // A dropped reply panics here, as a runner can.
+        rx.recv_timeout(WAIT).unwrap()
     }
 }
 struct Fixture {
@@ -627,3 +635,6 @@ fn settings_saved_inside_the_model_commit_fence_out_the_old_result() {
 
 #[path = "status/recovery.rs"]
 mod recovery;
+
+#[path = "status/new_account.rs"]
+mod new_account;

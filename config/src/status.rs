@@ -7,7 +7,7 @@ use crate::*;
 use agent_link::probe::{ModelList, ModelProbeError, SignInMethod};
 pub use runner::{CheckRunner, LookupFailure};
 use serde::{Deserialize, Serialize};
-use state::{Intent, Job, Kind, State};
+use state::{Intent, Job, Kind, State, VersionJob, VersionWait};
 use std::collections::BTreeMap;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak};
@@ -392,6 +392,61 @@ impl StatusCoordinator {
         synced?;
         self.shared.state().slot(&ticket.id).map(|_| ())
     }
+    /// Checks the version of a driver's default program for a new account, in one of the
+    /// three check slots, so that no more than three agent processes run. It goes before
+    /// every queued check, because a person is waiting for it.
+    ///
+    /// It waits up to `wait` (real time) for a slot. **If none is free by then, it leaves
+    /// the queue and returns [`Timeout`](CheckFailure::Timeout)**, so it never runs for a
+    /// caller that has gone. A check that has started always finishes, which can take
+    /// about twice the context's timeout, so callers must allow for both. Each call is a new
+    /// check with the [runner](CheckRunner::new_account_version), never an earlier result,
+    /// and holds no settings lock. Shutdown wakes it with
+    /// [`Stopped`](CheckFailure::Stopped), and a panicking runner gives
+    /// [`Worker`](CheckFailure::Worker).
+    pub fn new_account_version(
+        &self,
+        driver_id: &str,
+        wait: Duration,
+    ) -> Result<Option<String>, CheckFailure> {
+        let deadline = Instant::now().checked_add(wait);
+        let mut state = self.shared.state();
+        state.live()?;
+        let serial = state.next();
+        state.versions.push_back(VersionJob {
+            serial,
+            driver_id: driver_id.into(),
+        });
+        state.version_waits.insert(serial, VersionWait::Queued);
+        self.shared.changed.notify_all();
+        loop {
+            state.live()?;
+            // Taken out only while the queue is locked, so no worker sees it missing.
+            let waiting = match state.version_waits.remove(&serial) {
+                // Shutdown cleared it.
+                None => return Err(CheckFailure::Stopped),
+                Some(VersionWait::Done(result)) => return result,
+                Some(waiting) => waiting,
+            };
+            // Only the wait for a slot has a limit.
+            let left = match waiting {
+                VersionWait::Queued => {
+                    deadline.map(|d| d.saturating_duration_since(Instant::now()))
+                }
+                _ => None,
+            };
+            if left.is_some_and(|left| left.is_zero()) {
+                state.versions.retain(|job| job.serial != serial);
+                self.shared.changed.notify_all();
+                return Err(CheckFailure::Timeout);
+            }
+            state.version_waits.insert(serial, waiting);
+            state = match left {
+                Some(left) => self.shared.changed.wait_timeout(state, left).unwrap().0,
+                None => self.shared.changed.wait(state).unwrap(),
+            };
+        }
+    }
     /// Wait for queued actions, running actions and their notifications, with a real deadline.
     pub fn wait_idle(&self, timeout: Duration) -> Result<(), CheckFailure> {
         let (state, _) = self
@@ -412,6 +467,8 @@ impl StatusCoordinator {
         let mut state = self.shared.state();
         state.stopped = true;
         state.queue.clear();
+        state.versions.clear();
+        state.version_waits.clear();
         state.suspended_shown.clear();
         state.slots.clear();
         self.shared.changed.notify_all();

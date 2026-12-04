@@ -8,7 +8,7 @@ settings and versioned secrets, resolves launch choices and prepares the selecte
   each one supports in app sessions and terminals, how to sign in, whether extra accounts
   are possible, and its own form fields. A settings UI can show all of this without
   knowing the agent. Most of it comes from the agent's `agent-link` profile.
-- **`StatusCoordinator`** runs status and model checks on three synchronous workers. Call `start` at host startup, `refresh` for a manual refresh, and `before_launch` before an ordinary launch. The repository saves model results and failures.
+- **`StatusCoordinator`** runs status and model checks on three synchronous workers. Call `start` at host startup, `refresh` for a manual refresh, `before_launch` before an ordinary launch, and `new_account_version` before creating an extra account. The repository saves model results and failures.
 - **`SnapshotPublisher`** builds the versioned JSON snapshot that a settings UI shows. Pass
   it `StatusCoordinator::observe`, which reads the settings and their current checks
   together. It never includes the value of a secret that it knows about. **A plain value

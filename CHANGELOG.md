@@ -8,6 +8,15 @@ format. Versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### Added
 
+- `agent-link-config::StatusCoordinator::new_account_version` checks the version of a
+  driver's default program for a new account in one of the coordinator's three check
+  slots, so a host never runs more than three agent processes at once. It goes before
+  queued checks, waits up to the given time for a slot, and otherwise leaves the queue and
+  returns `CheckFailure::Timeout`. A check that has started always finishes. Each call is a
+  new check, without the engine's keys, routing or login-storage variables.
+  `CheckRunner::new_account_version` runs it, and returns `None` by default.
+  [Status and model checks](docs/workspace-crates.md#status-and-model-checks)
+
 - [Adding an Agent](docs/adding-an-agent.md), a guide to adding an agent CLI: its profile,
   compatibility evidence, model lookup, driver and form fields, and tests. It explains that
   an empty `AgentProfile::efforts` doesn't mean that every effort is refused, that a profile

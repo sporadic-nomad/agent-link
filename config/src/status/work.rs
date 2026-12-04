@@ -111,20 +111,31 @@ impl Shared {
                     }
                     if let Some(id) = state.suspended_shown.pop_first() {
                         state.running += 1;
-                        break Err(id);
+                        break Next::Withdrawn(id);
+                    }
+                    if let Some(job) = state.versions.pop_front() {
+                        state.running += 1;
+                        if let Some(wait) = state.version_waits.get_mut(&job.serial) {
+                            *wait = VersionWait::Running;
+                        }
+                        break Next::Version(job);
                     }
                     if let Some(job) = state.take() {
-                        break Ok(job);
+                        break Next::Job(job);
                     }
                     state = self.changed.wait(state).unwrap();
                 }
             };
             let job = match next {
-                Ok(job) => job,
-                Err(id) => {
+                Next::Job(job) => job,
+                Next::Withdrawn(id) => {
                     self.announce(CheckChange::Withdrawn(id));
                     self.state().running -= 1;
                     self.changed.notify_all();
+                    continue;
+                }
+                Next::Version(job) => {
+                    self.run_version(job);
                     continue;
                 }
             };
@@ -166,6 +177,19 @@ impl Shared {
             }
             self.changed.notify_all();
         }
+    }
+    /// Runs a new account's version check in this worker's slot, and hands the result to
+    /// its caller, unless the caller has gone.
+    fn run_version(&self, job: VersionJob) {
+        let driver = &job.driver_id;
+        let result = catch_unwind(AssertUnwindSafe(|| self.runner.new_account_version(driver)))
+            .map_err(|_| CheckFailure::Worker);
+        let mut state = self.state();
+        if let Some(wait) = state.version_waits.get_mut(&job.serial) {
+            *wait = VersionWait::Done(result);
+        }
+        state.running -= 1;
+        self.changed.notify_all();
     }
     fn announce(&self, change: CheckChange) {
         let _ = catch_unwind(AssertUnwindSafe(|| (self.notify)(change)));
@@ -577,6 +601,14 @@ impl Shared {
         true
     }
 }
+/// What a worker does next.
+enum Next {
+    Job(Job),
+    /// Announce that shown work was withdrawn.
+    Withdrawn(InstanceId),
+    Version(VersionJob),
+}
+
 /// Main accounts and accounts with another configured credential can still launch when
 /// signed out. The profile supplies key/routing names and the descriptor marks routing fields.
 fn launch_block(
