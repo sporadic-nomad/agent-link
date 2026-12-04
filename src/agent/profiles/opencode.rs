@@ -244,6 +244,16 @@ impl AgentProfile for OpencodeProfile {
             rpc_launch: Support::Supported,
             login_check: Support::Unsupported,
             evidence: &[
+                // A host's finished app-session driver, on the installed version.
+                Evidence {
+                    operation: "host app session: prompt, unattended action without a request, \
+                                exact-session reopen with one follow-up, model lookup and a \
+                                local stdio MCP call",
+                    kind: EvidenceKind::LiveCheck,
+                    cli_version: Some("2.4.2"),
+                    platform: Some("macos-aarch64"),
+                    source: "docs/agent-launch-validation.md",
+                },
                 Evidence {
                     operation: "question dialog recognition",
                     kind: EvidenceKind::CapturedTerminal,

@@ -677,6 +677,16 @@ impl AgentProfile for ClaudeProfile {
             rpc_launch: Support::Supported,
             login_check: Support::Supported,
             evidence: &[
+                // A host's finished app-session driver, on the installed version.
+                Evidence {
+                    operation: "host app session: prompt, unattended action without a request, \
+                                exact-session reopen with one follow-up, model lookup and a \
+                                local stdio MCP call",
+                    kind: EvidenceKind::LiveCheck,
+                    cli_version: Some("2.1.337"),
+                    platform: Some("macos-aarch64"),
+                    source: "docs/agent-launch-validation.md",
+                },
                 #[cfg(feature = "questions")]
                 Evidence {
                     operation: "interactive question tool call and result",

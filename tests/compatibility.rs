@@ -399,3 +399,55 @@ fn codex_protocol_provenance_is_synthetic_and_pinned() {
             .exists()
     );
 }
+
+/// The final live runs through a host's finished app-session drivers, on the installed
+/// versions: one record for each agent, and a passing row in the report for each action.
+/// Antigravity 1.5.20's run is only in the report: its profile records stay the two checks
+/// without a prompt (`antigravity_distinguishes_the_raw_pty_from_managed_delivery`).
+#[test]
+fn host_app_session_evidence_names_each_final_run_and_its_rows() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let registry = ProfileRegistry::builtin();
+    // Full access is proven only where any tool that could do the action needs approval
+    // by default; OpenCode's run shows only that it ran with no request.
+    for (id, name, version, full_access) in [
+        ("claude", "Claude", "2.1.337", "`full-access: covered`"),
+        ("codex", "Codex", "0.172.0", "`full-access: covered`"),
+        (
+            "opencode",
+            "OpenCode",
+            "2.4.2",
+            "`full-access: ran-unattended`",
+        ),
+        ("pi", "Pi", "1.7.0", "`full-access: covered`"),
+    ] {
+        let metadata = registry.get(id).unwrap().compatibility();
+        let records: Vec<_> = metadata
+            .evidence
+            .iter()
+            .filter(|e| e.operation.starts_with("host app session:"))
+            .collect();
+        let [record] = records[..] else {
+            panic!("{id}: expected one host app-session record: {records:?}");
+        };
+        assert_eq!(record.kind, EvidenceKind::LiveCheck, "{id}");
+        assert_eq!(record.cli_version, Some(version), "{id}");
+        assert_eq!(record.platform, Some("macos-aarch64"), "{id}");
+        assert_eq!(record.source, "docs/agent-launch-validation.md", "{id}");
+        assert!(record.operation.contains("local stdio MCP call"), "{id}");
+        let report = std::fs::read_to_string(root.join(record.source)).unwrap();
+        let prefix = format!("| {name} {version} | macos-aarch64 | App session:");
+        for part in [
+            "`prompt: completed`",
+            full_access,
+            "`resume: passed`",
+            "`model-lookup: listed`",
+            "`mcp-call: completed`",
+        ] {
+            let found = report
+                .lines()
+                .any(|row| row.starts_with(&prefix) && row.contains(part));
+            assert!(found, "{id}: {part}");
+        }
+    }
+}

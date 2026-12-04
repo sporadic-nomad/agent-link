@@ -471,6 +471,14 @@ format. Versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   model lookups remove them.
   [Profile facts](docs/permissions-and-probes.md#profile-facts)
 
+- The Claude, Codex, OpenCode and Pi profiles' `compatibility()` has a new live-check
+  record for each installed version that a host's finished app-session driver ran:
+  2.1.337, 0.172.0, 2.4.2 and 1.7.0 on `macos-aarch64`. Each covers a prompt, an
+  unattended action, an exact-session reopen with a follow-up, a model lookup and a
+  local stdio MCP call. The report also has Antigravity 1.5.20's run, and the model and
+  effort results in app sessions and terminals.
+  [Finished app paths](docs/agent-launch-validation.md#finished-app-paths)
+
 ### Fixed
 
 - **`ClaudeSession::spawn`, `spawn_with_options` and `spawn_resumed` now refuse a `--` in

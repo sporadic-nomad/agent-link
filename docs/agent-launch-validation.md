@@ -34,7 +34,8 @@ didn't change between these rounds.
   run once. It [looked up models twice](#model-lookup) and sent no prompt.
 
 Every other result comes from the first round. [Some tests have changed since they last
-ran](#changes-since-the-tests-ran).
+ran](#changes-since-the-tests-ran). The [finished app paths](#finished-app-paths) were
+tested separately, on December 4, through a host's own drivers.
 
 ## How the tests ran
 
@@ -255,6 +256,102 @@ Each CLI had one status check.
 Only `claude.ai` and `chatgpt` were confirmed. Treat any other sign-in type as unknown,
 and never treat unknown output as signed out.
 
+## Finished app paths
+
+On **December 4, 2026**, on the same computer, a host app ran its own live tests through
+its finished app-session drivers, settings and launches. They used these versions: Claude
+2.1.337, Codex 0.172.0, OpenCode 2.4.2, Pi 1.7.0 and Antigravity 1.5.20. **Claude had
+updated itself from 2.1.332**, so the Claude results above are for an older version. Each
+test is one agent and one action, run alone, with a temporary database, settings and empty
+working folder, the main account and the user's login shell. The host's background checks
+weren't started, so only the test's own actions ran. Every run ended with no process left
+(`left-running: no`) and no temporary MCP file (`mcp-files-left: no`). Replies, model
+names and logs stayed in the test's memory, and only the fixed labels below were printed.
+
+- **Prompt:** the agent was asked to reply with one word.
+- **Full access:** a harmless action that would otherwise need approval, with the host's
+  full-access launch. **Which tool did it wasn't recorded,** only the outcome: the file, or
+  the value that only the file had. `covered` means that the action happened, the turn
+  completed, and the host got no approval request, and is used only where any tool that
+  could do it needs approval by default. Claude and Codex were asked to create a file in
+  their empty working folder. Claude asks before shell commands and file writes by
+  default, and Codex's own policy for a folder it doesn't trust is read-only with approval
+  for any write ([`config/read`](../src/agent/profiles/codex.rs)). **Pi asks for nothing
+  itself,** so a test extension, passed with `--extension`, asked Pi's `confirm` dialog
+  before each shell command and blocked the command without a yes, as Pi's own
+  `permission-gate` example does. For Pi, `covered` means that the host answered that
+  dialog yes (`approved-by-app: one`) and the file was created. **For OpenCode and
+  Antigravity, full access isn't proven** (`ran-unattended`): the action happened with no
+  request, but it may not have needed one. OpenCode was asked to read a harmless
+  `sample.env`, which its default rules ask about only for its read tool
+  ([above](#opencode-sessions)). Antigravity was asked to create a file, and its default
+  approval rules weren't checked.
+  - **Codex first had to write outside its working folder.** In six runs, its model didn't
+    create that file. It ran a command in only one of them, which ended with exit code 0.
+    The thread reported `dangerFullAccess` and `never` each time. Temporary diagnostics
+    printed only protocol method names, field names and these two values. Writing inside
+    the folder worked.
+- **Resume:** after the first turn, the idle process closed. A follow-up reopened the
+  exact session (`reopened: resume`, `new-session: no`, so no recap), and the agent
+  repeated a word from the first turn. Claude's reopen used
+  [`ResumeCheck::AfterFirstInput`](rpc-and-native-adapters.md#checking-a-resumed-sessions-id-resumecheck).
+- **Model lookup:** the host's own lookup, with its status check. It reports only how many
+  models there were (`several`).
+- **MCP:** a local stdio MCP server, run with the system's Python. Its one tool returns a
+  random word. `completed` means that the server logged one call and the reply had the
+  word.
+- **Version:** each launch record's version, which comes from the host's status check,
+  matched `--version` of the installed program (`record-version: matched`).
+
+| CLI | Platform | Action | Result | Meaning or safe choice |
+| --- | --- | --- | --- | --- |
+| Claude 2.1.337 | macos-aarch64 | App session: prompt, full access, resume, model lookup, MCP | `prompt: completed`, `full-access: covered`, `resume: passed`, `model-lookup: listed`, `mcp-call: completed` | All passed. |
+| Codex 0.172.0 | macos-aarch64 | App session: prompt, full access, resume, model lookup, MCP | `prompt: completed`, `full-access: covered`, `resume: passed`, `model-lookup: listed`, `mcp-call: completed` | All passed, with the file in the working folder. |
+| OpenCode 2.4.2 | macos-aarch64 | App session: prompt, full access, resume, model lookup, MCP | `prompt: completed`, `full-access: ran-unattended` (printed as `covered` before that label was split: `action-done: yes`, `approved-by-app: none`, `refused-by-app: none`), `resume: passed`, `model-lookup: listed`, `mcp-call: completed` | All passed except full access, which isn't proven: the value was read with no request, but the tool that read it wasn't seen, so OpenCode's ask rule for `.env` files may not have applied. The launch had the `OPENCODE_CONFIG_CONTENT` rule. |
+| Pi 1.7.0 | macos-aarch64 | App session: prompt, full access, resume, model lookup, MCP | `prompt: completed`, `full-access: covered`, `resume: passed`, `model-lookup: listed`, `mcp-call: completed` | All passed. Full access: `approved-by-app: one`, `refused-by-app: none`. |
+| Antigravity 1.5.20 | macos-aarch64 | App session: prompt, full access, resume, model lookup | `prompt: completed`, `full-access: ran-unattended` (printed as `covered` before that label was split: `action-done: yes`, `approved-by-app: none`, `refused-by-app: none`), `resume: passed`, `model-lookup: listed` | All passed except full access, which isn't proven: the file was created with no request, but Antigravity's default approval rules weren't checked. Antigravity has no MCP. |
+| Antigravity 1.5.20 | macos-aarch64 | Choose an MCP server for an app session | `mcp: refused-clearly`, `sessions-opened: none` | The host refused it with its fixed error before any process started. |
+| Claude 2.1.337 | macos-aarch64 | App session with `--autocompact 300000`, from the `auto_compact_window` field | `field-in-launch: yes`, `autocompact: accepted`, `autocompact-effect: not-reported` | The turn completed. **This still doesn't show that it takes effect.** |
+
+### Models and efforts
+
+Each check chose a model and an effort that differ from what the same path reported
+without a choice (its baseline), and from the lookup's defaults. They were compared only in
+memory. **Only what the agent itself reported counts,** never that it accepted an
+argument:
+
+- **Claude app session:** Claude Code tells its model the exact model ID that it uses
+  ("The exact model ID is …", in 2.1.337's system prompt), so the reply to a question
+  about it is Claude's own report. Nothing in a session reports the effort.
+- **Pi app session:** Pi writes the provider, model and thinking level of each assistant
+  message to its session file. Only the files of the test's own folder were read.
+- **Terminals:** the screen of the host's managed terminal, read through the host and
+  closed right after. This is the only time that these tests opened agent terminals. The
+  host's terminals answer recognised startup dialogs themselves (trust, full access, and
+  Codex's update prompt, steered to *Skip*), possibly before a screen was read, so the
+  check could stop only on what stayed on screen. **The developer decided that the
+  terminal results stand** with this behaviour.
+- **Matching is by whole ID only,** with any `[…]` suffix. A chosen name inside a longer
+  reported ID, such as an alias inside the full model ID, isn't a match
+  (`chosen-name-inside-an-id` says whether there was one). **An effort `matched` needs the
+  lookup's default effort for the chosen model,** because a baseline of another model
+  doesn't show what the chosen one would use. Claude's two checks and Pi's app session
+  were first run with looser rules, and were run again once with these; the rows below
+  are from the second runs, except where a row says otherwise.
+
+| CLI | Platform | Action | Result | Meaning or safe choice |
+| --- | --- | --- | --- | --- |
+| Claude 2.1.337 | macos-aarch64 | App session with a chosen model and effort | `baseline-model: not-reported`, `record-choice: matched`, `model: not-reported`, `chosen-name-inside-an-id: no`, `effort: not-reported` | Neither Claude's reply without a choice nor its reply with one named a listed model by its whole ID. Nothing reports the effort. |
+| Pi 1.7.0 | macos-aarch64 | App session with a chosen model and thinking level | `baseline: reported`, `candidate: refused-by-provider`, `record-choice: matched`, `model: matched`, `effort: matched` | First run. The model is used. Its thinking level was counted before an effort needed the model's default, so it isn't confirmed. Pi reported a provider error for the first model tried, and the cause wasn't recorded. The next model, of the same provider, worked. **The second run** got `baseline: reported`, then `candidate: refused-by-provider` for all three models tried, and stopped with `choice: none-usable`, so it didn't recheck the thinking level. |
+| Claude 2.1.337 | macos-aarch64 | Terminal with a chosen model and effort | `checked-version: matched`, `baseline-model: reported`, `baseline-effort: ambiguous`, `model: matched`, `effort: not-reported` | The model is used. The screen didn't show one effort that the check could compare. The screen before the choice had the word `error` (`baseline-screen-error: yes`); the one after it didn't. |
+| Codex 0.172.0 | macos-aarch64 | Terminal with a chosen model and effort | `baseline-model: reported`, `baseline-effort: reported`, `model: not-reported`, `effort: not-reported` | The screen had Codex's banner, but no listed model or effort near it. |
+| Pi 1.7.0 | macos-aarch64 | Terminal with a chosen model and effort | `terminal: unexpected-screen` on the first screen, twice; the second run: `checked-version: matched`, `unexpected-marker: update available` | Not checked. Both times the terminal was closed at once, before any choice. On the second run, Pi's first screen said that an update was available. Pi wasn't updated. |
+
+**No control gave `different`, so none was turned off.** The developer decided that the
+controls with `not-reported` (Claude's app-session model and effort, Claude's terminal
+effort, Codex's terminal model and effort) stay on. Pi's app-session thinking level isn't
+confirmed, and Pi's terminal isn't checked.
+
 ## Help text for the options used
 
 Each entry is the exact `--help` text from the version above, with line breaks and
@@ -345,6 +442,9 @@ The tests use real accounts and delete only their own temporary folders. The CLI
   its own temporary folder.
 - **Antigravity:** one session with no prompt in its normal home. The sandboxed sessions
   could write only to temporary folders.
+- **The finished app paths:** each test's sessions, threads and Pi session files, with
+  short harmless turns. The Claude terminals could save its full-access warning choice and
+  trust for their temporary folders.
 - **Any CLI:** logs, caches, usage records and refreshed sign-ins.
 
 ## Not tested
@@ -354,8 +454,8 @@ The tests use real accounts and delete only their own temporary folders. The CLI
   and `--no-session` take effect
 - Claude's resume order with hooks off but other customisations on. Safe mode turns off
   both.
-- `ResumeCheck::AfterFirstInput` with a real Claude. The test that sent a message used the
-  raw transport.
+- `ResumeCheck::AfterFirstInput` with Claude 2.1.332. It was used only with 2.1.337,
+  [through a host's driver](#finished-app-paths).
 - Changing a resumed Codex thread's model or effort with thread parameters
 - `OPENCODE_CONFIG_CONTENT` with any other action (such as edits, shell commands, web
   access or MCP), another agent or a nested subagent, together with other settings,
@@ -367,10 +467,10 @@ The tests use real accounts and delete only their own temporary folders. The CLI
 - Changing a model or effort through ACP. A later, separate check did this
   [in a sandboxed Antigravity session](antigravity-validation.md#models-effort-and-modes-1520),
   without a prompt.
-- Antigravity with a real key, a prompt using a key, its provider setting in a real home, a
-  restored session or its full-access setting
-- Pi sessions, interactive terminals, Cursor, and full MCP connections. The marker servers
-  only create a file.
+- Antigravity with a real key, a prompt using a key or its provider setting in a real home.
+  Its default approval rules, without the full-access setting.
+- Cursor, OpenCode and Antigravity terminals, and HTTP MCP servers. Any action in a
+  terminal: the [terminal checks](#models-and-efforts) only read the first screen.
 - Any sign-in type except the two listed above
 
 ## Run one check again

@@ -337,6 +337,16 @@ impl AgentProfile for PiProfile {
             rpc_launch: Support::Supported,
             login_check: Support::Unsupported,
             evidence: &[
+                // A host's finished app-session driver, on the installed version.
+                Evidence {
+                    operation: "host app session: prompt, unattended action with an \
+                                extension's confirm dialog answered yes, exact-session reopen \
+                                with one follow-up, model lookup and a local stdio MCP call",
+                    kind: EvidenceKind::LiveCheck,
+                    cli_version: Some("1.7.0"),
+                    platform: Some("macos-aarch64"),
+                    source: "docs/agent-launch-validation.md",
+                },
                 Evidence {
                     operation: "interactive session assistant stop candidate",
                     kind: EvidenceKind::CapturedTranscript,

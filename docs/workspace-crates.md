@@ -32,7 +32,15 @@ agent-link-config = { path = "../agent-link/config" }
 - **App sessions need `RpcOverrides::launcher`**, because hosts always choose the program. The other controls need their own override.
 - **OpenCode's terminals don't offer a model.** The profile's `-m` comes from 1.18.21's help. In 2.4.2's help, only the `mini` and `run` subcommands have it, and terminals use neither. The profile's own terminal launches still add `-m` if a model is chosen, and what 2.4.2 does with it hasn't been tested.
 - **Codex app sessions use the launch's model and effort only in new threads.** A resumed thread keeps its saved ones (0.172.0). The host must also send them in its thread parameters, which hasn't been tested live.
-- **Offering a model or effort doesn't mean that the CLI was seen to use it.** Claude's, Codex's and Pi's options come from the help or source of versions 2.1.327, 0.170.0 and 1.5.2, and the tests check only the arguments. **The one exception is the model and effort in new Codex app session threads**, which were [tested live](agent-launch-validation.md) with 0.172.0. Nothing in terminals, or in Claude's or Pi's app sessions, has been tested live.
+- **Offering a model or effort doesn't mean that the CLI was seen to use it.** Claude's, Codex's and Pi's options come from the help or source of versions 2.1.327, 0.170.0 and 1.5.2, and the tests check only the arguments. Some were also [tested live](agent-launch-validation.md#models-and-efforts), and counted only when the agent itself reported what it used:
+
+  | Agent and version | App session | Terminal |
+  | --- | --- | --- |
+  | Claude 2.1.337 | model and effort `not-reported` | model `matched`, effort `not-reported` |
+  | Codex 0.172.0 | model and effort `matched`, in new threads only (see above) | model and effort `not-reported` |
+  | Pi 1.7.0 | model `matched`, effort not confirmed (a recheck found no model the provider accepted) | not checked: Pi's first screen said that an update was available, so the terminal was closed |
+
+  No control gave `different`, so none was turned off, and the developer decided that the `not-reported` ones stay on. `not-reported` doesn't mean that a choice is ignored, only that the agent didn't show it.
 - **Efforts** come from `AgentProfile::efforts`, or from `Driver::with_efforts` if the host sets its own. Each transport leaves out any that its launches refuse. The model itself may support fewer.
 - **`untested`** is set if the host says so, or if the profile's `compatibility()` has no evidence. Evidence covers only what it records, so `false` doesn't mean that everything was tested.
 - **If a profile refuses the model name `model`**, for example because it needs `provider/model`, set another one to try with `Driver::with_sample_model`.
