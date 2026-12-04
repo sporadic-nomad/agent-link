@@ -538,7 +538,13 @@ for (id, report) in &reports {
 - **`ProbeMode::LoginShell` (default):** on Unix runs through `<shell> -l -i -c` (or `<shell> -c` for `sh`); startup files may alter `PATH`, `cwd`, or env (`ContextDiagnostic::ShellMayOverrideContext`), and aliases/functions have no resolved executable path. The shell never gets an inherited `SHELLOPTS`, unless the policy sets it: with `xtrace`, Bash would print what its startup files run, values included, into `version_output`. A startup file can still export one. On Windows, resolves directly on `PATH`/`PATHEXT`.
 - **`ProbeMode::Direct`:** resolves launchers directly using `env.effective_path()` in `cwd` and populates `ProbeObservation::executable` (reused for the login check). An inherited `SHELLOPTS` is passed on.
 - **`EnvPolicy`:** the full policy (`inherit: false`, `set`, `remove`, `path_prepend`) is applied to both `--version` and login-check commands.
-- **Bounds:** each stream retains at most **8 KiB** while draining excess output. Truncated or invalid UTF-8 login output forces `signed_in` to `None`. Timeout kills the process group/tree and reaps up to ~2 s.
+- **Bounds:** each stream retains at most **8 KiB** while draining excess output.
+  Truncated or invalid UTF-8 login output forces `signed_in` to `None`. On Unix, teardown
+  signals the owned process group even after the direct child exits. On Windows, teardown
+  attempts best-effort tree cleanup with `taskkill` and skips it when the direct child's
+  exit is already confirmed. Descendants may survive. Teardown can add up to about 2
+  seconds waiting for the direct child to be reaped, plus a `taskkill` round trip on
+  Windows when attempted.
 - **Privacy:** `ProbeReport`'s `Debug` impl redacts `version_output`, and `[probe-agents]` logs never include version output, login output, or environment values.
 - **Version only:** `ProbeOptions::version_only` runs only `--version`, never the login check. Both kinds of probe use it. The default is `false`.
 
@@ -597,8 +603,9 @@ println!("{:?}: {:?}", report.readiness, report.sign_in_method);
   matches Codex's signed-out text, for example. **Text that startup files print only before
   the login check can still be mistaken for its answer.**
 - **Processes left running:** on Unix, a check doesn't wait for a process that a startup
-  file or the CLI leaves running, even if it keeps the output open. A lookup works in the
-  same way. After the program exits, the check waits up to 0.2 seconds before it kills the
+  file or the CLI leaves running, beyond a short grace period for the output to close.
+  A captured model list command uses the same grace period. After the program exits,
+  the check waits up to 0.2 seconds before it signals the
   process group, and then up to 0.5 seconds more. Neither wait goes past the timeout. **A
   process that moved to another group or session isn't killed.** The grouped probes still
   wait for the output to close, and so does every check on Windows.
@@ -719,12 +726,18 @@ The profile's ID chooses the lookup:
   the folders above. **It's always set for OpenCode, even if the target sets or removes it,**
   and startup files can't change it. **The CLIs can still run anything else that a user has set up, and
   nothing shows that saved history is turned off.**
-- **Time:** there's one deadline for the whole lookup, 30 seconds by default, with up to a
-  few seconds more to clean up. The agent's process group is always killed at the end, or
-  its process tree on Windows. **A process that moved to another group or session isn't.**
-  Lookups that use a list command don't wait for a process that's left running, except on
-  Windows. If it was still passing on the output, whole rows can be missing, but none is
-  cut off.
+- **Time and cleanup:** the whole lookup shares one deadline, 30 seconds by default, with
+  additional time for teardown. On Unix, teardown signals the owned process group even
+  after the direct child exits. Descendants that move to another process group or session
+  can survive. Captured list commands give output pipes only a short grace period to
+  close after the direct child exits. If another process was relaying output, complete
+  rows can be missing. A partial final row makes the lookup fail.
+  On Windows, teardown attempts a best-effort process-tree kill and skips it when the
+  direct child's exit is already confirmed. Descendants can outlive the lookup.
+  Captured list commands wait up to the deadline for both output pipes to close.
+  The [Claude](rpc-and-native-adapters.md#launch--lifecycle-claudesession) and
+  [Codex](rpc-and-native-adapters.md#lifecycle--methods-codexappserver) lookups close their
+  native RPC sessions.
 - **Limits:** stdout can be up to 1 MiB. For Claude and Codex, that covers everything they
   print, not only one message or page. Nothing over the limit is parsed. Stderr is never
   read for a list. There can be up to 1,000 different models, and up to 20 Codex pages. **An

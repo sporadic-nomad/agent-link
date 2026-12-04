@@ -204,9 +204,9 @@ impl Drop for Owner {
 }
 
 /// Runs `cmd` and keeps up to `limit` bytes of each stream. `Ok(None)` means it or its
-/// output didn't finish in time. On Unix, it runs in its own session, and its process group
-/// is always killed at the end. A process that left that group isn't. On Windows, its
-/// process tree is killed unless it has already exited.
+/// output didn't finish in time. On Unix, it runs in its own session, and teardown signals
+/// the owned process group. Descendants that leave the group can survive. On Windows,
+/// teardown attempts a best-effort process-tree kill unless the child's exit is confirmed.
 #[cfg(any(test, feature = "probe"))]
 pub(crate) fn capture(
     cmd: Command,

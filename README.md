@@ -528,7 +528,9 @@ fails to spawn. If the host working directory cannot be read, detailed readiness
 inconclusive. `probe_profile_detailed` checks one instance instead: it uses the program
 from `find_program`, and startup files can't change the environment that the host sets or
 removes. With `probe-models`, `probe_models` asks that instance's agent for its models,
-without sending a prompt. A successful version probe does not certify a native protocol or a future CLI release. See
+without sending a prompt. On Windows, probe and model lookup descendants can survive teardown,
+including when the direct child exits first. A successful version probe does not certify
+a native protocol or a future CLI release. See
 [compatibility and probe diagnostics](docs/permissions-and-probes.md#profile-compatibility-metadata-compatibility).
 
 ## Platforms

@@ -482,6 +482,11 @@ format. Versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### Fixed
 
+- Corrected the documented cleanup scope for probes and model lookups. Windows
+  process-tree cleanup is best effort and is skipped when the direct child's exit
+  is already confirmed. Descendants can survive the lookup or check.
+  [Permissions & Probes](docs/permissions-and-probes.md#looking-up-models-probe_models)
+
 - **`ClaudeSession::spawn`, `spawn_with_options` and `spawn_resumed` now refuse a `--` in
   the launch's arguments when they're given a resume ID**, with `Error::InvalidInput` and
   before starting anything. They add `--resume=ID` last, so after a `--`, Claude read it as

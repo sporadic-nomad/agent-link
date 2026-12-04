@@ -31,9 +31,12 @@
 //! **Bounds**: each command has a timeout and retains at most 8 KiB per output stream,
 //! draining excess bytes. Truncated/invalid UTF-8 login output is inconclusive. Commands
 //! have null stdin, Unix runs in a new session and Windows suppresses console windows.
-//! Teardown kills the process group/tree; an escaped descendant may retain a detached
-//! reader until it closes its pipe. Windows tree cleanup uses the existing best-effort
-//! taskkill helper. Probes are synchronous and run one worker per supplied profile.
+//! On Unix, teardown signals the owned process group even if the direct child has
+//! exited. Descendants that move to another process group or session can survive.
+//! On Windows, teardown attempts best-effort tree cleanup with `taskkill` and skips it
+//! when the direct child's exit is already confirmed. A descendant can survive and
+//! keep output pipes open until the timeout. Capture closes its pipes when it returns.
+//! Probes are synchronous and run one worker per supplied profile.
 //!
 //! **Logging**: every outcome, prefixed `[probe-agents]` (see [`probe_agents`]).
 //!

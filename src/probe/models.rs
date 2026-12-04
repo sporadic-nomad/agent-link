@@ -251,11 +251,17 @@ type Result<T, E = ModelProbeError> = std::result::Result<T, E>;
 ///   include any output. Logs, prefixed `[probe-models]`, have the profile's ID, the result
 ///   and the time taken, as well as the usual RPC messages.
 ///
-/// This blocks for up to the deadline, plus up to a few seconds to clean up. The agent's
-/// process group is always killed, or its process tree on Windows. **As for the checks, a
-/// process that moved to another group or session isn't.** A list command doesn't wait for
-/// a process that's left running, except on Windows. If that process was still passing on
-/// the output, rows can be missing, but a row is never cut off.
+/// This blocks until the lookup finishes or reaches its deadline, with additional time
+/// for teardown. On Unix, teardown signals the owned process group even after the direct
+/// child exits. Descendants that move to another process group or session can survive.
+/// A captured list command gives its output pipes only a short grace period to close
+/// after the direct child exits. If another process was relaying output, complete rows
+/// can be missing. A partial final row makes the lookup fail.
+///
+/// On Windows, teardown attempts a best-effort process-tree kill and skips it when the
+/// direct child's exit is already confirmed. Descendants can outlive the lookup.
+/// Captured list commands wait up to the deadline for both output pipes to close.
+/// The Claude and Codex lookups use [RPC child teardown](crate::rpc::RpcChild).
 ///
 /// # Errors
 ///
