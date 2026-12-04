@@ -170,6 +170,47 @@ model, effort and extra arguments that every agent has. See
 - Registration refuses targets that the launch manages, and anything that
   `check_user_args` or `check_user_env` refuses.
 
+### MCP servers
+
+An agent gets MCP servers only where its profile maps them. `AgentProfile::mcp_backend`
+takes a `ToolTransport` (`Pty` or `Rpc`) and returns an `McpBackend`, or `None` (the
+default), which means no MCP there. Return one only for a transport where a test showed
+that the agent uses it. See [Application CLI and MCP Tools](application-tools.md) for each
+mapping.
+
+| `McpBackend` | How the agent gets its servers |
+| --- | --- |
+| `Codex` | `-c mcp_servers.<name>=...` options. Values are only in the agent's environment |
+| `Claude` | A private JSON file, passed with `--mcp-config` |
+| `Pi` | A private `--extension` that registers each server |
+| `Acp` | `mcpServers` in each ACP session request. HTTP servers need the agent to advertise `mcpCapabilities.http`. Never on terminals |
+
+The registry sets each transport's `mcp` from this, and a settings UI offers MCP only where
+it's `true`.
+
+- **Shared limits** apply to every agent, and a save that breaks one is refused: at most
+  `MAX_TOOLS` (64) servers in a launch, `MAX_CONFIGURATION_BYTES` (64 KiB) of their text,
+  `MAX_MCP_NAME_BYTES` per name, `MAX_MCP_ARGS` arguments and `MAX_NAMED_VALUES`
+  variables or headers per server, absolute programs and exact URLs.
+- **Each backend's own rules** are in `AgentTools::check_backend`, which creates no files.
+  Claude and Pi refuse `${`, Pi also refuses values that it would expand and names that
+  differ only in `-` and `_`, and Codex refuses two servers that give one variable different
+  values. `agent-link-config` also refuses a Codex server variable that the launch, the
+  instance or a driver field decides. **A conflict never stops a save.** The
+  instance's snapshot has an `mcp_conflict` error that names the servers, and only its app
+  sessions and terminals fail until one is turned off for it or changed. Rules that need a
+  secret value are checked again at launch (`MaterializeError::McpConflict`), which names
+  only the servers.
+- **Only app sessions and terminals get servers.** Version and status checks, model lookups
+  and sign-ins never do, so a conflict never stops them.
+- **The launch owns the private files.** Keep the `RpcSpawn`, or a terminal's `LaunchPlan`,
+  until the agent's process has ended. The files are removed after that.
+- **A new backend** is a change to `agent-link` (`src/tools/`), not to a profile.
+
+Test a new mapping in `tests/tool_attachments.rs` (the arguments and files that it
+produces, and its own rules), and its settings in `config/tests/mcp.rs` and
+`config/tests/drivers.rs` (where `mcp` is offered).
+
 ---
 
 ## 5. No UI changes for supported field types
@@ -199,6 +240,7 @@ fail. See [Testing Conventions](recipes-and-troubleshooting.md#testing-conventio
 | Model lookup | `src/probe/models/tests.rs` | The arguments and variables, and the parser on recorded output, through a stub program |
 | Sign-in check | `tests/probe_agents.rs` | Signed in, signed out and unknown, through a stub program |
 | Driver and fields | `config/tests/drivers.rs`, `config/tests/contract.rs` | The descriptor, its transports, efforts and fields, and the settings JSON |
+| MCP | `tests/tool_attachments.rs`, `config/tests/mcp.rs` | What each backend gets and refuses, and which transports offer it |
 | Protocol | `tests/support/fake_agent/` | A scripted stand-in for the CLI (`test-support` feature) |
 | Live checks | `tests/*_live.rs`, `#[ignore]` | The real CLI. **These use real accounts and can write the CLI's own files**, so run them only on purpose, in an isolated environment |
 

@@ -256,7 +256,7 @@ pub enum SettingsMutation {
         transport: McpTransportChange,
     },
     /// Removes an MCP server, and turns it on again for each instance that turned it off.
-    /// Node settings that name it aren't changed, and their launches fail.
+    /// A host's saved server lists that name it aren't changed, and their launches fail.
     RemoveMcpServer {
         /// The server.
         server_id: McpServerId,

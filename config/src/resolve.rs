@@ -146,10 +146,10 @@ pub enum ResolveError {
     /// A nonempty MCP subset was requested on a transport without support.
     #[error("MCP servers cannot be selected on this transport")]
     UnsupportedMcp,
-    /// A node's MCP subset names a server that doesn't exist, such as a removed one.
+    /// A launch's MCP subset names a server that doesn't exist, such as a removed one.
     #[error("the MCP server {0} doesn't exist")]
     MissingMcpServer(McpServerId),
-    /// A node's MCP subset names a server that's off, or off for this instance.
+    /// A launch's MCP subset names a server that's off, or off for this instance.
     #[error("the MCP server {0} is turned off for this agent")]
     DisabledMcpServer(McpServerId),
 

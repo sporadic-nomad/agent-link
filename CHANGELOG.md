@@ -25,7 +25,7 @@ format. Versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   snapshot shows an `mcp_conflict` that names each conflicting server on each affected
   instance, and only its sessions and terminals fail. Codex servers can't set variables
   that its launch, the instance or its driver's fields decide. Claude, Codex and Pi have
-  MCP in app sessions and terminals, and OpenCode in app sessions. A node's subset must
+  MCP in app sessions and terminals, and OpenCode in app sessions. A launch's subset must
   name servers that are on for its instance (`MissingMcpServer`, `DisabledMcpServer`).
   Launches read the secret values up to the shared size, check everything again
   (`MaterializeError::McpConflict`) and own the private files until the process ends. A
