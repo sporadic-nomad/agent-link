@@ -58,12 +58,11 @@ labels, paths, values or invalid IDs, and `Debug` output hides saved values. **S
 errors can repeat values, even secrets.** If you read any of these types yourself, never
 log or return its errors.
 
-The crate needs Rust 1.85 and uses `agent-link`'s `probe-models` feature for profile launches, RPC and probes. **It can't be
-published until an `agent-link` release has the APIs it uses**, so use a path or Git
-dependency for now:
+The crate requires Rust 1.85 and uses `agent-link` 0.4 for profile launches, RPC and probes.
+Add it to your dependencies with
 
 ```toml
-agent-link-config = { path = "../agent-link/config" }
+agent-link-config = "0.1"
 ```
 
 The [manual](https://github.com/sporadic-nomad/agent-link/blob/main/docs/workspace-crates.md#agent-link-config-config)

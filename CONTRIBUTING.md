@@ -242,12 +242,11 @@ Publication is a separate, explicit decision. Local validation does not publish.
 5. Publish to the chosen registry and create a version tag only after the explicit
    publication decision, then verify the registry artifact and generated docs.
 
-`agent-link-config` has publishable metadata, **but it can't be published until an
-`agent-link` release has the APIs it uses.** Version 0.3.1 doesn't have them. Publish that
-release first, raise the version in `config/Cargo.toml` to match, and then run
-`cargo publish --locked --dry-run -p agent-link-config`. Until then, the gate only lists
-the files in its archive, which must be its own source, tests, README and license.
-Publishing it needs its own decision.
+Set the `agent-link` requirement in `config/Cargo.toml` to the release that supplies
+its APIs. Verify both archives together with `cargo publish --locked --dry-run -p agent-link -p agent-link-config`.
+Publish core first. Once crates.io indexes it, run `cargo publish --locked --dry-run -p agent-link-config`
+against that registry release before publishing config. Inspect config's archive for its own
+source, tests, README and license. Each crate needs an explicit publication decision.
 
 The supervisor, daemon and HTTP packages have `publish = false`. Publishing one requires a separate
 decision, native platform validation and review of its ownership/runtime boundaries.

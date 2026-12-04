@@ -6,6 +6,13 @@ format. Versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
+## [0.4.0] — 2026-12-05
+
+This release also introduces `agent-link-config` 0.1.0. When migrating from core 0.3.1,
+add `modes` and `config_options` to exhaustive `acp::Snapshot` literals, or use
+`..Default::default()`. Pass an `RpcSpawnSpec` directly to adapter constructors if an
+explicit `.into()` becomes ambiguous.
+
 ### Added
 
 - `agent-link::tools` has pure checks that create no files: `McpServer::check` and
@@ -367,7 +374,7 @@ format. Versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   values stay. All of a save's secret writes share one 30-second limit, so a save with
   several new values never waits longer than one could. A saturated worker still accepts
   removals, and
-  unsupported Keychain builds reject new credentials before reserving journal entries. **It can't be published until an `agent-link` release has the APIs it uses.**
+  unsupported Keychain builds reject new credentials before reserving journal entries.
   [Guide](docs/workspace-crates.md#agent-link-config-config)
 - `AgentProfile::default_config_dir` gives the config folder that the CLI uses if
   `config_dir_env` isn't set, as a path in the home folder. Claude, Codex and Pi have one,

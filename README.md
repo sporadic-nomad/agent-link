@@ -14,7 +14,7 @@ The crate has no UI and no host-framework dependency: a desktop app, a TUI or a 
 harness renders the byte stream itself and drives the agent through a synchronous,
 thread-backed API. Async adapters for Tokio sit behind a feature.
 
-**Version: 0.3.1.** A standalone library for desktop apps, TUIs, services and
+**Version: 0.4.0.** A standalone library for desktop apps, TUIs, services and
 test harnesses. Before 1.0, minor releases may introduce breaking API changes. See the
 [user manual](docs/README.md) for usage guides, or
 [release preparation](CONTRIBUTING.md#release-preparation) for publication requirements.
@@ -64,8 +64,7 @@ copying retained replay (and without cloning screen text in the metadata variant
 See [replay recovery](docs/async-and-presentation.md#session-logging--replay-recovery)
 for cursor scope and file-log lifetimes.
 
-The workspace also contains four separate crates. None has been published, and all of them
-leave core dependencies, default features and Drop behavior unchanged.
+The workspace also contains four separate crates with independent dependencies.
 `agent-link-config` holds [agent settings and versioned secrets](docs/workspace-crates.md#agent-link-config-config).
 It resolves roles and layered overrides into launch records and redacted previews. Follow-ups can replay the same choices against their bound instance. Its settings store prepares account-checked [launches and probes](docs/workspace-crates.md#starting-an-instance) and reports newly blocked versions during status checks. MCP edits check the shared attachment rules. The snapshot reports shared and agent-specific conflicts for each affected instance. Its sessions and terminals check the selected servers before attaching them, including the secret values. Standalone program discovery skips configured secrets. The store can retire a credential while the secret backend is busy.
 Its [status coordinator](docs/workspace-crates.md#status-and-model-checks) refreshes launch evidence and shares model results across engines using the canonical executable and the last readable CLI version. A temporary status failure preserves outstanding model refresh requests.
@@ -77,9 +76,9 @@ Add the crate from crates.io:
 
 ```toml
 [dependencies]
-agent-link = "0.3" # screen + agent
-# agent-link = { version = "0.3", default-features = false }
-# agent-link = { version = "0.3", features = ["rpc", "probe", "tokio"] }
+agent-link = "0.4" # screen + agent
+# agent-link = { version = "0.4", default-features = false }
+# agent-link = { version = "0.4", features = ["rpc", "probe", "tokio"] }
 # Optional native/presentation features: "acp", "claude", "codex", "approvals", "observers", "transcript"
 # Add "tools" for application CLI/MCP attachments.
 ```

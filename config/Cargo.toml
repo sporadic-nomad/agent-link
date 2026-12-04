@@ -6,7 +6,6 @@ edition = "2024"
 rust-version = "1.85"
 description = "Agent settings for applications built on agent-link: what each agent supports, its form fields, the host's roles, and the saved settings."
 license = "MIT"
-# Not possible until an agent-link release has the APIs this crate uses.
 publish = ["crates-io"]
 readme = "README.md"
 repository = "https://github.com/sporadic-nomad/agent-link"
@@ -19,7 +18,7 @@ include = ["/src/**", "/tests/**", "/Cargo.toml", "/README.md", "/LICENSE", "!**
 [dependencies]
 # Profile launch builders, owned RPC launches, version checks, model lookups, and MCP
 # attachments with their shared limits.
-agent-link = { version = "0.3.1", path = "..", default-features = false, features = ["probe-models", "serde", "tools"] }
+agent-link = { version = "0.4.0", path = "..", default-features = false, features = ["probe-models", "serde", "tools"] }
 # Random IDs for new accounts. `agent-link` uses the same version; MSRV 1.85.
 getrandom = "0.4"
 serde = { version = "1", features = ["derive"] }

@@ -47,8 +47,7 @@ that the host implements (`SettingsStore`). Its launch resolver selects an insta
 overrides and builds redacted previews and conversation bindings without reading secrets.
 The crate also creates private account folders and manages versioned secrets. Its secret worker starts lazily.
 Use the repository's journal guards across engines, and call `start_secret_recovery()` at host startup. Its materializer uses `agent-link`'s `probe-models` feature for RPC, PTYs and checks. Pass each resolved launch to `SettingsStore::materialize` immediately before use. Use one `StatusCoordinator` per engine to schedule readiness and model checks. Its three workers start checks on explicit triggers, and model-cache writes compare both the settings revision and the previous row. Use one `SnapshotPublisher` per service for the UI's JSON, and read its input with `StatusCoordinator::observe`. Like the core, it must stay generic: hosts supply every
-role, label, folder and service name. It can't be published until an `agent-link` release
-has the APIs it uses.
+role, label, folder and service name. Publish its required `agent-link` version first.
 
 The workspace-only `agent-link-supervisor` crate owns durable coordination policy:
 SQLite intent/receipt persistence, lifetime ownership locks, runtime birth/unload fences,
