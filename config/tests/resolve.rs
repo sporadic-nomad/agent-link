@@ -45,7 +45,10 @@ struct Fixture {
 }
 impl Fixture {
     fn new() -> Self {
-        let mut registry = DriverRegistry::builtin_on(Platform::new("fixture", "cpu"));
+        Self::with_builtins(DriverRegistry::builtin_on(Platform::new("fixture", "cpu")))
+    }
+
+    fn with_builtins(mut registry: DriverRegistry) -> Self {
         let robot = TestProfile {
             config_dir: Some("ROBOT_HOME"),
             keys: &["API_KEY"],
@@ -584,6 +587,72 @@ fn argument_conflicts_reject_both_the_launch_and_the_edit_without_writing() {
         // Repair this setting even if a different instance has a saved problem.
         store.mutate(change(Value::Null), &ctx).unwrap();
     }
+}
+
+#[test]
+fn wrapped_builtin_argument_errors_hide_private_values() {
+    let registry = DriverRegistry::builtin_wrapped(Platform::new("fixture", "cpu"), |profile| {
+        if profile.id() == "pi" {
+            Arc::new(TestProfile {
+                private_arg_error: Some("--opaque="),
+                ..TestProfile::full("pi")
+            })
+        } else {
+            profile
+        }
+    });
+    let mut f = Fixture::with_builtins(registry);
+    let args = format!("--opaque={PRIVATE}");
+    f.edit("pi").extra_args = Some(args.clone());
+    let problem = ArgumentProblem::Conflict("the registered agent refuses these arguments".into());
+    for transport in [AppSession, Terminal] {
+        assert_eq!(
+            f.get(direct("pi"), transport, &[], None).unwrap_err(),
+            ResolveError::Arguments(problem.clone())
+        );
+    }
+
+    let repo = MemoryRepository::with_row(9, serde_json::to_string(&f.settings).unwrap());
+    let store = SettingsStore::new(f.host.clone(), repo);
+    let snapshot = SnapshotPublisher::with_epoch("test")
+        .publish(store.host(), || {
+            Ok::<_, LoadError>(ObservedSettings::new(store.load()?, true))
+        })
+        .unwrap();
+    let AgentSettingsSnapshot::Ready(snapshot) = snapshot else {
+        panic!("expected ready settings");
+    };
+    let pi = snapshot
+        .instances
+        .iter()
+        .find(|row| row.id == id("pi"))
+        .unwrap();
+    assert_eq!(pi.previews.len(), 2);
+    for preview in pi.previews.values() {
+        assert!(matches!(
+            preview,
+            PreviewSnapshot::Error { code: PreviewErrorCode::ExtraArguments, message }
+                if !message.contains(PRIVATE)
+        ));
+    }
+
+    let err = edit_extra(&f, "pi", Some(&args)).unwrap_err();
+    assert!(matches!(
+        &err,
+        MutationError::Rejected {
+            problem: ChangeProblem::Arguments(rejected), ..
+        } if *rejected == problem
+    ));
+    let ui = AgentSettingsError::from_mutation(&err).unwrap();
+    assert_eq!(ui.code, ErrorCode::Invalid);
+    assert_eq!(ui.field.as_deref(), Some("extra_args"));
+    assert!(!serde_json::to_string(&ui).unwrap().contains(PRIVATE));
+
+    // The other built-ins passed through unchanged and keep their specific diagnostics.
+    f.edit("claude").extra_args = Some(format!("--model={PRIVATE}"));
+    let err = f.get(direct("claude"), Terminal, &[], None).unwrap_err();
+    assert!(err.to_string().contains("--model"));
+    assert!(!format!("{err:?}{err}").contains(PRIVATE));
 }
 
 #[test]

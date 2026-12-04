@@ -96,7 +96,7 @@ pub struct DriverDescriptor {
     pub(crate) version_line: Option<crate::version::VersionLine>,
     // Only built-in argument diagnostics are audited for display.
     #[serde(skip)]
-    pub(crate) builtin: bool,
+    pub(crate) audited_argument_errors: bool,
     /// The profile's ID, which is also the ID of the driver's built-in instance.
     pub id: String,
     /// The agent's name for people.
@@ -152,7 +152,7 @@ pub struct Driver {
     fields: Vec<FieldDescriptor>,
     /// `None` means the ones that the profile lists.
     efforts: Option<Vec<String>>,
-    builtin: bool,
+    audited_argument_errors: bool,
     sample_model: String,
     terminal: bool,
     terminal_model: bool,
@@ -167,7 +167,7 @@ impl Driver {
             fields: Vec::new(),
             version_line: None,
             efforts: None,
-            builtin: false,
+            audited_argument_errors: false,
             sample_model: "model".into(),
             terminal: true,
             terminal_model: true,
@@ -234,7 +234,6 @@ impl Driver {
     fn builtin(profile: Arc<dyn AgentProfile>) -> Self {
         let id = profile.id().to_owned();
         let mut driver = Self::new(profile);
-        driver.builtin = true;
         use crate::version::VersionLine;
         driver = match id.as_str() {
             "claude" => driver.with_version_line("", " (Claude Code)"),
@@ -382,7 +381,7 @@ impl Driver {
                 if Platform::new(os, arch) == platform)
         });
         Ok(DriverDescriptor {
-            builtin: self.builtin,
+            audited_argument_errors: self.audited_argument_errors,
             version_line: self.version_line,
             id: id.to_owned(),
             display_name: profile.display_name().to_owned(),
@@ -447,7 +446,8 @@ impl DriverRegistry {
     /// The built-in drivers, with each profile passed through `wrap` first. The driver keeps
     /// the built-in version line and fields for the wrapped profile's ID. Live validation
     /// tests use this to give a profile facts it doesn't have yet, such as separation
-    /// evidence. `wrap` must keep each profile's ID.
+    /// evidence. `wrap` must keep each profile's ID. Settings errors use fixed text
+    /// for free-form argument errors from replacement profiles.
     pub fn builtin_wrapped(
         platform: Platform,
         mut wrap: impl FnMut(Arc<dyn AgentProfile>) -> Arc<dyn AgentProfile>,
@@ -458,14 +458,17 @@ impl DriverRegistry {
         };
         for profile in profiles::builtin() {
             let id = profile.id().to_owned();
-            let wrapped = wrap(profile);
+            let wrapped = wrap(Arc::clone(&profile));
             assert_eq!(
                 wrapped.id(),
                 id,
                 "a wrapped built-in profile changed its ID"
             );
+            let audited_argument_errors = Arc::ptr_eq(&profile, &wrapped);
+            let mut driver = Driver::builtin(wrapped);
+            driver.audited_argument_errors = audited_argument_errors;
             registry
-                .register(Driver::builtin(wrapped))
+                .register(driver)
                 .expect("the tests register every built-in driver");
         }
         registry

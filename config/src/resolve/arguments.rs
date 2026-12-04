@@ -194,7 +194,7 @@ fn check_profile(
             agent_link::Error::ManagedArgument(name) => {
                 return ArgumentProblem::Reserved(name.into());
             }
-            agent_link::Error::InvalidInput(message) if driver.builtin => message,
+            agent_link::Error::InvalidInput(message) if driver.audited_argument_errors => message,
             _ => "the registered agent refuses these arguments".into(),
         };
         ArgumentProblem::Conflict(detail)

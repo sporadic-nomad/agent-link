@@ -38,7 +38,8 @@ format. Versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 - `agent-link-config::DriverRegistry::builtin_wrapped` builds the built-in drivers with each
   profile passed through a function first. The driver keeps the built-in version line and
   fields. Live validation tests use it to give a profile evidence it doesn't have yet. The
-  function must keep each profile's ID.
+  function must keep each profile's ID. Settings edits and launch previews use fixed
+  text when a replacement profile returns a free-form argument error.
 
 - `AgentProfile::shared_login_dirs` names folders in the home folder that a CLI reads
   whatever its config folder is, and that can sign it in. Its default is empty. Claude's
