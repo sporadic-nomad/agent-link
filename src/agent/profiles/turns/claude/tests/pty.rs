@@ -18,7 +18,8 @@ use crate::agent::turns::tests::peer::{
     Barrier, Pause, WAIT, append, gap, observed, project, until,
 };
 use crate::agent::turns::{
-    AttachError, Binding, Gap, Options, Parser, Record, Status, TurnReceiver,
+    AttachError, Binding, Gap, Launch, Opened, Options, Parser, Record, Source, Status,
+    TurnReceiver, Witness,
 };
 use crate::agent::{
     AgentProfile, AgentSpec, AgentState, AgentTerminal, DeliveryOutcome, LaunchPlan, Permissions,
@@ -505,10 +506,34 @@ fn observer_requires_verified_header_and_discards_text_on_replacement_or_close()
     assert!(rx.try_recv().is_none());
 }
 
+struct PartialHeaderSamples {
+    source: ClaudeSource,
+    after_sample: std::array::IntoIter<Pause, 2>,
+}
+
+impl Source for PartialHeaderSamples {
+    fn witness(&self) -> Arc<dyn Witness> {
+        self.source.witness()
+    }
+
+    fn open(&mut self, launch: &Launch) -> Result<Opened, Gap> {
+        self.source.open(launch)
+    }
+
+    fn header_ready(&mut self, opened: &mut Opened) -> Result<bool, Gap> {
+        let ready = self.source.header_ready(opened)?;
+        if !ready {
+            if let Some(pause) = self.after_sample.next() {
+                pause.park();
+            }
+        }
+        Ok(ready)
+    }
+}
+
 #[test]
 fn a_partial_mode_header_keeps_the_first_file_and_length_across_polls() {
     use crate::agent::turns::tests::peer::{clock, tick};
-    use std::time::Instant;
 
     let (_lock, home) = project();
     for loss in [
@@ -522,11 +547,22 @@ fn a_partial_mode_header_keeps_the_first_file_and_length_across_polls() {
         let split = header.len() / 2;
         fs::write(&p.file, &header[..1]).unwrap();
         let (clock, options) = clock();
-        let rx = ClaudeSource::attach(&p.term, options).unwrap();
-        tick(&clock); // The first poll has read the partial header.
+        let (first, short_sample) = Barrier::new();
+        let (second, long_sample) = Barrier::new();
+        let (source, parser) = ClaudeSource::for_terminal(&p.term).unwrap();
+        let source = PartialHeaderSamples {
+            source,
+            after_sample: [short_sample, long_sample].into_iter(),
+        };
+        let rx = p.term.attach_turns(source, parser, options).unwrap();
+
+        // A tick lets the worker start the next pass. Wait for each header sample
+        // to finish before changing the file, with the next tick still pending.
+        first.wait();
         append(&p.file, &header[1..split]);
+        first.release();
         tick(&clock);
-        tick(&clock); // A later poll has now sampled the longer prefix.
+        second.wait();
         assert_eq!(rx.status(), Status::Waiting);
         match loss {
             Some(Gap::Replaced) => {
@@ -544,15 +580,15 @@ fn a_partial_mode_header_keeps_the_first_file_and_length_across_polls() {
             None => append(&p.file, &header[split..]),
             _ => unreachable!(),
         }
+        second.release();
+        tick(&clock);
         if let Some(loss) = loss {
-            // The poll started by the first tick can also see the change.
             until("partial header continuity gap", || {
-                let _ = clock.try_send(Instant::now());
-                rx.status() == Status::Gap(loss)
+                matches!(rx.status(), Status::Gap(_) | Status::Closed)
             });
+            assert_eq!(rx.status(), Status::Gap(loss));
             assert!(rx.try_recv().is_none());
         } else {
-            tick(&clock);
             observed(&rx, &p.file);
             assert!(rx.try_recv().is_none());
             p.write(&p.initial, "after the completed header");
