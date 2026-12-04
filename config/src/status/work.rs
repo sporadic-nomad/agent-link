@@ -113,11 +113,8 @@ impl Shared {
                         state.running += 1;
                         break Next::Withdrawn(id);
                     }
-                    let now = Instant::now();
-                    let expired = |job: &VersionJob| job.deadline.is_some_and(|d| d <= now);
-                    if state.versions.iter().any(expired) {
+                    if state.drop_expired_versions(Instant::now()) {
                         // Their callers return Timeout when they wake.
-                        state.versions.retain(|job| !expired(job));
                         self.changed.notify_all();
                     }
                     if let Some(job) = state.versions.pop_front() {

@@ -195,6 +195,14 @@ impl State {
             Ok(())
         }
     }
+    /// Removes the new accounts' version checks whose callers stopped waiting by `now`.
+    /// Returns whether it removed any.
+    pub fn drop_expired_versions(&mut self, now: Instant) -> bool {
+        let before = self.versions.len();
+        self.versions
+            .retain(|job| job.deadline.is_none_or(|deadline| deadline > now));
+        self.versions.len() != before
+    }
     /// Whether any work or notice is queued or running.
     pub fn busy(&self) -> bool {
         !self.queue.is_empty()
@@ -385,4 +393,26 @@ impl State {
         self.running += 1;
         Some(job)
     }
+}
+
+#[cfg(test)]
+#[test]
+fn a_worker_never_takes_a_version_check_whose_caller_stopped_waiting() {
+    let now = Instant::now();
+    let job = |serial, deadline| VersionJob {
+        serial,
+        driver_id: "claude".into(),
+        deadline,
+    };
+    let mut state = State::default();
+    state.versions.extend([
+        job(1, Some(now)),
+        job(2, Some(now + std::time::Duration::from_secs(1))),
+        job(3, None),
+        job(4, now.checked_sub(std::time::Duration::from_secs(1))),
+    ]);
+    assert!(state.drop_expired_versions(now));
+    let left: Vec<_> = state.versions.iter().map(|job| job.serial).collect();
+    assert_eq!(left, [2, 3]);
+    assert!(!state.drop_expired_versions(now));
 }

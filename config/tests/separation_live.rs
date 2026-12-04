@@ -37,7 +37,7 @@ use agent_link::agent::{
 use agent_link::claude::{self, ClaudeSession};
 use agent_link::codex::{self, CodexAppServer, CodexEvents, CodexOptions};
 use agent_link::portable::{CompletionStatus, EventKind};
-use agent_link::rpc::{RpcChild, RpcEvent, RpcSpawn};
+use agent_link::rpc::{RpcChild, RpcEvent, RpcSpawn, RpcUtf8Mode};
 use agent_link::{PtySize, SpawnMode, SpawnSpec};
 use agent_link_config::{
     AgentSettings, DriverRegistry, Host, HostConfig, InstanceId, LaunchAction, LaunchContext,
@@ -56,6 +56,7 @@ const SLOT_WAIT: Duration = Duration::from_secs(40);
 const CHECK_LIMIT: Duration = Duration::from_secs(8);
 /// For `auth status --json`.
 const IDENTITY_LIMIT: Duration = Duration::from_secs(30);
+const IDENTITY_BYTES: usize = 64 * 1024;
 /// Starting a session, and its one turn.
 const START: Duration = Duration::from_secs(90);
 const TURN: Duration = Duration::from_secs(180);
@@ -103,15 +104,11 @@ fn run(agent: &'static str) {
              before another run.",
             folder.display()
         ),
-        // Advice to sign out is given only after a pass: after a failure, a sign-out in
-        // that folder might reach a login that the accounts share.
-        Kept::SignInStarted(folder) if result.is_ok() => println!(
-            "The test account's folder stays at {}, signed in. Sign out there yourself, \
-             then delete it. Never reuse it for another run.",
-            folder.display()
-        ),
+        // No advice to sign out: the agent's sign-out command only reaches this folder with
+        // the app's environment, and without it, it signs out the main account.
         Kept::SignInStarted(folder) => println!(
-            "The test account's folder stays at {}. Never reuse it for another run.",
+            "The test account's folder stays at {}. It may still be signed in. Never reuse it \
+             for another run.",
             folder.display()
         ),
     }
@@ -195,11 +192,12 @@ fn separation(agent: &'static str, kept: &mut Kept) -> Step<()> {
 
     // 4. The developer signs in, in this terminal, with the app's sign-in command.
     let spec = app.sign_in_spec(&extra, &extra_status.launch)?;
-    let terminal = Terminal::open()?;
-    println!(
+    let mut terminal = Terminal::open()?;
+    // On the terminal itself, which the developer sees even if the output is redirected.
+    terminal.say(&format!(
         "\nSign in to {agent} now with a DIFFERENT account from your main one. The app's \
-         sign-in command starts here.\n"
-    );
+         sign-in command starts here.\n\n"
+    ))?;
     *kept = Kept::SignInStarted(folder);
     sign_in(&spec, terminal)?;
 
@@ -481,19 +479,33 @@ impl Engine {
         else {
             return Err("identity check");
         };
+        // The session lookup is new, and a main account's isn't checked against the status
+        // check's file, so check that it found the same one.
+        let program = ProgramIdentity::of(Path::new(&spawn.spec.launch.launcher));
+        if program.is_none() || program != self.program {
+            return Err("the program file changed");
+        }
         spawn.spec.launch.args = ["auth", "status", "--json"].map(String::from).to_vec();
         spawn.spec.trace = false;
         spawn.spec.trace_stderr = false;
+        // Invalid bytes would otherwise become U+FFFD and could still compare.
+        spawn.spec.stdout_utf8 = RpcUtf8Mode::Strict;
+        spawn.spec.limits.max_stdout_line_bytes = IDENTITY_BYTES;
         let (child, events) = RpcChild::spawn(spawn).map_err(|_| "identity check")?;
         let _ = child.close_stdin();
         let by = Instant::now() + IDENTITY_LIMIT;
         let mut lines = Vec::new();
         let mut size = 0;
         loop {
+            // Even while lines keep coming.
+            if Instant::now() >= by {
+                return Err("identity check");
+            }
             match events.recv_deadline(by) {
                 Ok(RpcEvent::Line { line, .. }) => {
-                    size += line.len();
-                    if size > 64 * 1024 {
+                    // An empty line counts too, so many of them can't fill memory.
+                    size += line.len() + 1;
+                    if size > IDENTITY_BYTES {
                         return Err("identity unreadable");
                     }
                     lines.push(line);
@@ -521,7 +533,7 @@ impl Engine {
             value
                 .get(key)
                 .and_then(Value::as_str)
-                .filter(|text| !text.is_empty())
+                .filter(|text| !text.trim().is_empty())
                 .map(str::to_owned)
         };
         let email = text("email").ok_or("identity unreadable")?;
@@ -545,6 +557,13 @@ struct Identity {
 struct Terminal(std::fs::File);
 
 impl Terminal {
+    fn say(&mut self, text: &str) -> Step<()> {
+        use std::io::Write;
+        self.0
+            .write_all(text.as_bytes())
+            .and_then(|()| self.0.flush())
+            .map_err(|_| "no terminal for the sign-in")
+    }
     fn open() -> Step<Self> {
         std::fs::OpenOptions::new()
             .read(true)

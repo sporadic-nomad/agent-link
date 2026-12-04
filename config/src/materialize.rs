@@ -165,7 +165,7 @@ struct AccountFolder {
     folder: PathBuf,
     peers: Vec<PathBuf>,
     /// The profile's shared login folders, in the inherited home. `None` if there are some
-    /// but the home isn't known.
+    /// but the home isn't known or isn't absolute.
     shared_logins: Option<Vec<PathBuf>>,
     /// The home that `shared_logins` are in, if there are any. Launches set it, so that a
     /// login shell's startup files can't point the agent at another home's shared login.
@@ -180,7 +180,10 @@ impl AccountFolder {
         let profile = resolved.profile();
         let inherited = |name: &str| base.child_var(name.as_ref());
         let home_name = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
-        let home = inherited(home_name).map(PathBuf::from);
+        // A relative home would be checked from here but used from the agent's folder.
+        let home = inherited(home_name)
+            .map(PathBuf::from)
+            .filter(|home| home.is_absolute());
         let default = accounts::default_folder(profile.as_ref(), home.as_deref(), inherited);
         let peers = resolved
             .peer_folders()

@@ -392,18 +392,25 @@ impl StatusCoordinator {
         synced?;
         self.shared.state().slot(&ticket.id).map(|_| ())
     }
+    /// How many new accounts' version checks wait for a slot. **This is only for this
+    /// crate's tests**, to know that a request is queued.
+    #[doc(hidden)]
+    pub fn queued_new_accounts(&self) -> usize {
+        self.shared.state().versions.len()
+    }
+
     /// Checks the version of a driver's default program for a new account, in one of the
     /// three check slots, so that no more than three agent processes run. It goes before
     /// every queued check, because a person is waiting for it.
     ///
     /// It waits up to `wait` (real time) for a slot. **If none is free by then, it leaves
     /// the queue and returns [`Timeout`](CheckFailure::Timeout)**, so it never runs for a
-    /// caller that has gone. A worker that takes the queue after that time drops it too. A check that has started always finishes, which can take
-    /// about twice the context's timeout, so callers must allow for both. Each call is a new
-    /// check with the [runner](CheckRunner::new_account_version), never an earlier result,
-    /// and holds no settings lock. Shutdown wakes it with
-    /// [`Stopped`](CheckFailure::Stopped), and a panicking runner gives
-    /// [`Worker`](CheckFailure::Worker).
+    /// caller that has gone. A worker that takes the queue after that time drops it too.
+    /// A check that has started always finishes, which can take about twice the context's
+    /// timeout, so callers must allow for both. Each call is a new check with the
+    /// [runner](CheckRunner::new_account_version), never an earlier result, and holds no
+    /// settings lock. Shutdown wakes it with [`Stopped`](CheckFailure::Stopped), and a
+    /// panicking runner gives [`Worker`](CheckFailure::Worker).
     pub fn new_account_version(
         &self,
         driver_id: &str,

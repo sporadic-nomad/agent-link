@@ -24,6 +24,15 @@ fn version_call(f: &Fixture) -> (String, mpsc::Sender<Option<String>>) {
     }
 }
 
+/// Waits until `count` requests are queued, so that their order is known.
+fn queued(f: &Fixture, count: usize) {
+    let by = Instant::now() + WAIT;
+    while f.coordinator.queued_new_accounts() < count {
+        assert!(Instant::now() < by, "a request wasn't queued");
+        thread::sleep(Duration::from_millis(5));
+    }
+}
+
 fn ask(
     f: &Fixture,
     driver: &'static str,
@@ -38,8 +47,9 @@ fn two_new_accounts_take_the_next_free_slots_before_queued_checks() {
     let f = Fixture::new(&["claude", "codex", "opencode", "pi"]);
     let mut held = three_held(&f);
     let first = ask(&f, "claude", WAIT);
-    thread::sleep(SETTLE);
+    queued(&f, 1);
     let second = ask(&f, "codex", WAIT);
+    queued(&f, 2);
     thread::sleep(SETTLE);
     // All three slots are taken, so nothing more starts.
     assert!(f.calls.try_recv().is_err(), "a fourth process started");

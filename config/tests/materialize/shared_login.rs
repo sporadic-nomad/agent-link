@@ -88,3 +88,20 @@ fn a_startup_file_cannot_move_the_home_where_the_shared_login_was_checked() {
     assert_eq!(calls[0].var("HOME"), home);
     assert_eq!(calls[1].var("HOME"), "/moved-home");
 }
+
+#[test]
+fn a_relative_home_blocks_extra_accounts_that_check_a_shared_login() {
+    let mut f = Fixture::new();
+    // Checked from here, but used from the agent's own folder, so it can't be checked.
+    f.context.env.set.retain(|(name, _)| name != "HOME");
+    f.context.env.set("HOME", ".");
+    let context = &f.context;
+    let extra = f.resolve(EXTRA, Transport::Terminal, "2.0.0");
+    let result = f.store.materialize(&extra, LaunchAction::Version, context);
+    assert!(matches!(result, Err(MaterializeError::MissingFolder)));
+    // The main account doesn't check it. (The fixture's agent is found through `$HOME`, so
+    // its lookup fails here instead.)
+    let main = f.resolve("robot", Transport::Terminal, "2.0.0");
+    let result = f.store.materialize(&main, LaunchAction::Version, context);
+    assert!(matches!(result, Err(MaterializeError::Program(_))));
+}
