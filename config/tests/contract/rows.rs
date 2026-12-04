@@ -790,7 +790,7 @@ fn a_server_secret_in_another_store_stops_only_the_instances_that_use_it() {
             display_name: "Files".into(),
             enabled: true,
             transport: McpTransport::Stdio {
-                executable: "/fixture/bin/files".into(),
+                executable: MCP_EXECUTABLE.into(),
                 args: vec![],
                 environment: vec![NamedValue::new("TOKEN", secret("files-token"))],
             },
