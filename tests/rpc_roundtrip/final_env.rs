@@ -17,10 +17,10 @@ use agent_link::program::{ProgramOptions, find_program};
 use agent_link::rpc::{RpcChild, RpcEvent, RpcSpawn, RpcSpawnSpec, preflight};
 use crossbeam_channel::Receiver;
 
-use super::common::logger;
 use super::common::startup::{
     Home, Report, SYSTEM_PATH, Shell, installed, login_shells, processes, wait_for, write_exec,
 };
+use super::common::{isolated_bash, logger};
 use super::{deadline, next_event};
 
 /// The final `PATH`. No startup file writes it.
@@ -34,6 +34,19 @@ fn spec(home: &Home, shell: &str) -> RpcSpawnSpec {
     spec.shell = Some(shell.to_owned());
     spec.env = home.env();
     spec
+}
+
+/// Isolates tests that depend on the exact contents or the order of shell startup.
+fn isolated_login(home: &Home, shell: &Shell) -> Shell {
+    let path = if shell.name == "bash" {
+        isolated_bash(&shell.path, home.dir())
+    } else {
+        shell.path.clone()
+    };
+    Shell {
+        name: shell.name,
+        path,
+    }
 }
 
 fn with_final(spec: RpcSpawnSpec) -> RpcSpawn {
@@ -607,7 +620,8 @@ fn arguments_reach_the_agent_unchanged_and_never_run_in_any_locale() {
                     let what = format!("{} {name}={locale} {configured}", shell.path);
                     let home = Home::new();
                     let marker = home.path("injected");
-                    let mut spec = spec(&home, &shell.path);
+                    let login = isolated_login(&home, &shell);
+                    let mut spec = spec(&home, &login.path);
                     spec.launch = home.agent(&args);
                     if configured {
                         spec.env.set(name, locale);
@@ -643,8 +657,8 @@ fn arguments_reach_the_agent_unchanged_and_never_run_in_any_locale() {
     }
 }
 
-/// `/bin/sh` can be an older Bash than the login shell, and drops functions that it can't
-/// read. Bash 3.2 can't read `;;&`.
+/// `/bin/sh` drops functions it can't import. Bash 3.2 can't read `;;&`, and dash
+/// discards the exported function entries entirely.
 #[test]
 fn a_function_that_sh_cannot_read_changes_nothing_else() {
     for shell in installed(&["bash"]) {
@@ -659,10 +673,33 @@ fn a_function_that_sh_cannot_read_changes_nothing_else() {
         spec.env.set("FINAL_KEY", SECRET);
         let before = run(&home, spec.clone(), &shell.path);
         let after = run(&home, with_final(spec), &shell.path);
-        assert!(after.vars.contains_key("BASH_FUNC_simple%%"));
+        assert!(before.vars.contains_key("BASH_FUNC_simple%%"));
+        let names = ["BASH_FUNC_simple%%", "BASH_FUNC_newer%%"];
+        let mut sh = Command::new("/bin/sh");
+        sh.env_clear().args(["-c", "exec /usr/bin/env -0"]);
+        for name in names {
+            if let Some(value) = before.vars.get(name) {
+                sh.env(name, OsStr::from_bytes(value));
+            }
+        }
+        let passed = sh.output().expect("run /bin/sh");
+        assert!(passed.status.success());
         let mut changed = changed(&before, &after);
         changed.remove("PATH");
-        changed.remove("BASH_FUNC_newer%%");
+        for name in names {
+            let prefix = format!("{name}=");
+            let expected = passed
+                .stdout
+                .split(|&byte| byte == 0)
+                .find_map(|entry| entry.strip_prefix(prefix.as_bytes()));
+            assert_eq!(
+                after.vars.get(name).map(Vec::as_slice),
+                expected,
+                "{} {name}",
+                shell.path
+            );
+            changed.remove(name);
+        }
         assert_eq!(changed, BTreeSet::new(), "{}", shell.path);
     }
 }
@@ -711,18 +748,35 @@ fn exported_functions_never_change_the_result() {
             for body in bodies {
                 let what = format!("{} {names:?} {body}", shell.path);
                 let home = Home::new();
-                home.startup(&shell, &shell.export("i", "kept"));
+                let mut startup = shell.export("i", "kept");
                 let functions = functions(names, body);
-                let mut vars: Vec<(&str, &str)> = functions
-                    .iter()
-                    .map(|(n, v)| (n.as_str(), v.as_str()))
-                    .collect();
-                vars.push(("REMOVED_KEY", "inherited"));
-                let mut spec = spec(&home, &home.inheriting(&shell, &vars));
+                let mut vars = vec![("REMOVED_KEY", "inherited")];
+                if shell.name == "bash" {
+                    // The fixture wrapper's /bin/sh may drop function entries on import.
+                    // Define them inside Bash, before it execs the final /bin/sh.
+                    for name in names {
+                        startup +=
+                            &format!("function {name} {{ {body}; }}\nbuiltin export -f {name}\n");
+                    }
+                } else {
+                    vars.extend(functions.iter().map(|(n, v)| (n.as_str(), v.as_str())));
+                }
+                home.startup(&shell, &startup);
+                let login = isolated_login(&home, &shell);
+                let mut spec = spec(&home, &home.inheriting(&login, &vars));
                 spec.env
                     .set("FINAL_KEY", "final")
                     .set("KEPT_KEY", "kept")
                     .remove("REMOVED_KEY");
+                if shell.name == "bash" {
+                    let before = run(&home, spec.clone(), &what);
+                    for (name, _) in &functions {
+                        assert!(
+                            before.vars.contains_key(name),
+                            "{what}: {name} wasn't exported"
+                        );
+                    }
+                }
                 let report = run(&home, with_final(spec), &what);
                 assert_eq!(report.var("FINAL_KEY"), Some("final"), "{what}");
                 assert_eq!(report.var("KEPT_KEY"), Some("kept"), "{what}");
@@ -862,9 +916,20 @@ fn an_exported_shellopts_is_never_passed_on_and_nothing_else_changes() {
         ] {
             let what = format!("{} {shell_options}", shell.path);
             let home = Home::new();
-            home.startup(&shell, &shell.export("i", "kept"));
-            let vars = [("SHELLOPTS", shell_options)];
-            let mut spec = spec(&home, &home.inheriting(&shell, &vars));
+            let mut startup = shell.export("i", "kept");
+            let login = if shell.name == "bash" {
+                // Enable these after system startup, which can run arbitrary shell code.
+                // With allexport, that could export a host's entire set of functions.
+                for option in shell_options.split(':') {
+                    startup += &format!("set -o {option}\n");
+                }
+                startup += "export SHELLOPTS\n";
+                isolated_login(&home, &shell).path
+            } else {
+                home.inheriting(&shell, &[("SHELLOPTS", shell_options)])
+            };
+            home.startup(&shell, &startup);
+            let mut spec = spec(&home, &login);
             spec.env.set("FINAL_KEY", "final").remove("REMOVED_KEY");
             let before = run(&home, spec.clone(), &what);
             let after = run(&home, with_final(spec), &what);
