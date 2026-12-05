@@ -47,7 +47,7 @@ agent-link-config = "0.1"
 - **A profile can't say that it has no terminal,** because the default `launch()` always works. Use `Driver::without_terminal` for an agent that only runs over stdio.
 - **`AgentProfile::default_config_dir`** is the folder that the main account uses if none is chosen. It's used to stop an extra account from sharing that folder, **so set it for every agent that can have extra accounts.** Claude, Codex and Pi have one.
 - **`mcp`** is set where the profile maps MCP for that transport: Claude, Codex and Pi in app sessions and terminals, and OpenCode in app sessions only. Cursor, Antigravity and custom profiles without a mapping have none.
-- **`accounts`** means that the profile has a config folder variable and a passing [separation test](permissions-and-probes.md#profile-facts) on this operating system and architecture. No built-in has one yet. The installed version must be allowed too. See [Extra Accounts](#extra-accounts).
+- **`accounts`** means that the profile has a config folder variable and a passing [separation test](permissions-and-probes.md#profile-facts) on this operating system and architecture. Only Claude and Codex have one, on macOS arm64. The installed version must be allowed too. See [Extra Accounts](#extra-accounts).
 
 ### Form Fields
 
@@ -262,7 +262,7 @@ Replacing a credential in place could break the saved settings if the next docum
 | `Blocked(UnreadableVersion)` | It's missing, or it isn't two or more numbers with dots between them. **That includes pre-releases.** This can be temporary, so check the version again before blocking anything |
 | `Blocked(NoEvidence)` | Nothing has passed on this platform, or the config folder can't be chosen |
 
-Versions are compared as numbers, and missing ones count as 0. Evidence that can't be read never allows more. A pass counts for nothing, and a known problem covers every version on the side that can't be read. **A block stops everything except `FindProgram` and `CheckVersion`**, so a fixed version can be noticed. Use `AccountDecision::allows` for each action. **No built-in agent has evidence yet, so none of them can have extra accounts.**
+Versions are compared as numbers, and missing ones count as 0. Evidence that can't be read never allows more. A pass counts for nothing, and a known problem covers every version on the side that can't be read. **A block stops everything except `FindProgram` and `CheckVersion`**, so a fixed version can be noticed. Use `AccountDecision::allows` for each action. **Only Claude (from 2.1.337) and Codex (from 0.174.0) have evidence, on macOS arm64**, so only they can have extra accounts, and only there. Later versions are `Untested`. [Results](agent-launch-validation.md#separate-accounts)
 
 A new account is on, and no role uses it. Its ID is its driver's ID, `_` and 16 random hex digits. Its folder is the accounts folder plus that ID.
 

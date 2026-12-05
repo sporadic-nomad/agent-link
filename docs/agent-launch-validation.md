@@ -35,7 +35,8 @@ didn't change between these rounds.
 
 Every other result comes from the first round. [Some tests have changed since they last
 ran](#changes-since-the-tests-ran). The [finished app paths](#finished-app-paths) were
-tested separately, on December 4, through a host's own drivers.
+tested separately, on December 4, through a host's own drivers. The
+[separate accounts](#separate-accounts) test ran on December 5.
 
 ## How the tests ran
 
@@ -256,6 +257,39 @@ Each CLI had one status check.
 Only `claude.ai` and `chatgpt` were confirmed. Treat any other sign-in type as unknown,
 and never treat unknown output as signed out.
 
+### Separate accounts
+
+The ignored `claude` and `codex` tests in `config/tests/separation_live.rs` (T-041) ran on
+**December 5, 2026, on macOS arm64**, from the developer's own terminal, one agent at a
+time. Each used `agent-link-config`'s own paths: the new account's version in a
+coordinator slot, `CreateInstance` for its folder, and `resolve` and `materialize` for
+every process, with the login shell and an 8-second check limit. The developer signed in
+to the extra account with the app's sign-in command, using a different account from the
+main one. Then one prompt (`Reply with the single word OK.`) ran in an app session with
+the extra account.
+
+| CLI | Platform | Step | Result |
+| --- | --- | --- | --- |
+| Claude 2.1.337 | macos-aarch64 | Before the sign-in | `main-before: signed in`, `extra-before: signed out` |
+| Claude 2.1.337 | macos-aarch64 | After the sign-in | `main-after: signed in`, `extra-after: signed in` |
+| Claude 2.1.337 | macos-aarch64 | Identities, from `claude auth status` | `main-identity: same`, `main-and-extra: different` |
+| Claude 2.1.337 | macos-aarch64 | One prompt with the extra account | `prompt: completed`, `result: passed` |
+| Codex 0.174.0 | macos-aarch64 | Before the sign-in | `main-before: signed in`, `extra-before: signed out` |
+| Codex 0.174.0 | macos-aarch64 | After the sign-in | `main-after: signed in`, `extra-after: signed in` |
+| Codex 0.174.0 | macos-aarch64 | One prompt with the extra account | `prompt: completed`, `result: passed` |
+
+So both profiles record `SeparationEvidence::passed` for these versions on
+`macos`/`aarch64`. **Codex's test doesn't compare identities**: `codex login status`
+doesn't show the account. That its extra account was another person rests on the sign-in
+alone. For Claude, the main account was the same person before and after, and the extra
+account had a different email.
+
+The first Claude run stopped at `sign-in exit` before any sign-in: the test gave
+`claude auth login` the terminal as `/dev/tty`, which macOS's kqueue refuses, so Bun-built
+Claude exited at once. The test now opens the terminal's own device. Each account folder
+stays, and may still be signed in. **Never run a sign-out command on one without the
+app's environment**, because it signs out the main account instead.
+
 ## Finished app paths
 
 On **December 4, 2026**, on the same computer, a host app ran its own live tests through
@@ -472,6 +506,8 @@ The tests use real accounts and delete only their own temporary folders. The CLI
 - Cursor, OpenCode and Antigravity terminals, and HTTP MCP servers. Any action in a
   terminal: the [terminal checks](#models-and-efforts) only read the first screen.
 - Any sign-in type except the two listed above
+- Separate accounts with any other Claude or Codex version, any other platform, an API-key
+  sign-in, or any other agent. Whether Codex's extra account was another person.
 
 ## Run one check again
 

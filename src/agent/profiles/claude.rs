@@ -23,8 +23,8 @@ use crate::agent::detect::{
 };
 use crate::agent::{
     AgentProfile, Dialog, DialogKind, LaunchPlan, LoginCheck, ModelChoice, Permissions, RpcLaunch,
-    RpcLaunchOptions, RpcOverrides, ShellKind, SignInCommand, SignInMarker, SignInMethod,
-    SignalHints, TrustPolicy, Unlock,
+    RpcLaunchOptions, RpcOverrides, SeparationEvidence, ShellKind, SignInCommand, SignInMarker,
+    SignInMethod, SignalHints, TrustPolicy, Unlock,
 };
 use crate::screen::{cached, normalize};
 
@@ -940,6 +940,18 @@ impl AgentProfile for ClaudeProfile {
 
     fn sign_in_command(&self) -> Option<SignInCommand> {
         Some(SignInCommand::Fixed(&["auth", "login"]))
+    }
+
+    /// `config/tests/separation_live.rs` (T-041) on 2026-12-05: see
+    /// `docs/agent-launch-validation.md#separate-accounts`.
+    fn separation_evidence(&self) -> &'static [SeparationEvidence] {
+        const PASSED: &[SeparationEvidence] = &[SeparationEvidence::passed(
+            "2.1.337",
+            "macos",
+            "aarch64",
+            "2026-12-05",
+        )];
+        PASSED
     }
 
     fn options_end(&self, args: &[String]) -> usize {

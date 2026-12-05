@@ -225,7 +225,10 @@ fn builtin_sign_in_and_account_support() {
                 _ => SignInSupport::Command,
             };
             assert_eq!(driver.sign_in, expected, "{}", driver.id);
-            assert!(!driver.accounts, "{}: no evidence yet", driver.id);
+            // Only Claude and Codex have passed the separation test, on macOS arm64 only.
+            let tested = matches!(driver.id.as_str(), "claude" | "codex")
+                && platform == Platform::new("macos", "aarch64");
+            assert_eq!(driver.accounts, tested, "{}", driver.id);
         }
     }
 }
@@ -582,13 +585,14 @@ fn accounts_need_a_config_folder_and_a_pass_on_this_platform() {
 
 #[test]
 fn a_wrapped_builtin_keeps_its_fields_and_place() {
+    // Linux, where the built-in Claude has no evidence of its own.
     const PASS: &[SeparationEvidence] = &[SeparationEvidence::passed(
         "1.0.0",
-        "macos",
-        "aarch64",
+        "linux",
+        "x86_64",
         "2026-01-01",
     )];
-    let platform = Platform::new("macos", "aarch64");
+    let platform = Platform::new("linux", "x86_64");
     let mut seen = Vec::new();
     let registry = DriverRegistry::builtin_wrapped(platform, |profile| {
         seen.push(profile.id().to_owned());

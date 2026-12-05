@@ -87,8 +87,24 @@ fn builtins_name_themselves_their_homepage_and_config_folder_variable() {
         assert_eq!(p.display_name(), name);
         assert_eq!(p.homepage(), Some(homepage), "{id}");
         assert_eq!(p.config_dir_env(), config_dir, "{id}");
-        // Nothing has been tested yet, so no built-in claims separate logins.
-        assert_eq!(p.separation_evidence(), [], "{id}");
+        // Only Claude and Codex passed the live separation test (T-041), and only on macOS
+        // arm64. `docs/agent-launch-validation.md#separate-accounts` has the results.
+        let passed = match id {
+            "claude" => vec![SeparationEvidence::passed(
+                "2.1.337",
+                "macos",
+                "aarch64",
+                "2026-12-05",
+            )],
+            "codex" => vec![SeparationEvidence::passed(
+                "0.174.0",
+                "macos",
+                "aarch64",
+                "2026-12-05",
+            )],
+            _ => vec![],
+        };
+        assert_eq!(p.separation_evidence(), passed, "{id}");
     }
 }
 

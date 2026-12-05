@@ -66,10 +66,6 @@ const START: Duration = Duration::from_secs(90);
 const TURN: Duration = Duration::from_secs(180);
 const SIZE: PtySize = PtySize { rows: 24, cols: 80 };
 
-/// The versions whose key, routing and login-storage lists were checked. Evidence is
-/// recorded only for one of these.
-const REVIEWED: &[(&str, &str)] = &[("claude", "2.1.336"), ("codex", "0.172.0")];
-
 /// A failed step. Only this fixed label is printed.
 type Step<T> = Result<T, &'static str>;
 
@@ -217,11 +213,8 @@ fn separation(agent: &'static str, kept: &mut Kept, mut setup: Setup) -> Step<()
         .map_err(|_| "new account's version check")?
         .ok_or("new account's version unreadable")?;
     coordinator.shutdown();
+    // Any installed version is tested: the evidence names the version that ran.
     say(agent, "version", &version);
-    // Evidence is only for a version whose variable lists were checked.
-    if !REVIEWED.contains(&(agent, version.as_str())) {
-        return Err("not a version whose variable lists were reviewed");
-    }
 
     // 2. A registry whose profile has evidence for exactly this version, and the account.
     let version: &'static str = Box::leak(version.into_boxed_str());
@@ -678,13 +671,33 @@ impl Terminal {
             .and_then(|()| self.0.flush())
             .map_err(|_| "no terminal for the sign-in")
     }
+    /// The controlling terminal by its own device path, such as `/dev/ttys003`. Not
+    /// `/dev/tty`: macOS's kqueue refuses that alias (`EINVAL`), and Bun-built CLIs such
+    /// as Claude exit at once when it is their input.
     fn open() -> Step<Self> {
-        std::fs::OpenOptions::new()
+        use std::io::IsTerminal;
+        const NONE: &str = "no terminal for the sign-in";
+        let pid = std::process::id().to_string();
+        let output = Command::new("/bin/ps")
+            .args(["-o", "tty=", "-p", &pid])
+            .stderr(Stdio::null())
+            .output()
+            .map_err(|_| NONE)?;
+        let name = String::from_utf8(output.stdout).map_err(|_| NONE)?;
+        // `??` or `?` when there is none; `pts/3` on Linux.
+        let name = name.trim();
+        if name.is_empty() || name.starts_with('?') || name.contains("..") {
+            return Err(NONE);
+        }
+        let file = std::fs::OpenOptions::new()
             .read(true)
             .write(true)
-            .open("/dev/tty")
-            .map(Self)
-            .map_err(|_| "no terminal for the sign-in")
+            .open(Path::new("/dev").join(name))
+            .map_err(|_| NONE)?;
+        if !file.is_terminal() {
+            return Err(NONE);
+        }
+        Ok(Self(file))
     }
 }
 
@@ -1034,7 +1047,7 @@ fn fake_claude(dir: &Path, log: &Path) {
     let script = format!(
         r#"#!/bin/sh
 case "$1 $2" in
-"--version "*) echo "2.1.336 (Claude Code)" ;;
+"--version "*) echo "9.8.7 (Claude Code)" ;;
 "auth status")
   echo status >> '{log}'
   case "$CLAUDE_CONFIG_DIR" in

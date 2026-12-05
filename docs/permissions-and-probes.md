@@ -153,7 +153,8 @@ the other facts are empty.
 | `separation_evidence()` | Tests of whether two config folders keep separate logins |
 | `efforts()` | The [efforts](agents-and-delivery.md#pty-model-and-reasoning-effort) that its launches accept. Empty by default, which doesn't mean that all are refused |
 
-**No separation evidence means unproven, and no built-in has any yet.** A record is either
+**No separation evidence means unproven.** Only Claude 2.1.337 and Codex 0.174.0 have
+passed, on macOS arm64 ([results](agent-launch-validation.md#separate-accounts)). A record is either
 a pass (CLI version, operating system, architecture and date) or a known problem. A
 problem's version range includes both ends and may have no known end. The host compares
 the versions.

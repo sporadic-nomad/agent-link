@@ -24,8 +24,8 @@ use crate::agent::detect::{dialog_at_bottom, has_all, has_any, selected_option};
 use crate::agent::launch::toml_basic_string;
 use crate::agent::{
     AgentProfile, Dialog, DialogKind, LaunchPlan, LoginCheck, ModelChoice, Permissions, RpcLaunch,
-    RpcLaunchOptions, RpcOverrides, ShellKind, SignInCommand, SignInMarker, SignInMethod,
-    SignalHints, TrustKey, TrustPolicy, Unlock,
+    RpcLaunchOptions, RpcOverrides, SeparationEvidence, ShellKind, SignInCommand, SignInMarker,
+    SignInMethod, SignalHints, TrustKey, TrustPolicy, Unlock,
 };
 use crate::screen::{cached, normalize};
 
@@ -728,6 +728,18 @@ impl AgentProfile for CodexProfile {
 
     fn sign_in_command(&self) -> Option<SignInCommand> {
         Some(SignInCommand::Fixed(&["login"]))
+    }
+
+    /// `config/tests/separation_live.rs` (T-041) on 2026-12-05: see
+    /// `docs/agent-launch-validation.md#separate-accounts`.
+    fn separation_evidence(&self) -> &'static [SeparationEvidence] {
+        const PASSED: &[SeparationEvidence] = &[SeparationEvidence::passed(
+            "0.174.0",
+            "macos",
+            "aarch64",
+            "2026-12-05",
+        )];
+        PASSED
     }
 
     fn check_user_args(&self, args: &[String]) -> crate::Result<()> {
