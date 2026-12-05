@@ -400,7 +400,11 @@ mod rpc {
     #[tokio::test]
     async fn an_rpc_child_streams_its_lines() {
         let dir = tempfile::tempdir().unwrap();
-        let (child, events) = RpcChild::spawn(sh_spec(dir.path(), "cat", &[])).unwrap();
+        // Keep the child alive if teardown closes stdin before delivering SIGKILL.
+        // exec preserves the child PID and leaves no helper process behind.
+        let echo =
+            r#"while IFS= read -r line; do printf '%s\n' "$line"; done; exec /bin/sleep 120"#;
+        let (child, events) = RpcChild::spawn(sh_spec(dir.path(), "sh", &["-c", echo])).unwrap();
         let mut stream = EventStream::new(events).unwrap();
         for (seq, text) in [r#"{"a":1}"#, "two"].into_iter().enumerate() {
             child.send_line(text).unwrap();
