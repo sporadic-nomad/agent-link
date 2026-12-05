@@ -939,6 +939,7 @@ fn a_file_created_by_a_replacement_shell_launch_is_read_only_once() {
         states_until(&term, &events, common::LAUNCH_WAIT, |s, _| {
             s == AgentState::Ready
         });
+        common::wait_for_file_clock(home.path());
         append(&path, &turn("replacement"));
         drop(release);
         source.located_again();
@@ -1055,6 +1056,7 @@ fn terminal_end_reconciles_a_relaunch_before_the_final_lookup() {
         states_until(&term, &events, common::LAUNCH_WAIT, |s, _| {
             s == AgentState::Ready
         });
+        common::wait_for_file_clock(home.path());
         append(&new, &turn("replacement final reply"));
         let has_birth_time = std::fs::metadata(&new).unwrap().created().is_ok();
         let term = if drop_terminal {

@@ -263,6 +263,7 @@ fn today() -> PathBuf {
 
 /// A Codex TUI rollout of `project` under `codex_home`, its `session_meta` written.
 fn rollout(codex_home: &Path, project: &Path) -> PathBuf {
+    common::wait_for_file_clock(codex_home);
     let path = codex_home
         .join("sessions")
         .join(today())
@@ -569,7 +570,6 @@ fn a_shell_launched_agent_s_question_is_relayed_and_answered() {
     let rx = term.attach_ambient_turns_with(codex(), options()).unwrap();
     term.launch().unwrap();
     states_until(&term, &events, LAUNCH_WAIT, |s, _| s == AgentState::Ready);
-    common::wait_for_file_clock(&root);
     let path = rollout(&root, &home);
     active(&rx);
     term.observe_ambient_transcript_questions(&rx).unwrap();

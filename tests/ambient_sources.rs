@@ -291,6 +291,7 @@ fn codex_turns_come_from_the_interactive_rollout_only() {
     unavailable(&rx, AmbientUnavailable::NotFound);
     let lines = agent.fixture("ambient/codex-0.154.0/turns.jsonl");
     let ours = day.join("rollout-2026-10-11T19-00-28-01a12c56.jsonl");
+    common::wait_for_file_clock(&agent.dirs[0]);
     append(&ours, &lines[..1]);
     active(&rx);
     // Others of the project, written later: a subagent's and `codex exec`'s.
@@ -329,6 +330,7 @@ fn a_replaced_rollout_cannot_publish_foreign_turns_on_switch() {
     unavailable(&rx, AmbientUnavailable::NotFound);
     let path = day.join("rollout-old.jsonl");
     let lines = agent.fixture("ambient/codex-0.154.0/turns.jsonl");
+    common::wait_for_file_clock(&agent.dirs[0]);
     append(&path, &lines[..=7]);
     assert_eq!(next(&rx), explicit("first answer"));
 
@@ -376,6 +378,7 @@ fn pi_turns_are_inferred_after_quiet_or_at_the_next_prompt() {
     let file = agent.dirs[0].join("2026-10-11T20-05-23-116Z_01a12c91.jsonl");
     // Turn one up to its final message, then a tool call within the window.
     let first = at(r#""text":"first answer""#);
+    common::wait_for_file_clock(&agent.dirs[0]);
     let written = Instant::now();
     append(&file, &lines[..=first]);
     active(&rx);
@@ -424,6 +427,7 @@ fn pi_finds_its_first_transcript_during_the_exit_drain() {
         .iter()
         .position(|l| l.contains(r#""stopReason":"stop""#))
         .unwrap();
+    common::wait_for_file_clock(&agent.dirs[0]);
     let path = agent.dirs[0].join("first.jsonl");
     append(&path, &lines[..=first]);
     agent.term.interrupt().unwrap();
@@ -525,6 +529,7 @@ fn cursor_turns_survive_rewrites_and_keep_text_only_when_opted_in() {
         .join(id)
         .join(format!("{id}.jsonl"));
     let image = |name: &str| agent.fixture(&format!("ambient/cursor-2026.10.01/{name}"));
+    common::wait_for_file_clock(&agent.dirs[0]);
     append(&file, &image("turns.jsonl"));
     assert_eq!(next(&texts), explicit("first answer"));
     assert_eq!(next(&completion), (None, AmbientEvidence::ExplicitEnd));
