@@ -22,8 +22,7 @@
 //! the screen, against `OutputView::output_serial`). This includes output waiting to render
 //! behind controller publication. It comes from a backlog — for as long
 //! as a host receiver stays full, the session and its monitor stall. No wait reads quiet
-//! off such a screen. Lull and paste waits have caps. Ordinary submit verification waits
-//! out the backlog. An explicit reset also has an absolute verification deadline.
+//! off such a screen. Lull, paste and submit verification waits have fixed deadlines.
 //!
 //! A [`Fence`] records the read count immediately before queuing a write. A chunk
 //! already read belongs to the baseline even if the monitor counts it later.
@@ -273,7 +272,6 @@ pub(crate) enum Submit {
 #[derive(Copy, Clone, Debug)]
 pub(crate) struct VerifyTiming {
     pub(crate) quiet: Duration,
-    pub(crate) window: Duration,
     pub(crate) poll: Duration,
 }
 
@@ -289,20 +287,20 @@ pub(crate) struct VerifyTiming {
 /// an opt-in retry only after the full window; uncertain input never permits one. A stale
 /// composer may still show accepted input, so retrying can submit twice.
 ///
-/// A screen ahead of the monitor's output count never testifies. Back-pressure stalls
-/// verification and restarts its window, so an observed pre-Enter snapshot cannot serve
-/// as post-Enter evidence.
+/// A screen ahead of the monitor's output count never testifies. Unseen output clears
+/// the stable composer observation without moving the deadline. If the screen is still
+/// ahead at the deadline, verification ends `Unverified`.
 #[derive(Copy, Clone, Debug)]
 pub(crate) struct SubmitCheck {
-    window_start: Instant,
+    deadline: Instant,
     enter_fence: u64,
     observed: Option<(bool, Instant)>,
 }
 
 impl SubmitCheck {
-    pub(crate) fn new(start: Instant, enter_fence: u64) -> Self {
+    pub(crate) fn new(deadline: Instant, enter_fence: u64) -> Self {
         Self {
-            window_start: start,
+            deadline,
             enter_fence,
             observed: None,
         }
@@ -317,13 +315,16 @@ impl SubmitCheck {
         now: Instant,
         t: &VerifyTiming,
     ) -> Settle<Submit> {
-        let next = Settle::Wait(now + t.poll.max(MIN_POLL));
+        let expired = now >= self.deadline;
+        let next = Settle::Wait((now + t.poll.max(MIN_POLL)).min(self.deadline));
         if unseen {
-            self.window_start = now;
             self.observed = None;
-            return next;
+            return if expired {
+                Settle::Done(Submit::Unverified)
+            } else {
+                next
+            };
         }
-        let elapsed = now.saturating_duration_since(self.window_start);
         let pending = pending.filter(|_| view.output_serial > self.enter_fence);
         self.observed = match (self.observed, pending) {
             (Some((previous, since)), Some(current)) if previous == current => {
@@ -338,8 +339,8 @@ impl SubmitCheck {
                 .is_some_and(|(_, since)| now.duration_since(since) >= t.quiet);
         match (pending, stable) {
             (Some(false), true) => Settle::Done(Submit::Submitted),
-            (Some(true), true) if elapsed >= t.window => Settle::Done(Submit::Pending),
-            _ if elapsed >= t.window => Settle::Done(Submit::Unverified),
+            (Some(true), true) if expired => Settle::Done(Submit::Pending),
+            _ if expired => Settle::Done(Submit::Unverified),
             _ => next,
         }
     }
@@ -753,7 +754,6 @@ mod tests {
     fn verify() -> VerifyTiming {
         VerifyTiming {
             quiet: ms(250),
-            window: ms(700),
             poll: ms(100),
         }
     }
@@ -772,7 +772,7 @@ mod tests {
     #[test]
     fn only_a_quiet_screen_testifies() {
         let c = Clock::new();
-        let mut check = SubmitCheck::new(c.at(1000), 0);
+        let mut check = SubmitCheck::new(c.at(1700), 0);
         // Output 100 ms ago: the composer is not read, whatever it says.
         let v = view(&c, 9, Some(1100));
         for pending in [Some(true), Some(false), None] {
@@ -800,7 +800,7 @@ mod tests {
     #[test]
     fn text_left_in_the_composer_is_pending_after_the_window() {
         let c = Clock::new();
-        let mut check = SubmitCheck::new(c.at(1000), 0);
+        let mut check = SubmitCheck::new(c.at(1700), 0);
         let v = view(&c, 9, Some(1050));
         assert_eq!(
             poll(&mut check, &v, Some(true), false, c.at(1400)),
@@ -817,7 +817,7 @@ mod tests {
         let c = Clock::new();
         let v = view(&c, 30, Some(1690));
         for pending in [Some(true), Some(false), None] {
-            let mut check = SubmitCheck::new(c.at(1000), 0);
+            let mut check = SubmitCheck::new(c.at(1700), 0);
             assert_eq!(
                 poll(&mut check, &v, pending, false, c.at(1700)),
                 Settle::Done(Submit::Unverified)
@@ -829,7 +829,7 @@ mod tests {
     fn a_stable_composer_testifies_during_background_output() {
         let c = Clock::new();
         for (pending, expected) in [(true, Submit::Pending), (false, Submit::Submitted)] {
-            let mut check = SubmitCheck::new(c.at(1000), 0);
+            let mut check = SubmitCheck::new(c.at(1700), 0);
             let v = view(&c, 20, Some(1290));
             assert_eq!(
                 poll(&mut check, &v, Some(pending), false, c.at(1300)),
@@ -847,7 +847,7 @@ mod tests {
     fn unknown_and_changed_composer_verdicts_cancel_stability() {
         let c = Clock::new();
         for changed in [Some(true), None] {
-            let mut check = SubmitCheck::new(c.at(1000), 0);
+            let mut check = SubmitCheck::new(c.at(1700), 0);
             let v = view(&c, 20, Some(1290));
             assert_eq!(
                 poll(&mut check, &v, Some(false), false, c.at(1300)),
@@ -866,38 +866,65 @@ mod tests {
         }
     }
 
-    /// A host receiver stays full for longer than the window: the model holds a chunk the
-    /// monitor never counted. The swallowed Enter (text still in the composer) must not
-    /// read as a running turn — then or when the backlog is counted, late, as output now.
+    /// A host receiver stays full or new output keeps outrunning the monitor. Even a
+    /// definite verdict on an unseen screen cannot confirm submission or a retry.
     #[test]
-    fn a_stall_is_no_running_turn() {
+    fn unseen_output_cannot_extend_the_submit_deadline() {
         let c = Clock::new();
-        let mut check = SubmitCheck::new(c.at(1000), 0);
-        // The echo of the Enter was counted at 1050; the next chunk stalls from 1100.
-        let v = view(&c, 9, Some(1050));
-        let mut at = 1100;
-        while at < 2500 {
+        for pending in [Some(false), Some(true)] {
+            let mut check = SubmitCheck::new(c.at(1700), 0);
+            let v = view(&c, 1, Some(1050));
+            for at in [1100, 1300, 1500, 1690] {
+                assert_eq!(
+                    poll(&mut check, &v, pending, true, c.at(at)),
+                    Settle::Wait(c.at((at + 100).min(1700))),
+                    "{pending:?} at {at}"
+                );
+            }
             assert_eq!(
-                poll(&mut check, &v, Some(true), true, c.at(at)),
-                Settle::Wait(c.at(at + 100)),
-                "at {at}"
-            );
-            at += 100;
-        }
-        // The stall ends: the backlog is counted at 2500.
-        let v = view(&c, 10, Some(2500));
-        for at in [2500, 2600, 2700, 2800, 3000] {
-            assert_eq!(
-                poll(&mut check, &v, Some(true), false, c.at(at)),
-                Settle::Wait(c.at(at + 100)),
-                "at {at}"
+                poll(&mut check, &v, pending, true, c.at(1700)),
+                Settle::Done(Submit::Unverified),
+                "{pending:?}"
             );
         }
-        // A full window after the last unseen look (2400), the quiet composer testifies.
-        assert_eq!(
-            poll(&mut check, &v, Some(true), false, c.at(3100)),
-            Settle::Done(Submit::Pending)
-        );
+    }
+
+    #[test]
+    fn unseen_output_resets_only_the_composer_stability_interval() {
+        let c = Clock::new();
+        for pending in [Some(false), Some(true)] {
+            let mut check = SubmitCheck::new(c.at(1700), 0);
+            assert_eq!(
+                poll(
+                    &mut check,
+                    &view(&c, 1, Some(1290)),
+                    pending,
+                    false,
+                    c.at(1300)
+                ),
+                Settle::Wait(c.at(1400))
+            );
+            assert_eq!(
+                poll(
+                    &mut check,
+                    &view(&c, 1, Some(1290)),
+                    pending,
+                    true,
+                    c.at(1500)
+                ),
+                Settle::Wait(c.at(1600))
+            );
+            assert_eq!(
+                poll(
+                    &mut check,
+                    &view(&c, 2, Some(1690)),
+                    pending,
+                    false,
+                    c.at(1700)
+                ),
+                Settle::Done(Submit::Unverified)
+            );
+        }
     }
 
     /// No fresh output after Enter (the agent is hung or not reading): the
@@ -910,7 +937,7 @@ mod tests {
         // Enter was fenced at 9; the last output (chunk 9) came before it.
         let v = view(&c, 9, Some(100));
         for pending in [Some(false), None] {
-            let mut check = SubmitCheck::new(c.at(1000), 9);
+            let mut check = SubmitCheck::new(c.at(1700), 9);
             assert_eq!(
                 poll(&mut check, &v, pending, false, c.at(1300)),
                 Settle::Wait(c.at(1400)),
@@ -924,35 +951,21 @@ mod tests {
         }
         // Backlog from before Enter, counted late, is no receipt either.
         let v = view(&c, 9, Some(1690));
-        let mut check = SubmitCheck::new(c.at(1000), 9);
+        let mut check = SubmitCheck::new(c.at(1700), 9);
         assert_eq!(
             poll(&mut check, &v, Some(false), false, c.at(1700)),
             Settle::Done(Submit::Unverified)
         );
-        // Output fed but not counted yet (a stall) may be the receipt: restart.
-        let mut check = SubmitCheck::new(c.at(1000), 9);
-        assert_eq!(
-            poll(&mut check, &v, Some(false), true, c.at(1700)),
-            Settle::Wait(c.at(1800))
-        );
-        assert_eq!(
-            poll(&mut check, &v, Some(false), false, c.at(2300)),
-            Settle::Wait(c.at(2400))
-        );
-        assert_eq!(
-            poll(&mut check, &v, Some(false), false, c.at(2400)),
-            Settle::Done(Submit::Unverified)
-        );
         // The agent catches up: output after Enter, then quiet — the empty composer
         // testifies again.
-        let v = view(&c, 10, Some(1500));
-        let mut check = SubmitCheck::new(c.at(1000), 9);
+        let v = view(&c, 10, Some(1450));
+        let mut check = SubmitCheck::new(c.at(1700), 9);
         assert_eq!(
             poll(&mut check, &v, Some(false), false, c.at(1600)),
             Settle::Wait(c.at(1700))
         );
         assert_eq!(
-            poll(&mut check, &v, Some(false), false, c.at(1750)),
+            poll(&mut check, &v, Some(false), false, c.at(1700)),
             Settle::Done(Submit::Submitted)
         );
     }

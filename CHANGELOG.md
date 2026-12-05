@@ -493,6 +493,11 @@ explicit `.into()` becomes ambiguous.
 
 ### Fixed
 
+- PTY submit verification now keeps a fixed deadline for each Enter when output runs
+  ahead of the monitor. If no current, stable composer proves a verdict at expiry,
+  the result is `SubmitUnverified` and no Enter retry is attempted.
+  [Agent delivery](docs/agents-and-delivery.md#sendoptions)
+
 - A direct Windows PTY supplies its live launch root to the controller's heuristic
   foreground check. With explicit `ForegroundPolicy::AcceptHeuristic`, the controller
   can observe and answer questions on that terminal.

@@ -1598,7 +1598,7 @@ mod verified_receipts {
             visibility,
             ignore_enter,
             Timing::default().submit_retry_max,
-            &[],
+            &["--background-title"],
         )
     }
 
@@ -1609,7 +1609,7 @@ mod verified_receipts {
         extra_args: &[&str],
     ) -> (AgentTerminal, Receiver<Event>, tempfile::TempDir) {
         let home = tempfile::tempdir().unwrap();
-        let mut args = vec!["composer", "--background-title", "--record-enter"];
+        let mut args = vec!["composer", "--record-enter"];
         args.extend_from_slice(extra_args);
         if ignore_enter {
             args.push("--ignore-enter");
@@ -1642,6 +1642,21 @@ mod verified_receipts {
     #[test]
     fn background_titles_do_not_deliver_a_retained_message() {
         for strict in [false, true] {
+            let (term, events, _home) = session(Visibility::Readable, true);
+            let ticket = term.send("still pending", SendOptions { strict, ..submit() });
+            assert_eq!(
+                outcome(&term, &events, &ticket),
+                Aborted(AbortReason::SubmitUnverified)
+            );
+            assert_eq!(count_rows(&term, "> still pending"), 1);
+            assert_eq!(count_rows(&term, "enter-received"), 1);
+            assert!(!rows(&term).iter().any(|r| r.starts_with("you:")));
+        }
+    }
+
+    #[test]
+    fn a_stably_retained_message_gets_one_opted_in_retry() {
+        for strict in [false, true] {
             let (term, events, home) =
                 session_options(Visibility::Readable, true, 1, &["--input-log", "input.bin"]);
             let ticket = term.send("still pending", SendOptions { strict, ..submit() });
@@ -1670,7 +1685,7 @@ mod verified_receipts {
                 Visibility::Readable,
                 false,
                 Timing::default().submit_retry_max,
-                &["--hold-submit-display"],
+                &["--background-title", "--hold-submit-display"],
             );
             let ticket = term.send("slow redraw", SendOptions { strict, ..submit() });
             assert_eq!(
@@ -1724,7 +1739,8 @@ mod verified_receipts {
     #[test]
     fn an_unreadable_or_panicking_composer_gets_no_enter_retry() {
         for visibility in [Visibility::UnknownAfterEnter, Visibility::PanicAfterEnter] {
-            let (term, events, _home) = session(visibility, true);
+            let (term, events, _home) =
+                session_options(visibility, true, 1, &["--background-title"]);
             let ticket = term.send("uncertain receipt", submit());
             assert_eq!(
                 outcome(&term, &events, &ticket),

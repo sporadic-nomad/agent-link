@@ -571,18 +571,16 @@ impl Runner {
         let timing = &self.ctl.cfg.timing;
         let verify = VerifyTiming {
             quiet: timing.submit_verify_quiet,
-            // Reset commands may execute silently before drawing a new composer. A
-            // stale composer is neither a receipt nor permission to repeat the reset.
-            window: if reset.is_some() || self.ctl.cfg.reset_command == Some(text) {
-                timing.startup_max.max(timing.submit_verify_window)
-            } else {
-                timing.submit_verify_window
-            },
             poll: timing.submit_verify_poll,
         };
-        let start = Instant::now();
-        let deadline = start + verify.window;
-        let mut check = SubmitCheck::new(start, enter_fence);
+        // Reset commands may execute silently before drawing a new composer. A stale
+        // composer is neither a receipt nor permission to repeat the reset.
+        let window = if reset.is_some() || self.ctl.cfg.reset_command == Some(text) {
+            timing.startup_max.max(timing.submit_verify_window)
+        } else {
+            timing.submit_verify_window
+        };
+        let mut check = SubmitCheck::new(Instant::now() + window, enter_fence);
         loop {
             self.cancelled()?;
             let read = self.profile_read(reset, |profile, screen, _| {
@@ -594,10 +592,6 @@ impl Runner {
             let now = Instant::now();
             match check.poll(&read.view, read.value.flatten(), read.unseen, now, &verify) {
                 Settle::Done(outcome) => return Ok(outcome),
-                Settle::Wait(_) if reset.is_some() && now >= deadline => {
-                    return Ok(Submit::Unverified);
-                }
-                Settle::Wait(at) if reset.is_some() => self.ctl.sleep_until(at.min(deadline))?,
                 Settle::Wait(at) => self.ctl.sleep_until(at)?,
             }
         }

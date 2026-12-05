@@ -237,8 +237,8 @@ let Some(outcome) = ticket.wait(DELIVERY_WAIT) else {
 ```
 
 `Delivered` reports a queued paste and, with `submit`, a verified composer transition
-after Enter. Screen evidence is revalidated after profile callbacks; stale results
-cannot confirm submission. It is terminal evidence, not a protocol-level acknowledgement. `PastedUnsubmitted`: the shell, not the agent, was in front after one
+after Enter. Screen evidence is revalidated after profile callbacks. Unseen output and
+stale screen reads cannot confirm submission or extend the per-Enter verification deadline. It is terminal evidence, not a protocol-level acknowledgement. `PastedUnsubmitted`: the shell, not the agent, was in front after one
 relaunch, so a one-line text was left on the shell's input line without Enter. `Aborted`
 names why nothing (or nothing more) was typed: `ShellOnly`, `ForegroundUnproven` (another
 program owns the terminal), `TrustPromptBlocking`, `DialogBlocking`, `SubmitUnverified`, … The example exits

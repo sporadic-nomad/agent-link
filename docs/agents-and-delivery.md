@@ -377,6 +377,14 @@ pub struct SendOptions {
   - `UnreadableComposer::Refuse` *(default)*: no Enter; `AbortReason::SubmitUnverified`, with the text left in the composer.
   - `UnreadableComposer::EnterOnce`: **best effort, unverified.** See [Unreadable composers](#unreadable-composers-opt-in).
 
+Enter verification ends at its per-Enter deadline even if new output keeps the monitor
+behind the screen. A current, stable composer that still shows the text allows an
+explicitly enabled retry. If fresh, stable evidence is unavailable at the deadline,
+the ticket ends with `SubmitUnverified` and no retry. Hosts that previously relied on
+extra time while output was backed up can increase `Timing::submit_verify_window`.
+An in-flight profile callback runs synchronously on the job worker and must return
+before that worker can finish verification.
+
 An agent paste uses the launch that passed the readiness and foreground checks.
 If the host relaunches before the writer accepts the paste, a send or standalone reset starts
 those checks again, including host revalidation. A `reset_and_send` follow-up instead

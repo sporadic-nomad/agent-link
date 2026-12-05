@@ -78,9 +78,11 @@ pub struct Timing {
     /// that stays stable across polls during continuing output. Default 250 ms.
     pub submit_verify_quiet: Duration,
     /// Time to obtain a current dialog check before input, to observe the paste, or to
-    /// verify each Enter. Default 700 ms per check. A pending composer permits an
-    /// opted-in retry only after the Enter's window. Known reset commands allow at
-    /// least `startup_max` for their Enter receipt and are never retried.
+    /// verify each Enter. Default 700 ms per check. Unseen output and stale screen
+    /// reads do not extend the per-Enter deadline. At expiry, a retry requires a
+    /// current, stable composer that still shows the text and explicit retry opt-in.
+    /// Known reset commands allow at least `startup_max` for their Enter receipt
+    /// and are never retried. Profile callbacks run synchronously on the job worker.
     pub submit_verify_window: Duration,
     /// How often submit verification polls. Default 100 ms.
     pub submit_verify_poll: Duration,
