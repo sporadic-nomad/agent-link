@@ -6,6 +6,25 @@ format. Versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
+## [0.4.1] — 2026-12-05
+
+This release also publishes `agent-link-config` 0.1.1, which requires core 0.4.1. Neither
+changes an API.
+
+### Added
+
+- The Claude and Codex profiles have separation evidence: Claude 2.1.337 and Codex 0.174.0
+  kept separate logins in two config folders on macOS arm64, on 2026-12-05. So
+  `agent-link-config` offers extra accounts for them there: tested for those versions,
+  untested for later ones, and blocked for earlier ones and on other platforms.
+  [Results](docs/agent-launch-validation.md#separate-accounts)
+
+### Changed
+
+- The live separation test (`config/tests/separation_live.rs`) runs with any installed
+  version, and records that version. It gives the sign-in command the terminal's own
+  device instead of `/dev/tty`, which Bun-built CLIs such as Claude can't use on macOS.
+
 ## [0.4.0] — 2026-12-05
 
 This release also introduces `agent-link-config` 0.1.0. When migrating from core 0.3.1,

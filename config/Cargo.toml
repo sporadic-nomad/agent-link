@@ -1,6 +1,6 @@
 [package]
 name = "agent-link-config"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 # Minimum supported Rust version; checked separately in CI.
 rust-version = "1.85"
@@ -18,7 +18,7 @@ include = ["/src/**", "/tests/**", "/Cargo.toml", "/README.md", "/LICENSE", "!**
 [dependencies]
 # Profile launch builders, owned RPC launches, version checks, model lookups, and MCP
 # attachments with their shared limits.
-agent-link = { version = "0.4.0", path = "..", default-features = false, features = ["probe-models", "serde", "tools"] }
+agent-link = { version = "0.4.1", path = "..", default-features = false, features = ["probe-models", "serde", "tools"] }
 # Random IDs for new accounts. `agent-link` uses the same version; MSRV 1.85.
 getrandom = "0.4"
 serde = { version = "1", features = ["derive"] }
