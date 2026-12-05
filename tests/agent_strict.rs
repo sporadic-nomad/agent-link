@@ -647,7 +647,7 @@ fn dropping_with_a_full_receiver_resolves_even_a_job_blocked_in_host_code() {
 #[test]
 fn dropping_with_a_blocked_controller_publisher_never_waits_for_the_receiver() {
     let home = tempfile::tempdir().unwrap();
-    let (term, events) = spawn_agent(
+    let (term, published) = spawn_agent(
         SpawnSpec::direct(
             "/bin/cat",
             std::iter::empty::<&str>(),
@@ -656,13 +656,32 @@ fn dropping_with_a_blocked_controller_publisher_never_waits_for_the_receiver() {
         ),
         AgentSpec::default(),
     );
-    let capacity = events.capacity().unwrap();
-    for _ in 0..capacity + 2 {
-        // One job at a time avoids depending on the size of the pending-job queue.
+    // Fanout serves the spawn receiver first. Keep it drained so we can observe
+    // the controller starting the delivery that cannot fit in this later receiver.
+    let events = term.terminal().subscribe();
+    let send_empty = || {
         let ticket = term.send("", SendOptions::default());
-        assert_eq!(ticket.wait(WAIT), Some(Aborted(AbortReason::EmptyText)));
+        let expected = Aborted(AbortReason::EmptyText);
+        assert_eq!(ticket.wait(WAIT), Some(expected.clone()));
+        wait_event(term.terminal(), &published, WAIT, |event| {
+            matches!(event, Event::Delivery { ticket: id, outcome, .. }
+                if *id == ticket.id() && *outcome == expected)
+        });
+    };
+    let capacity = events.capacity().unwrap();
+    loop {
+        let before = events.len();
+        if before == capacity {
+            break;
+        }
+        send_empty();
+        // Ticket resolution precedes fanout and admission release. Pace this
+        // loop on fanout so it cannot exhaust the controller's job slots.
+        wait_until("a delivery to reach the retained receiver", || {
+            events.len() > before
+        });
     }
-    wait_until("full controller event receiver", || events.is_full());
+    send_empty();
     let pid = term.terminal().pid().unwrap() as libc::pid_t;
     let (done_tx, done_rx) = crossbeam_channel::bounded(1);
     let dropper = std::thread::spawn(move || {
