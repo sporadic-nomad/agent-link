@@ -248,6 +248,7 @@ impl From<std::io::Error> for Gap {
 
 const CEILINGS: Limits = Limits::MAX;
 
+#[cfg_attr(test, derive(Clone))]
 pub(super) struct Options {
     pub(super) limits: Limits,
     // Tests can advance a manual clock. The ordinary clock coalesces missed ticks.

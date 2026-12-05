@@ -189,10 +189,14 @@ impl Peer {
     }
 
     fn attach(&self) -> TurnReceiver {
+        self.attach_with(Options::default())
+    }
+
+    fn attach_with(&self, options: Options) -> TurnReceiver {
         let mut found = None;
         until(
             "retiring worker released slot",
-            || match ClaudeSource::attach(&self.term, Options::default()) {
+            || match ClaudeSource::attach(&self.term, options.clone()) {
                 Ok(rx) => {
                     found = Some(rx);
                     true
@@ -391,9 +395,13 @@ impl Parser for PausedFinal {
 
 #[test]
 fn switch_while_parsed_discards_old_queue_and_peer_append_then_skips_copied_history() {
+    use crate::agent::turns::tests::peer::{clock, tick};
+
     let (_lock, home) = project();
     let a = Peer::start(home.path(), false, false);
     let b = Peer::start(home.path(), false, false);
+    let (a_clock, a_options) = clock();
+    let (b_clock, b_options) = clock();
     let (barrier, pause) = Barrier::new();
     let (source, inner) = ClaudeSource::for_terminal(&a.term).unwrap();
     let ar = a
@@ -404,15 +412,17 @@ fn switch_while_parsed_discards_old_queue_and_peer_append_then_skips_copied_hist
                 inner,
                 pause: Some(pause),
             },
-            Options::default(),
+            a_options.clone(),
         )
         .unwrap();
-    let br = b.attach();
+    let br = b.attach_with(b_options);
     observed(&ar, &a.file);
     observed(&br, &b.file);
     a.write(&a.initial, "queued");
+    tick(&a_clock);
     observed(&ar, &a.file);
     a.write(&a.initial, "held");
+    tick(&a_clock);
     barrier.wait();
 
     let next = fresh_id();
@@ -424,6 +434,8 @@ fn switch_while_parsed_discards_old_queue_and_peer_append_then_skips_copied_hist
     .unwrap();
     append(&dest, &encode(&a.rows(&a.initial, "copied prior turn")));
     fs::write(a.home.path().join("next"), &next).unwrap();
+    // Keep B between polls while A replaces its witness. A still switches in
+    // the middle of its own parser's pass.
     a.command("/clear");
     fs::write(b.home.path().join("foreign"), &a.initial).unwrap();
     fs::write(
@@ -433,6 +445,7 @@ fn switch_while_parsed_discards_old_queue_and_peer_append_then_skips_copied_hist
     .unwrap();
     b.command("foreign");
     b.write(&b.initial, "unaffected");
+    tick(&b_clock);
     observed(&br, &b.file);
     assert_eq!(br.try_recv().unwrap().text, "unaffected");
     let submitted = b.term.send(
@@ -453,10 +466,11 @@ fn switch_while_parsed_discards_old_queue_and_peer_append_then_skips_copied_hist
 
     barrier.release();
     gap(&ar, Gap::SessionChanged);
-    let rebound = a.attach();
+    let rebound = a.attach_with(a_options);
     observed(&rebound, &dest);
     assert!(rebound.try_recv().is_none());
     a.write(&next, "fresh after clear");
+    tick(&a_clock);
     observed(&rebound, &dest);
     assert_eq!(rebound.try_recv().unwrap().text, "fresh after clear");
     assert!(rebound.try_recv().is_none());
@@ -464,6 +478,7 @@ fn switch_while_parsed_discards_old_queue_and_peer_append_then_skips_copied_hist
     // The other terminal's ordinary verified reset still completes independently.
     fs::write(b.home.path().join("next"), fresh_id()).unwrap();
     assert_eq!(b.term.reset().wait(WAIT), Some(DeliveryOutcome::Delivered));
+    tick(&b_clock);
     gap(&br, Gap::SessionChanged);
 }
 
