@@ -5,8 +5,8 @@
 //! agent that left (relaunched first), without a reset command; a reset and a message as
 //! one delivery — the message only after the fresh screen, also through a silent reset;
 //! the Ctrl-C that ends the fake. The opt-in turn gate (`Timing::reset_turn_wait`) against
-//! a turn the fake shows with its spinner title (`--title`, `--reply-ms`): off, a reset
-//! requested mid-turn is typed into it and refused (`--refuse-busy-reset`); on, it waits
+//! a turn the fake shows with its working title (`--steady-title`, `--reply-ms`): off,
+//! a reset requested mid-turn is typed into it and refused (`--refuse-busy-reset`); on, it waits
 //! for the turn, gives up with nothing typed, follows an agent that died mid-turn
 //! (`--crash-mid-reply-ms`) or was interrupted, and ends with the terminal.
 #![cfg(all(unix, feature = "agent"))]
@@ -308,8 +308,13 @@ fn reset_and_send_waits_through_a_silent_reset() {
 }
 
 /// The fake in the test shell with the turn gate bounded by `wait`, tracing on.
+/// A steady working title tests the turn gate independently of animated output racing
+/// the seed submit receipt. Continuous title output is covered by verified_receipts.
 fn gated(flags: &[&str], wait: Duration) -> (AgentTerminal, Receiver<Event>, TempDir) {
     logger::install();
+    let flags: Vec<_> = std::iter::once("--steady-title")
+        .chain(flags.iter().copied())
+        .collect();
     shell(AgentSpec {
         timing: Timing {
             reset_turn_wait: wait,
@@ -317,7 +322,7 @@ fn gated(flags: &[&str], wait: Duration) -> (AgentTerminal, Receiver<Event>, Tem
         },
         trust: TrustPolicy::unattended(),
         trace: Some(true),
-        ..AgentSpec::new(fake_profile("composer", flags))
+        ..AgentSpec::new(fake_profile("composer", &flags))
     })
 }
 
@@ -325,7 +330,12 @@ fn gated(flags: &[&str], wait: Duration) -> (AgentTerminal, Receiver<Event>, Tem
 /// until its spinner title made the activity `Working`.
 fn start_turn(term: &AgentTerminal, events: &Receiver<Event>) {
     let ticket = term.send("old conversation", submit());
-    assert_eq!(outcome(term, events, &ticket), Delivered);
+    assert_eq!(
+        outcome(term, events, &ticket),
+        Delivered,
+        "seed turn trace: {:#?}",
+        logger::lines_for(term.terminal().id())
+    );
     wait_until("the agent working", || term.activity() == Activity::Working);
 }
 
@@ -346,16 +356,15 @@ fn step_at(term: &AgentTerminal, step: &str) -> usize {
 /// `/clear` during a task) and the follow-up is withheld.
 #[test]
 fn without_the_turn_gate_a_reset_is_typed_into_the_running_turn() {
-    let (term, events, home) = fake(
-        "composer",
+    let (term, events, home) = gated(
         &[
-            "--title",
             "--refuse-busy-reset",
             "--reply-ms",
             "5000",
             "--input-log",
             "input.bin",
         ],
+        Timing::default().reset_turn_wait,
     );
     start_turn(&term, &events);
     let both = term.reset_and_send("follow-up payload", submit());
@@ -375,7 +384,6 @@ fn without_the_turn_gate_a_reset_is_typed_into_the_running_turn() {
 fn the_turn_gate_holds_a_reset_until_the_turn_ends() {
     let (term, events, home) = gated(
         &[
-            "--title",
             "--refuse-busy-reset",
             "--reply-ms",
             "2500",
@@ -414,10 +422,8 @@ fn the_turn_gate_holds_a_reset_until_the_turn_ends() {
 fn a_turn_that_outlasts_the_turn_gate_ends_agent_working_with_nothing_typed() {
     let bound = Duration::from_secs(1);
     for compound in [false, true] {
-        let (term, events, home) = gated(
-            &["--title", "--reply-ms", "30000", "--input-log", "input.bin"],
-            bound,
-        );
+        let (term, events, home) =
+            gated(&["--reply-ms", "30000", "--input-log", "input.bin"], bound);
         start_turn(&term, &events);
         let start = Instant::now();
         let ticket = if compound {
@@ -444,20 +450,16 @@ fn a_turn_that_outlasts_the_turn_gate_ends_agent_working_with_nothing_typed() {
 #[test]
 fn a_reset_held_by_the_turn_gate_relaunches_an_agent_that_died_mid_turn() {
     let (term, events, _home) = gated(
-        &[
-            "--title",
-            "--reply-ms",
-            "60000",
-            "--crash-mid-reply-ms",
-            "3000",
-        ],
+        &["--reply-ms", "60000", "--crash-mid-reply-ms", "3000"],
         Duration::from_secs(40),
     );
     let mut states = Vec::new();
     let ticket = term.send("old conversation", submit());
     assert_eq!(
         outcome_with_states(&term, &events, &ticket, &mut states),
-        Delivered
+        Delivered,
+        "seed turn trace: {:#?}",
+        logger::lines_for(term.terminal().id())
     );
     wait_until("the agent working", || term.activity() == Activity::Working);
     let reset = term.reset();
@@ -485,7 +487,7 @@ fn a_reset_held_by_the_turn_gate_relaunches_an_agent_that_died_mid_turn() {
 /// call returns at once, and the reset and its follow-up go to a relaunched agent.
 #[test]
 fn interrupting_the_turn_releases_a_reset_held_by_the_turn_gate() {
-    let (term, events, _home) = gated(&["--title", "--reply-ms", "60000"], Duration::from_secs(40));
+    let (term, events, _home) = gated(&["--reply-ms", "60000"], Duration::from_secs(40));
     start_turn(&term, &events);
     let both = term.reset_and_send("follow-up payload", submit());
     let id = term.terminal().id();
@@ -505,7 +507,7 @@ fn interrupting_the_turn_releases_a_reset_held_by_the_turn_gate() {
 /// Dropping the terminal ends a reset held by the gate: its ticket is `Disposed`.
 #[test]
 fn dropping_the_terminal_ends_a_reset_held_by_the_turn_gate() {
-    let (term, events, _home) = gated(&["--title", "--reply-ms", "60000"], Duration::from_secs(40));
+    let (term, events, _home) = gated(&["--reply-ms", "60000"], Duration::from_secs(40));
     start_turn(&term, &events);
     let reset = term.reset();
     logger::wait_line(term.terminal().id(), WAITS, WAIT);

@@ -43,7 +43,8 @@
 //!   cannot reset it), the rest of the exit runs as usual.
 //! - Esc is read (a lone ESC never swallows the byte after it) and ignored.
 //! - `--title`: OSC 0 title `fake`, a Braille glyph + ` fake` every 100 ms while a reply is
-//!   pending. `--background-title`: a title update every 100 ms even while idle.
+//!   pending. `--steady-title`: the same working title, set once and cleared when the
+//!   reply ends. `--background-title`: a title update every 100 ms even while idle.
 //!   `--record-enter`: show every Enter; `--ignore-enter`: keep its composer unchanged.
 //!   `--submit-display-delay-ms N`: accept each ordinary submit immediately but keep
 //!   the composer unchanged until its display delay; repeated Enters queue duplicates.
@@ -251,6 +252,7 @@ struct Opts {
     scene: &'static str,
     sync: bool,
     title: bool,
+    steady_title: bool,
     background_title: bool,
     ignore_enter: bool,
     record_enter: bool,
@@ -345,6 +347,7 @@ impl Opts {
             scene,
             sync: false,
             title: false,
+            steady_title: false,
             background_title: false,
             ignore_enter: false,
             record_enter: false,
@@ -373,8 +376,9 @@ impl Opts {
                     opts.sync = true;
                     continue;
                 }
-                "--title" => {
+                "--title" | "--steady-title" => {
                     opts.title = true;
+                    opts.steady_title = flag == "--steady-title";
                     continue;
                 }
                 "--background-title" => {
@@ -683,6 +687,11 @@ impl App {
         }
     }
 
+    fn spinner_tick(&self) -> Option<(Instant, usize)> {
+        self.spinner
+            .filter(|&(_, frame)| frame == 0 || !self.opts.steady_title)
+    }
+
     fn next_deadline(&self) -> Option<Instant> {
         let (visible_at, fresh_at) = match self.stage {
             Stage::Resetting {
@@ -708,7 +717,7 @@ impl App {
                 .front()
                 .filter(|_| !self.opts.hold_submit_display)
                 .map(|(at, _)| *at),
-            self.spinner.map(|(at, _)| at),
+            self.spinner_tick().map(|(at, _)| at),
             self.progress_clear,
             self.background_title_at,
         ]
@@ -787,7 +796,7 @@ impl App {
             }
             self.draw();
         }
-        if let Some((at, frame)) = self.spinner {
+        if let Some((at, frame)) = self.spinner_tick() {
             if at <= now {
                 set_title(&format!("{} fake", SPINNER[frame % SPINNER.len()]));
                 self.spinner = Some((at + SPINNER_EVERY, frame + 1));
