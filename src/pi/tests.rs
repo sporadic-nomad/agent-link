@@ -420,6 +420,117 @@ fn prompt_dispositions_and_refusals_keep_the_record() {
     );
 }
 
+fn snapshot(shared: &Shared) -> Snapshot {
+    lock(&shared.state).snapshot.clone()
+}
+
+/// Pi's abort names no run, so the snapshot says which prompt started the active one: the
+/// one whose `started` response came before the run's `agent_start`.
+#[test]
+fn the_active_run_names_the_prompt_that_started_it() {
+    let shared = shared();
+    let start = json!({"type": "agent_start"});
+    let settled = json!({"type": "agent_settled", "aborted": false});
+    // A run that no prompt of this session started, such as an extension's.
+    feed(&shared, 0, &start).unwrap();
+    assert!(snapshot(&shared).running);
+    assert_eq!(snapshot(&shared).run_prompt, None);
+    feed(&shared, 1, &settled).unwrap();
+
+    let prompt = command(&shared, Command::Prompt).unwrap();
+    written(&shared);
+    feed(&shared, 2, &answer("prompt_started", prompt.id())).unwrap();
+    // Not before the run itself.
+    assert_eq!(snapshot(&shared).run_prompt, None);
+    feed(&shared, 3, &start).unwrap();
+    assert_eq!(snapshot(&shared).run_prompt.as_deref(), Some(prompt.id()));
+    // A retry's `agent_start` in the same run.
+    feed(&shared, 4, &start).unwrap();
+    assert_eq!(snapshot(&shared).run_prompt.as_deref(), Some(prompt.id()));
+    feed(&shared, 5, &settled).unwrap();
+    assert_eq!(snapshot(&shared).run_prompt, None);
+    // The next run isn't that prompt's any more.
+    feed(&shared, 6, &start).unwrap();
+    assert!(snapshot(&shared).running);
+    assert_eq!(snapshot(&shared).run_prompt, None);
+    feed(&shared, 7, &settled).unwrap();
+
+    // A started prompt whose run settled without an `agent_start` names no later run.
+    let prompt = command(&shared, Command::Prompt).unwrap();
+    written(&shared);
+    feed(&shared, 8, &answer("prompt_started", prompt.id())).unwrap();
+    feed(&shared, 9, &settled).unwrap();
+    feed(&shared, 10, &start).unwrap();
+    assert_eq!(snapshot(&shared).run_prompt, None);
+
+    // Only a `started` response names a run.
+    for name in [
+        "prompt_handled",
+        "prompt_queued",
+        "prompt_future",
+        "prompt_refused",
+    ] {
+        let shared = self::shared();
+        let prompt = command(&shared, Command::Prompt).unwrap();
+        written(&shared);
+        feed(&shared, 0, &answer(name, prompt.id())).unwrap();
+        feed(&shared, 1, &start).unwrap();
+        assert_eq!(snapshot(&shared).run_prompt, None, "{name}");
+    }
+}
+
+/// Pi answers a prompt whose extension command threw as handled, after an
+/// `extension_error` for `command`. Only that error, after the prompt's admission, marks
+/// the response.
+#[test]
+fn a_failed_extension_command_marks_its_handled_response() {
+    let errors = fixture()["other"].clone();
+    let error = |event: &str| {
+        let errors = errors.as_array().unwrap().iter();
+        let mut found = errors.filter(|r| r["type"] == "extension_error" && r["event"] == event);
+        found.next().expect("the fixture's error").clone()
+    };
+    let handled = |shared: &Arc<Shared>, before: &[&str], after: &[&str], answer_name: &str| {
+        let mut seq = 0;
+        let mut feed_all = |events: &[&str]| {
+            for event in events {
+                feed(shared, seq, &error(event)).unwrap();
+                assert!(matches!(recv(shared).portable.kind, EventKind::Other));
+                seq += 1;
+            }
+        };
+        feed_all(before);
+        let prompt = command(shared, Command::Prompt).unwrap();
+        written(shared);
+        feed_all(after);
+        feed(shared, 99, &answer(answer_name, prompt.id())).unwrap();
+        recv(shared).response.unwrap().command_failed
+    };
+    assert!(handled(&shared(), &[], &["command"], "prompt_handled"));
+    assert!(handled(
+        &shared(),
+        &[],
+        &["command", "tool_call"],
+        "prompt_handled"
+    ));
+    // Another handler's error, or none.
+    assert!(!handled(&shared(), &[], &["tool_call"], "prompt_handled"));
+    assert!(!handled(&shared(), &[], &[], "prompt_handled"));
+    // A command error before this prompt was admitted was another prompt's.
+    assert!(!handled(&shared(), &["command"], &[], "prompt_handled"));
+    // Only a handled prompt ran a command, and each error marks one response.
+    for name in ["prompt_started", "prompt_queued", "prompt_future"] {
+        let shared = shared();
+        assert!(!handled(&shared, &[], &["command"], name), "{name}");
+        let prompt = command(&shared, Command::Prompt);
+        if let Ok(prompt) = prompt {
+            written(&shared);
+            feed(&shared, 100, &answer("prompt_handled", prompt.id())).unwrap();
+            assert!(!recv(&shared).response.unwrap().command_failed, "{name}");
+        }
+    }
+}
+
 #[test]
 fn a_provider_failure_after_acceptance_ends_the_turn_as_failed() {
     let shared = shared();

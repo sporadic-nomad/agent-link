@@ -276,6 +276,11 @@ impl Peer {
         self.turn(|_| {})
     }
 
+    /// The rest of a turn that was already sent.
+    fn send_turn_end(&self) -> (String, Ended) {
+        self.turn(|_| {})
+    }
+
     /// Reads until the stream ends; returns whether any event ended a turn.
     fn drain(&self) -> bool {
         let mut ended = false;
@@ -1175,13 +1180,16 @@ fn a_pi_run_ends_only_at_agent_settled() {
 }
 
 /// A prompt that starts no run ends its turn at its response: `Completed` when an extension
-/// handled it, `Unknown` when Pi queued it or gave no disposition. There's nothing to
-/// interrupt then.
+/// handled it, `Failed` when Pi reported that the extension command's handler threw (Pi
+/// answers that prompt as handled too), `Unknown` when Pi queued it or gave no disposition.
+/// There's nothing to interrupt then.
 #[test]
 fn a_pi_prompt_without_a_run_ends_at_its_response() {
     let peer = start(RpcProtocol::PiRpc, "session");
     ready(&peer);
     for (prompt, status) in [
+        ("failed", CompletionStatus::Failed),
+        // The command error before it was the earlier prompt's.
         ("handled", CompletionStatus::Completed),
         ("queued", CompletionStatus::Unknown),
         ("unknown", CompletionStatus::Unknown),
@@ -1391,4 +1399,165 @@ fn an_already_expired_startup_timeout_is_a_missed_deadline() {
             Some(SessionFailure::DeadlineExceeded)
         );
     }
+}
+
+/// Pi's abort names no run. While an extension's own run is active, Pi refuses a prompt;
+/// an interrupt before that refusal is read must not abort the extension's run.
+#[test]
+fn a_pi_interrupt_never_aborts_a_run_that_its_turn_did_not_start() {
+    let peer = start(RpcProtocol::PiRpc, "session");
+    ready(&peer);
+    // An extension command leaves a run of its own active.
+    assert_eq!(peer.send_turn("background").1, completed());
+    let NativeSession::Pi(pi) = peer.session.native() else {
+        unreachable!()
+    };
+    common::wait_until("the extension's run", || pi.snapshot().running);
+    assert_eq!(pi.snapshot().run_prompt, None);
+    assert!(matches!(
+        peer.session.interrupt(deadline()),
+        Err(SessionError::NoActiveTurn)
+    ));
+    // A turn is pending and a run is active, but the run isn't this turn's.
+    peer.session.send("hello", deadline()).unwrap();
+    assert!(matches!(
+        peer.session.interrupt(deadline()),
+        Err(SessionError::NoActiveTurn)
+    ));
+    let (text, end) = peer.send_turn_end();
+    assert_eq!(
+        (text.as_str(), end),
+        ("", self::end(CompletionStatus::Failed, true))
+    );
+    assert!(pi.snapshot().running, "the extension's run goes on");
+    assert!(!peer.inputs().contains(&"abort".into()));
+    assert_eq!(peer.session.failure(), None);
+}
+
+/// ACP's `session/prompt` stays open for the whole turn. An error after the agent's own
+/// messages is a failed turn; only an error before any of them says that it never started.
+#[test]
+fn an_acp_error_after_the_agents_own_messages_is_not_a_refusal() {
+    let peer = start(RpcProtocol::Acp, "session");
+    ready(&peer);
+    assert_eq!(
+        peer.send_turn("midfail"),
+        ("partial".into(), end(CompletionStatus::Failed, false))
+    );
+    assert_eq!(peer.session.failure(), None);
+    assert_eq!(
+        peer.send_turn("reject"),
+        (String::new(), end(CompletionStatus::Failed, true))
+    );
+    assert_eq!(peer.send_turn("hello"), ("hi".into(), completed()));
+}
+
+/// A new Codex thread's identity is known only from the `thread/start` response. Text
+/// that names a thread before that can be another thread's, so it's never the root's
+/// reply. A resumed thread's root is the ID asked for, so its scope is known at once.
+#[test]
+fn codex_text_before_the_root_is_known_is_never_the_roots_reply() {
+    for resume in [false, true] {
+        let peer = start_with(RpcProtocol::CodexAppServer, "early", |spec| match resume {
+            true => spec.with_resume("t"),
+            false => spec,
+        });
+        let event = peer.next();
+        assert_eq!(event.portable.context.session_id.as_deref(), Some("child"));
+        assert!(
+            matches!(&event.portable.kind, EventKind::Text { text, .. } if text == "early"),
+            "resume: {resume}"
+        );
+        assert!(event.reply().is_none(), "resume: {resume}");
+        assert!(event.turn_end.is_none() && event.approval.is_none());
+        if resume {
+            assert_eq!(event.scope, Scope::Other);
+        }
+        // The root wasn't known when that event was read.
+        assert!(peer.session.ready().outcome().is_none());
+        std::fs::write(peer.path("release"), "").unwrap();
+        assert_eq!(ready(&peer).session_id.as_deref(), Some("t"));
+        assert_eq!(peer.send_turn("hello"), ("hi".into(), completed()));
+    }
+}
+
+/// A send that waits out a full request budget, which a budget of one request can be
+/// right after the handshake's last request: `send` itself never waits.
+fn send_when_admitted(peer: &Peer, text: &str) {
+    common::wait_until("the send's admission", || {
+        match peer.session.send(text, deadline()) {
+            Ok(()) => true,
+            Err(SessionError::Transport(agent_link::Error::QueueFull)) => false,
+            Err(error) => panic!("{error}"),
+        }
+    });
+}
+
+/// An adapter charges a request until its dispatcher has released it, after the ticket's
+/// waiter wakes. The handshake's second request waits for that slot instead of failing,
+/// so a budget of one request is enough.
+#[test]
+fn one_request_slot_is_enough_for_the_handshake() {
+    for protocol in [RpcProtocol::CodexAppServer, RpcProtocol::Acp] {
+        for _ in 0..8 {
+            let peer = start_with(protocol, "session", |spec| {
+                let mut codex = CodexLimits::default();
+                codex.pending_requests = 1;
+                let mut acp = AcpLimits::default();
+                acp.pending_requests = 1;
+                spec.with_codex_limits(codex).with_acp_limits(acp)
+            });
+            ready(&peer);
+            send_when_admitted(&peer, "hello");
+            assert_eq!(
+                peer.turn(|_| {}),
+                ("hi".into(), completed()),
+                "{protocol:?}"
+            );
+        }
+    }
+}
+
+/// The identity check after a handled Pi prompt waits for a request slot too, without
+/// holding up the receive that asked for it: here the only slot is taken by another prompt
+/// that Pi answers later.
+#[test]
+fn a_pi_identity_check_waits_for_a_request_slot() {
+    let peer = start_with(RpcProtocol::PiRpc, "session", |spec| {
+        let mut limits = agent_link::pi::Limits::default();
+        limits.pending_requests = 1;
+        spec.with_pi_limits(limits)
+    });
+    ready(&peer);
+    send_when_admitted(&peer, "handled");
+    // Once Pi has answered that prompt, the host's own prompt takes the only slot.
+    let NativeSession::Pi(pi) = peer.session.native() else {
+        unreachable!()
+    };
+    let mut held = None;
+    common::wait_until("the held prompt's admission", || {
+        held = pi.prompt("hold", deadline()).ok();
+        held.is_some()
+    });
+    // The handled prompt's response is read with the budget full: the turn stays open,
+    // and the session goes on.
+    let event = peer.next();
+    assert_eq!(event.portable.native_method, "response");
+    assert!(event.turn_end.is_none());
+    assert!(held.as_ref().unwrap().outcome().is_none());
+    assert_eq!(peer.session.failure(), None);
+    assert!(matches!(
+        peer.session.send("hello", deadline()),
+        Err(SessionError::Busy)
+    ));
+    // The slot is free once Pi answers the held prompt: the check goes out, and its
+    // response ends the turn.
+    std::fs::write(peer.path("release"), "").unwrap();
+    let (_, end) = peer.turn(|_| {});
+    assert_eq!(end, completed());
+    assert_eq!(peer.session.failure(), None);
+    let states = peer.inputs().iter().filter(|i| *i == "get_state").count();
+    assert_eq!(states, 2, "{:?}", peer.inputs());
+    send_when_admitted(&peer, "hello");
+    assert_eq!(peer.turn(|_| {}), ("hi".into(), completed()));
 }

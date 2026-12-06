@@ -16,7 +16,9 @@ adapters, chosen by `AgentProfile::rpc_protocol`: a handshake helper thread, one
 readiness ticket, one turn-end event per send, scope and replay facts, and single-use
 approval tokens that never widen. Pi's extension dialogs are a separate token
 (`session::SessionDialog`), never an approval: no policy confirms, selects or types, the
-automatic policies cancel them, and an unanswered one is cancelled at its deadline. It
+automatic policies cancel them, and an unanswered one is cancelled at its deadline. Its own
+follow-up requests wait for a slot in an adapter's request budget (`handshake::admit`),
+because adapters release a request only after its ticket settles; `send` never waits. It
 only composes the adapters; their semantics stay theirs, and Codex's `turn/start`
 responses reach it through a crate-private hook.
 With `tokio`, its tickets and its receiver are awaitable without a thread or a second
@@ -271,7 +273,7 @@ python3 scripts/check.py --skip-tests
 ```
 
 This checks formatting, the supported feature combinations, all-target Clippy with
-warnings denied, default-feature and `turns`-only core rustdoc and all-feature workspace rustdoc. Reserve `python3 scripts/check.py` (without `--skip-tests`)
+warnings denied, default-feature, `turns`-only and `session`-only core rustdoc and all-feature workspace rustdoc. Reserve `python3 scripts/check.py` (without `--skip-tests`)
 for release preparation or an explicit request for a full run; it also runs the full
 non-live test suite. CI continues to run the full gate.
 

@@ -198,6 +198,15 @@ own lock is taken before an adapter's, never during blocking I/O, a wait or a ho
 callback, and adapters never take it. Events are mapped as they are received, so their
 order and bounds are the adapter's.
 
+**A request budget of one is enough for the facade's own requests.** An adapter keeps a
+request charged until its dispatcher has released it, shortly after the request's ticket
+settles. The handshake's second request (Codex `thread/start` or `thread/resume`, ACP
+`session/new`, `session/resume` or `session/load`) and the identity check after a
+[handled Pi prompt](#when-a-turn-ends) wait for a slot within their deadline instead of
+failing. The Pi check never waits in your receive: if it finds the budget full, a second
+short-lived thread waits for the slot. `send` itself never waits: with a full budget it
+returns `Transport(Error::QueueFull)`, and you can send again.
+
 ---
 
 ## Turns
@@ -221,9 +230,9 @@ receives that event**, so `send` stays `Busy` until then.
 | Protocol | The event with `turn_end` | `status` | `rejected` |
 | --- | --- | --- | --- |
 | Codex | The root `turn/completed` for the turn that the `turn/start` response named. If that response is a native error, or the turn had already ended when it arrived, the `turn/start` response itself (`native_method` `"turn/start"`, kind `Other`) | Codex's turn status: `completed`, `interrupted` and `failed` map to `Completed`, `Interrupted` and `Failed`, anything else to `Unknown`. A response that ends a turn whose status the adapter didn't record gives `Unknown` | `true` for an error response to `turn/start` |
-| ACP | The `session/prompt` response | `end_turn` is `Completed`, `cancelled` is `Interrupted`, any other stop reason is `Unknown` | `true` for an error response, with status `Failed` |
+| ACP | The `session/prompt` response | `end_turn` is `Completed`, `cancelled` is `Interrupted`, any other stop reason is `Unknown`. An error response is `Failed` | `true` for an error response that arrives before any update or request from the agent in that turn. An error after one is a failed turn, not a refusal |
 | Claude | The next `result` after the send | `success` with `is_error: false` is `Completed`; `error_during_execution`, `error_max_turns`, `error_max_budget_usd` and `error_max_structured_output_retries` are `Failed`; anything else is `Unknown` | Never: Claude's refusals arrive as an error result |
-| Pi | The `agent_settled` that ends the run that the `prompt` started (its response's disposition `started`). A prompt that started no run ends at its response (`native_method` `"response"`, kind `Other`) | `aborted: true` is `Interrupted`; otherwise Pi's own rule, the run's last assistant stop reason: `stop` and `length` are `Completed`, `error` is `Failed`, `aborted` is `Interrupted`, anything else `Unknown`. A prompt without a run: `Completed` for disposition `handled` (an extension consumed it), at the response to a `get_state` that the facade then sends, because an extension command can switch sessions: another identity ends the session with `SessionFailure::Protocol` instead of the turn; `Unknown` for `queued` or a disposition the adapter doesn't know | `true` for a `success: false` response, with status `Failed` |
+| Pi | The `agent_settled` that ends the run that the `prompt` started (its response's disposition `started`). A prompt that started no run ends at its response (`native_method` `"response"`, kind `Other`) | `aborted: true` is `Interrupted`; otherwise Pi's own rule, the run's last assistant stop reason: `stop` and `length` are `Completed`, `error` is `Failed`, `aborted` is `Interrupted`, anything else `Unknown`. A prompt without a run: `Completed` for disposition `handled` (an extension consumed it), or `Failed` if Pi reported that the extension command's handler failed, at the response to a `get_state` that the facade then sends, because an extension command can switch sessions: another identity ends the session with `SessionFailure::Protocol` instead of the turn; `Unknown` for `queued` or a disposition the adapter doesn't know | `true` for a `success: false` response, with status `Failed` |
 
 **Use `turn_end`, not `EventKind::TurnCompleted`:**
 
@@ -242,7 +251,17 @@ receives that event**, so `send` stays `Busy` until then.
   a run that this turn didn't start, so the facade doesn't wait for a run that may never
   come, and doesn't report it as `Completed`. A run that an extension starts after
   `handled` arrives outside any turn; Pi refuses a `send` while it runs, which ends that
-  turn as `rejected`.
+  turn as `rejected`, and `interrupt` never aborts that run.
+- **A handled Pi prompt can be a failed extension command.** Pi 1.8.0 answers a prompt
+  whose command handler threw as `handled`, after an `extension_error` record for
+  `command`. The turn then ends as `Failed`, not `Completed`. `Completed` means only that
+  Pi reported no failure of the command.
+- **`rejected` means that the turn never started, so an ACP error counts only before the
+  agent's own messages.** ACP's `session/prompt` stays open for the whole turn: an agent
+  can stream text or run an approved tool and then answer with an error. That turn ends as
+  `Failed` with `rejected: false`, so don't send it again as if nothing had happened. ACP
+  has no stronger proof of a refusal than that silence: an agent that works without
+  reporting anything and then answers with an error looks the same as one that refused.
 
 Codex `turn/start` responses that end nothing are hidden, as the Codex adapter hides every
 response.
@@ -295,9 +314,12 @@ another abort, each answered once the run has settled.
 
 - `SessionError::NoActiveTurn` if there's no turn to interrupt, or not yet: Codex needs the
   turn's ID from its `turn/start` response or a notification, a resumed Claude session
-  needs Claude to have reported its ID, and a Pi turn needs its run to have started
-  (`agent_start`). Before that, Pi would answer an abort at once, and the run would start
-  anyway. An ACP or Claude turn needs its prompt to be written to the agent first, because
+  needs Claude to have reported its ID, and a Pi turn needs the run that its prompt
+  started to be active: Pi's `started` response to that prompt, then the run's
+  `agent_start`. Before that, Pi would answer an abort at once, and the run would start
+  anyway. **Pi's abort names no run**, so the facade never sends one while the active run
+  isn't this turn's, such as a run that an extension started: that prompt is refused, and
+  an abort would stop the extension's run instead. An ACP or Claude turn needs its prompt to be written to the agent first, because
   those adapters write a cancel or control request ahead of queued messages: right after
   `send`, retry `interrupt` until it's admitted.
 - `SessionError::Busy` while a Codex interrupt is pending. Otherwise, as for `send`.
@@ -391,6 +413,13 @@ An event has `Scope::Other` only when it names a native session that differs fro
 session's own. It never ends the root turn and never carries a usable approval token. An
 event that names no session is `Root`.
 
+**Before the root's identity is known, a named event is `Root` without reply text.** A new
+Codex thread or ACP session gets its ID from the handshake's last response. An event that
+names a session and is read before that can be another thread's, so `reply()` is `None` for
+it: read its text from `portable`. The same event read after the handshake can be `Other`.
+A resumed session's root is the ID that you asked for, so its events' scope is known from
+the start.
+
 - **Codex:** subagent threads share the connection, and their events are `Other`. The
   adapter refuses their approval requests with `-32601`.
 - **Claude:** never `Other`. Its adapter ends the session with `SessionFailure::Protocol`
@@ -443,7 +472,9 @@ approvals: its extensions' questions are [dialogs](#dialogs-pi).
   returns `SessionError::StaleApproval`. So do tokens for an ended session, for a request
   whose turn has ended (on every protocol, from the receive that returns the turn's end),
   for one that the agent cancelled, and for an expired one. An
-  expired Codex token also ends its connection, as the Codex adapter does.
+  expired Codex token also ends its connection, as the Codex adapter does. An answer on
+  another thread than the reader's is admitted before that receive or refused as stale,
+  never after it.
 - **Answer a request before its turn ends.** One that its turn left unanswered is still
   pending in the adapter: unless the agent withdraws it, it expires and ends the connection
   like any unanswered request. Only the native token (`approval.native()`) can still
@@ -601,8 +632,10 @@ while let Some(event) = events.recv().await {
 }
 ```
 
-- **No thread or task is spawned.** The adapters wake the waiting task when a ticket
-  settles, an event arrives or the stream closes. Async waits have no deadline of their
+- **No thread or task is spawned to wait.** The adapters wake the waiting task when a
+  ticket settles, an event arrives or the stream closes. (The one thread that a receive
+  can start is the [Pi identity check's](#threads-and-locks), and only for a full request
+  budget.) Async waits have no deadline of their
   own: wrap them in `tokio::time::timeout` (which needs Tokio's `time` feature in your
   application) and keep the startup timeout for readiness.
 - **The same queue and the same rules.** Async receives read the adapter queue that
@@ -803,7 +836,7 @@ rest of its limits.
 
 | What | Evidence | Scope |
 | --- | --- | --- |
-| The facade | [`tests/session_facade.rs`](../tests/session_facade.rs) runs one test body per scenario against all four protocols, through the built-in `codex`, `opencode`, `claude` and `pi` profiles' own launches, with the fake agent's [session peer](../tests/support/fake_agent/session_peer.rs) as the program. Its reply text tests run Claude with and without `--include-partial-messages` too, with the peer sending each protocol's text shape: several items, a rewrite and more items than the cap. Pi's own tests cover dialogs answered, cancelled, expired and cancelled by the automatic policies, a retry after `agent_end`, prompts that start no run, an abort that outlives a short `interrupt` deadline, and the exact resume ID. [`tests/session_async.rs`](../tests/session_async.rs) runs the async receives against the same peer. Unit tests in `src/session/tests.rs` and `src/session/reply.rs` cover the decision and failure mappings, the ACP restore choice, the built-ins' protocols, `profile_launch` (including `antigravity` and `pi`), refused specs, `Debug` redaction and the reply reconciliation | Synthetic messages, offline, on macOS only. The peer's Claude partial messages follow the stream-event shape that the adapter maps, not a recording. Its Pi records follow the Pi adapter's [fixtures](../tests/fixtures/pi-rpc/), derived from Pi 1.8.0's shipped documentation and type definitions; no live Pi interoperability has been checked. No real CLI, model or account; Linux and Windows results unverified |
+| The facade | [`tests/session_facade.rs`](../tests/session_facade.rs) runs one test body per scenario against all four protocols, through the built-in `codex`, `opencode`, `claude` and `pi` profiles' own launches, with the fake agent's [session peer](../tests/support/fake_agent/session_peer.rs) as the program. Its reply text tests run Claude with and without `--include-partial-messages` too, with the peer sending each protocol's text shape: several items, a rewrite and more items than the cap. Pi's own tests cover dialogs answered, cancelled, expired and cancelled by the automatic policies, a retry after `agent_end`, prompts that start no run (a failed extension command among them), an abort that outlives a short `interrupt` deadline, an interrupt that leaves an extension's run alone, the identity check with a full request budget, and the exact resume ID. Others cover an ACP error after the agent's own messages, Codex text before the root is known, and a request budget of one. [`tests/session_async.rs`](../tests/session_async.rs) runs the async receives against the same peer. Unit tests in `src/session/tests.rs` and `src/session/reply.rs` cover the decision and failure mappings, the ACP restore choice, the built-ins' protocols, `profile_launch` (including `antigravity` and `pi`), refused specs, `Debug` redaction and the reply reconciliation | Synthetic messages, offline, on macOS only. The peer's Claude partial messages follow the stream-event shape that the adapter maps, not a recording. Its Pi records follow the Pi adapter's [fixtures](../tests/fixtures/pi-rpc/), derived from Pi 1.8.0's shipped documentation and type definitions; no live Pi interoperability has been checked. No real CLI, model or account; Linux and Windows results unverified |
 | The example | [`tests/example_behaviors.rs`](../tests/example_behaviors.rs) runs [`examples/session_prompt.rs`](../examples/session_prompt.rs)'s turn against the same peer: each protocol's reply, items on their own lines, a rewrite, a denied approval, a cancelled Pi dialog, refused, failed and unfinished turns, Codex's other threads and snapshots | The same. The example itself makes real API calls, so tests only compile it |
 | The built-ins' protocols | `AgentProfile::rpc_protocol` | A declaration, not evidence that an installed CLI speaks the protocol. See [compatibility metadata](permissions-and-probes.md#profile-compatibility-metadata-compatibility) |
 | The adapters beneath | [Their own evidence](rpc-and-native-adapters.md#validation-evidence) and the [live adapter checks](agent-launch-validation.md) of Claude's resume order, Codex threads and ACP restore capabilities | These ran on the adapters, not through the facade |

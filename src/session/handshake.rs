@@ -3,13 +3,46 @@
 //! It only waits on request tickets, which settle independently of event consumption,
 //! and holds the facade lock only around an admission that event mapping depends on.
 //! Closing the adapter settles every ticket, so the thread ends promptly on close.
+//!
+//! A follow-up request can find the adapter's request budget full: an adapter charges a
+//! request until its dispatcher has released it, which is after the ticket's waiter (or
+//! the response's reader) wakes. With a budget of one request, the request before still
+//! holds the only slot then. So the facade's own follow-up requests wait for a slot within
+//! their deadline ([`admit`]), here and in [`pi_recheck`].
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
-use super::{Adapter, Core, Phase, SessionError, SessionFailure, SessionInfo, lock};
+use super::{Adapter, Core, Phase, SessionError, SessionFailure, SessionInfo, Turn, lock};
 use crate::{acp, claude, codex, pi};
+
+/// How long to wait before asking an adapter for a request slot again. Adapters don't
+/// signal a freed slot; their dispatchers release one within their next pass.
+const ADMISSION_RETRY: Duration = Duration::from_millis(2);
+
+/// Whether an adapter refused a request only because its request budget is full.
+fn is_full(error: &SessionError) -> bool {
+    matches!(error, SessionError::Transport(crate::Error::QueueFull))
+}
+
+/// Admits one of the facade's own follow-up requests, asking again while the adapter's
+/// request budget is full. It gives up at `deadline` or once `closed` says that the
+/// session has ended, with the last refusal; every other result is returned at once.
+pub(super) fn admit<T>(
+    deadline: Instant,
+    closed: impl Fn() -> bool,
+    mut request: impl FnMut() -> Result<T, SessionError>,
+) -> Result<T, SessionError> {
+    loop {
+        match request() {
+            Err(error) if is_full(&error) && !closed() && Instant::now() < deadline => {
+                std::thread::sleep(ADMISSION_RETRY);
+            }
+            result => return result,
+        }
+    }
+}
 
 pub(super) struct Plan {
     pub(super) client_name: String,
@@ -98,17 +131,19 @@ fn codex_handshake(
     plan: &Plan,
 ) -> Result<Option<String>, SessionFailure> {
     let failure = || app.failure().map(SessionFailure::from);
-    let step = |ticket: Result<codex::RequestTicket, codex::CodexError>| {
-        let ticket = ticket.map_err(|e| refused(failure(), e.into(), plan.deadline))?;
+    let step = |request: &dyn Fn() -> Result<codex::RequestTicket, codex::CodexError>| {
+        let request = || request().map_err(SessionError::from);
+        let ticket = admit(plan.deadline, || core.closed(), request)
+            .map_err(|e| refused(failure(), e, plan.deadline))?;
         settle(failure(), ticket.wait_until(plan.deadline), codex_outcome)
     };
-    step(app.initialize(&plan.client_name, &plan.client_version, plan.deadline))?;
+    step(&|| app.initialize(&plan.client_name, &plan.client_version, plan.deadline))?;
     if core.closed() {
         return Err(SessionFailure::Closed);
     }
     match &plan.resume {
-        Some(id) => step(app.thread_resume(id, json!({}), plan.deadline))?,
-        None => step(app.thread_start(json!({}), plan.deadline))?,
+        Some(id) => step(&|| app.thread_resume(id, json!({}), plan.deadline))?,
+        None => step(&|| app.thread_start(json!({}), plan.deadline))?,
     }
     Ok(app.snapshot().thread_id)
 }
@@ -146,39 +181,40 @@ fn acp_handshake(
     let wait = |ticket: acp::RequestTicket| {
         settle(failure(), ticket.wait_until(plan.deadline), acp_outcome)
     };
-    let admit = |ticket: Result<acp::RequestTicket, acp::AcpError>| {
-        ticket.map_err(|e| refused(failure(), e.into(), plan.deadline))
-    };
-    wait(admit(client.initialize(
-        &plan.client_name,
-        &plan.client_version,
-        plan.deadline,
-    ))?)?;
+    let initialize = client
+        .initialize(&plan.client_name, &plan.client_version, plan.deadline)
+        .map_err(|e| refused(failure(), e.into(), plan.deadline))?;
+    wait(initialize)?;
     let cwd = plan.cwd.as_deref().unwrap_or_default();
-    let ticket = {
+    let restore = match &plan.resume {
+        None => None,
+        Some(id) => {
+            let initialized = client.snapshot().initialized;
+            let method = initialized.as_deref().and_then(acp_restore);
+            Some((id, method.ok_or(SessionFailure::ResumeUnsupported)?))
+        }
+    };
+    let request = || -> Result<acp::RequestTicket, SessionError> {
         // Admission and the recorded load request are atomic with event mapping, so
-        // every update before the load response is marked as replayed.
+        // every update before the load response is marked as replayed. The lock is held
+        // for one attempt only, never while waiting for a slot.
         let mut state = lock(&core.state);
         if state.phase == Phase::Closed {
-            return Err(SessionFailure::Closed);
+            return Err(SessionError::Closed(SessionFailure::Closed));
         }
-        match &plan.resume {
-            None => admit(client.session_new(cwd, plan.deadline))?,
-            Some(id) => {
-                let initialized = client.snapshot().initialized;
-                let method = initialized.as_deref().and_then(acp_restore);
-                match method {
-                    Some("session/resume") => admit(client.session_resume(id, cwd, plan.deadline))?,
-                    Some(_) => {
-                        let ticket = admit(client.session_load(id, cwd, plan.deadline))?;
-                        state.acp_load = Some(ticket.id().to_owned());
-                        ticket
-                    }
-                    None => return Err(SessionFailure::ResumeUnsupported),
-                }
+        let ticket = match restore {
+            None => client.session_new(cwd, plan.deadline)?,
+            Some((id, "session/resume")) => client.session_resume(id, cwd, plan.deadline)?,
+            Some((id, _)) => {
+                let ticket = client.session_load(id, cwd, plan.deadline)?;
+                state.acp_load = Some(ticket.id().to_owned());
+                ticket
             }
-        }
+        };
+        Ok(ticket)
     };
+    let ticket = admit(plan.deadline, || core.closed(), request)
+        .map_err(|e| refused(failure(), e, plan.deadline))?;
     wait(ticket)?;
     Ok(client.snapshot().session_id)
 }
@@ -231,4 +267,27 @@ fn pi_handshake(session: &pi::PiSession, plan: &Plan) -> Result<Option<String>, 
         }
     })?;
     Ok(session.snapshot().session_id)
+}
+
+/// Admits the identity check of a handled Pi prompt that found the request budget full,
+/// on a thread of its own: the event receive that asked for it must not wait. Each attempt
+/// records the request under the facade lock, so its response can't be mapped before it's
+/// known. It ends with the admission, with the session, or at `deadline` by ending the
+/// session: without the check, nothing more may be sent.
+pub(super) fn pi_recheck(core: &Core, adapter: &Adapter, deadline: Instant) {
+    let Adapter::Pi(session) = adapter else {
+        return;
+    };
+    let attempt = || -> Result<(), SessionError> {
+        let mut state = lock(&core.state);
+        let Some(Turn::Pi { recheck, .. }) = &mut state.turn else {
+            // The session ended meanwhile, which also ended the turn's wait.
+            return Ok(());
+        };
+        *recheck = Some(session.get_state(deadline)?.id().to_owned());
+        Ok(())
+    };
+    if admit(deadline, || core.closed(), attempt).is_err() && !core.closed() {
+        core.fail(adapter, expired_or(deadline, SessionFailure::Protocol));
+    }
 }

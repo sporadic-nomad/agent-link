@@ -220,7 +220,8 @@ pub enum PromptDisposition {
     Started,
     /// Queued into a running run. This adapter never asks for that, so Pi shouldn't report it.
     Queued,
-    /// An extension command or input handler consumed it. No run started for it.
+    /// An extension command or input handler consumed it. No run started for it. A command
+    /// whose handler failed is reported this way too: see [`Response::command_failed`].
     Handled,
     /// Missing, or a value this adapter doesn't know. Never read as started.
     Unknown,
@@ -273,6 +274,12 @@ pub struct Response {
     pub success: bool,
     /// For a successful prompt, what Pi did with it.
     pub disposition: Option<PromptDisposition>,
+    /// For a prompt that an extension command handled
+    /// ([`PromptDisposition::Handled`]): Pi reported that the command's handler failed, with
+    /// an `extension_error` record for `command` between this prompt's admission and its
+    /// response. Pi 1.8.0 still answers such a prompt as handled. `false` doesn't prove
+    /// that the command did what it should.
+    pub command_failed: bool,
 }
 
 /// A request's completion. Dropping it cancels nothing; it settles whether or not events
@@ -331,6 +338,11 @@ pub struct Snapshot {
     pub session_file: Option<String>,
     /// A run is active: an `agent_start` arrived since the last `agent_settled`.
     pub running: bool,
+    /// The ID of the prompt request ([`Ticket::id`]) that started the active run: Pi
+    /// answered it as [`PromptDisposition::Started`], and the run's `agent_start`
+    /// followed. `None` while idle, and for a run that something else started, such as an
+    /// extension.
+    pub run_prompt: Option<String>,
     /// How the last run settled.
     pub last_settled: Option<CompletionStatus>,
     /// Unanswered dialogs.

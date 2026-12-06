@@ -10,7 +10,7 @@ python3 scripts/check.py --skip-tests
 
 The static checks run formatting, feature checks (including isolated `claude`,
 `claude,tokio`, `pi`, `pi,tokio`, `tools` with each native adapter, and `session` alone and with
-`tokio`, `approvals` and `tools`), Clippy, default-feature and `turns`-only core rustdoc and all-feature workspace rustdoc. Tests use real
+`tokio`, `approvals` and `tools`), Clippy, default-feature, `turns`-only and `session`-only core rustdoc and all-feature workspace rustdoc. Tests use real
 local shells and a scripted agent; no account credentials or live API calls are needed.
 The `test-support` feature enables that helper executable and the integration tests
 that use it. Applications should leave it disabled.

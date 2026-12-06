@@ -57,7 +57,8 @@
 //! [`SessionError::NotReady`], and until the turn's end is received it returns
 //! [`SessionError::Busy`]. Each admitted send ends in exactly one event with
 //! [`SessionEvent::turn_end`], or the event stream closes with [`Session::failure`] set.
-//! A turn that the agent refuses ends with [`TurnEnd::rejected`]. Nothing is resent.
+//! A turn that the agent refuses before doing anything ends with [`TurnEnd::rejected`].
+//! Nothing is resent.
 //!
 //! The deadline of `send` means the same on every protocol: it bounds the agent's
 //! acknowledgement of the turn, never the turn, and missing it ends the connection. That's
@@ -83,11 +84,18 @@
 //!
 //! # Threads and locks
 //!
-//! Each adapter keeps its dispatcher thread; the facade adds the helper thread above and
-//! no other. Its own lock is taken before an adapter's and never during blocking I/O, a
-//! wait or a host callback; adapters never take it. Events are mapped as they are
+//! Each adapter keeps its dispatcher thread; the facade adds the helper thread above.
+//! Only one case adds another short-lived one: a handled Pi prompt whose identity check
+//! finds the adapter's request budget full, which waits there for a slot instead of in the
+//! receive. The facade's own lock is taken before an adapter's and never during blocking
+//! I/O, a wait or a host callback; adapters never take it. Events are mapped as they are
 //! received, so their order and bounds are the adapter's. Mapping a text event digests at
 //! most that event's text under the lock.
+//!
+//! The facade's own follow-up requests (the handshake's second request, and that
+//! identity check) wait for a slot in the adapter's request budget within their deadline,
+//! so a budget of one request is enough for them. [`Session::send`] never waits: it
+//! returns `Transport(Error::QueueFull)`, and the host can send again.
 //!
 //! # Approvals
 //!
@@ -226,18 +234,22 @@ enum Turn {
         request: String,
         turn: Option<String>,
     },
-    /// The `session/prompt` request, whose response ends the turn.
-    Acp { request: String },
+    /// The `session/prompt` request, whose response ends the turn. `active` once the
+    /// agent has sent anything of its own since: an error response after that isn't a
+    /// refusal.
+    Acp { request: String, active: bool },
     /// The next `result`. `sent` settles once the message is written: an interrupt
     /// admitted before that would overtake it on the control lane.
     Claude { sent: claude::Ticket },
     /// The `prompt` request; once its response says that a run started, that run's
     /// `agent_settled`. A handled prompt started no run, but an extension command can have
     /// switched sessions: `recheck` is then the `get_state` request whose response ends
-    /// the turn, after the adapter has compared the identity.
+    /// the turn, after the adapter has compared the identity. `failed` if Pi reported that
+    /// the command's handler failed.
     Pi {
         request: String,
         started: bool,
+        failed: bool,
         recheck: Option<String>,
     },
 }
@@ -342,7 +354,7 @@ impl ReadyTicket {
 
     /// Blocks until the outcome or `deadline`. `None` is a timeout, which cancels nothing:
     /// the startup timeout still applies. Use a blocking worker in async code, or
-    /// [`wait_async`](Self::wait_async).
+    /// `wait_async` (feature `tokio`).
     pub fn wait_until(&self, deadline: Instant) -> Option<Result<SessionInfo, SessionFailure>> {
         self.0
             .wait_until(deadline)
@@ -637,6 +649,7 @@ impl Session {
                     .ok_or_else(|| invalid("session turn timeout is too long"))?;
                 Turn::Acp {
                     request: client.prompt(text, turn_deadline)?.id().to_owned(),
+                    active: false,
                 }
             }
             Adapter::Claude(session) => {
@@ -648,6 +661,7 @@ impl Session {
             Adapter::Pi(session) => Turn::Pi {
                 request: session.prompt(text, deadline)?.id().to_owned(),
                 started: false,
+                failed: false,
                 recheck: None,
             },
         };
@@ -679,8 +693,10 @@ impl Session {
     ///
     /// [`SessionError::NoActiveTurn`] if there's no turn to interrupt, or not yet: Codex
     /// needs the turn's ID from its `turn/start` response or a notification, a resumed
-    /// Claude session needs Claude to have reported its ID, and a Pi turn needs its run to
-    /// have started (`agent_start`), so that the abort can't arrive before the run. An ACP
+    /// Claude session needs Claude to have reported its ID, and a Pi turn needs the run
+    /// that its prompt started to be active (Pi's `started` response, then `agent_start`),
+    /// so that the abort can't arrive before the run or stop a run that isn't this turn's,
+    /// such as one that an extension started. An ACP
     /// or Claude turn needs its prompt to be written first, because those adapters write a
     /// cancel or control request ahead of queued messages: retry until it's admitted.
     /// [`SessionError::Busy`] while a Codex interrupt is pending. Otherwise as for
@@ -700,7 +716,7 @@ impl Session {
             Adapter::Acp(client) => {
                 // A cancel is written ahead of queued requests: before the prompt is on
                 // the wire it would arrive first, and the turn would run on.
-                if let Some(Turn::Acp { request }) = &state.turn {
+                if let Some(Turn::Acp { request, .. }) = &state.turn {
                     if !client.request_written(request) {
                         return Err(SessionError::NoActiveTurn);
                     }
@@ -729,9 +745,17 @@ impl Session {
                 })?;
             }
             Adapter::Pi(session) => {
-                // Only the run that this turn started: before its `agent_start`, an abort
+                // Only the run that this turn's prompt started. Pi's abort names no run,
+                // so it would stop one that an extension started while this prompt is
+                // still unanswered or refused; and before the run's `agent_start`, it
                 // would be answered at once and the run would start anyway.
-                if state.turn.is_none() || !session.snapshot().running {
+                let own = match &state.turn {
+                    Some(Turn::Pi { request, .. }) => {
+                        session.snapshot().run_prompt.as_deref() == Some(request.as_str())
+                    }
+                    _ => false,
+                };
+                if !own {
                     return Err(SessionError::NoActiveTurn);
                 }
                 // Pi answers only once the run has settled, so `deadline` can't bound it
@@ -951,7 +975,7 @@ impl SessionEvents {
 
     fn codex(&self, event: codex::CodexEvent) -> Option<SessionEvent> {
         let mut state = lock(&self.core.state);
-        let scope = self.scope(&mut state, &event.portable);
+        let (scope, known) = self.scope(&mut state, &event.portable);
         let mut end = None;
         if let Some(response) = &event.turn_start {
             if let Some(Turn::Codex { request, turn }) = &mut state.turn {
@@ -976,9 +1000,9 @@ impl SessionEvents {
                 }
             }
         }
-        let reply = match scope {
-            Scope::Root => reply(&mut state.replies, &event.portable),
-            Scope::Other => None,
+        let reply = match (scope, known) {
+            (Scope::Root, true) => reply(&mut state.replies, &event.portable),
+            _ => None,
         };
         let turn_end = end.map(|(status, rejected)| state.end_turn(status, rejected));
         drop(state);
@@ -998,7 +1022,7 @@ impl SessionEvents {
 
     fn acp(&self, event: acp::AcpEvent) -> Option<SessionEvent> {
         let mut state = lock(&self.core.state);
-        let scope = self.scope(&mut state, &event.portable);
+        let (scope, known) = self.scope(&mut state, &event.portable);
         let method = event.portable.native_method.as_str();
         let replayed = state.acp_load.is_some() && method == "session/update";
         if method == "session/load"
@@ -1010,21 +1034,25 @@ impl SessionEvents {
             state.acp_load = None;
         }
         let mut end = None;
-        if let Some(Turn::Acp { request }) = &state.turn {
+        if let Some(Turn::Acp { request, active }) = &mut state.turn {
             if method == "session/prompt" && is_request(&event.portable, request) {
                 end = Some(match &event.portable.kind {
                     EventKind::TurnCompleted { status } => (*status, false),
-                    // Only a native error response has no stop reason.
-                    _ => REJECTED,
+                    // Only a native error response has no stop reason. The request stays
+                    // open for the whole turn, so the error refused the turn only if the
+                    // agent sent nothing of its own first.
+                    _ => (CompletionStatus::Failed, !*active),
                 });
+            } else if !replayed && !acp_response(method) {
+                *active = true;
             }
         }
-        let reply = match (scope, replayed, &event.portable.kind) {
-            (Scope::Root, false, EventKind::Text { .. }) => {
+        let reply = match (scope, known && !replayed, &event.portable.kind) {
+            (Scope::Root, true, EventKind::Text { .. }) => {
                 reply(&mut state.replies, &event.portable)
             }
             // A tool call, or a permission request for one, between message chunks.
-            (Scope::Root, false, _) if event.portable.context.item_id.is_some() => {
+            (Scope::Root, true, _) if event.portable.context.item_id.is_some() => {
                 state.replies.boundary();
                 None
             }
@@ -1048,10 +1076,10 @@ impl SessionEvents {
 
     fn claude(&self, event: claude::Event) -> Option<SessionEvent> {
         let mut state = lock(&self.core.state);
-        let scope = self.scope(&mut state, &event.portable);
-        let reply = match scope {
-            Scope::Root => reply(&mut state.replies, &event.portable),
-            Scope::Other => None,
+        let (scope, known) = self.scope(&mut state, &event.portable);
+        let reply = match (scope, known) {
+            (Scope::Root, true) => reply(&mut state.replies, &event.portable),
+            _ => None,
         };
         let mut turn_end = None;
         if let (EventKind::TurnCompleted { status }, Some(Turn::Claude { .. })) =
@@ -1076,26 +1104,44 @@ impl SessionEvents {
     }
 
     /// Asks Pi for its state after a handled prompt; the adapter compares the identity.
-    /// The request's ID, or `None` if it couldn't be admitted.
-    fn pi_identity_check(&self) -> Option<String> {
+    /// It never waits: the caller holds the facade lock, possibly on a runtime thread.
+    fn pi_identity_check(&self) -> Recheck {
         let Adapter::Pi(session) = &*self.adapter else {
-            return None;
+            return Recheck::Refused;
         };
-        let deadline = Instant::now().checked_add(self.core.turn_timeout)?;
-        let ticket = session.get_state(deadline).ok()?;
-        Some(ticket.id().to_owned())
+        let Some(deadline) = Instant::now().checked_add(self.core.turn_timeout) else {
+            return Recheck::Refused;
+        };
+        match session.get_state(deadline) {
+            Ok(ticket) => Recheck::Admitted(ticket.id().to_owned()),
+            // The prompt that was just answered can still hold the only request slot.
+            Err(pi::PiError::Transport(crate::Error::QueueFull)) => Recheck::Full(deadline),
+            Err(_) => Recheck::Refused,
+        }
+    }
+
+    /// Leaves the identity check to a short-lived thread that waits for a request slot.
+    /// `false` if the thread couldn't start.
+    fn pi_recheck_later(&self, deadline: Instant) -> bool {
+        let worker = (Arc::clone(&self.core), Arc::clone(&self.adapter));
+        std::thread::Builder::new()
+            .name(format!("agent-link-session-{}", self.adapter.generation()))
+            .spawn(move || handshake::pi_recheck(&worker.0, &worker.1, deadline))
+            .is_ok()
     }
 
     fn pi(&self, event: pi::Event) -> Option<SessionEvent> {
         let mut state = lock(&self.core.state);
-        let scope = self.scope(&mut state, &event.portable);
+        let (scope, known) = self.scope(&mut state, &event.portable);
         let mut end = None;
         let mut broken = false;
+        let mut later = None;
         match (&mut state.turn, &event.response) {
             (
                 Some(Turn::Pi {
                     request,
                     started,
+                    failed,
                     recheck,
                 }),
                 Some(response),
@@ -1110,8 +1156,12 @@ impl SessionEvents {
                     // The command can also have switched sessions, so the turn ends only
                     // once `get_state` has shown the same identity.
                     (true, Some(PromptDisposition::Handled)) => {
-                        *recheck = self.pi_identity_check();
-                        broken = recheck.is_none();
+                        *failed = response.command_failed;
+                        match self.pi_identity_check() {
+                            Recheck::Admitted(id) => *recheck = Some(id),
+                            Recheck::Full(deadline) => later = Some(deadline),
+                            Recheck::Refused => broken = true,
+                        }
                         None
                     }
                     // Queued into a run that this turn didn't start, or a disposition that
@@ -1122,13 +1172,19 @@ impl SessionEvents {
             (
                 Some(Turn::Pi {
                     recheck: Some(check),
+                    failed,
                     ..
                 }),
                 Some(response),
             ) if response.id == *check => {
                 // A changed identity never gets here: the adapter fails the session first.
                 if response.success {
-                    end = Some((CompletionStatus::Completed, false));
+                    // Pi answers a command whose handler failed as handled too.
+                    let status = match *failed {
+                        true => CompletionStatus::Failed,
+                        false => CompletionStatus::Completed,
+                    };
+                    end = Some((status, false));
                 } else {
                     broken = true;
                 }
@@ -1140,12 +1196,15 @@ impl SessionEvents {
             }
             _ => {}
         }
-        let reply = match scope {
-            Scope::Root => reply(&mut state.replies, &event.portable),
-            Scope::Other => None,
+        let reply = match (scope, known) {
+            (Scope::Root, true) => reply(&mut state.replies, &event.portable),
+            _ => None,
         };
         let turn_end = end.map(|(status, rejected)| state.end_turn(status, rejected));
         drop(state);
+        if let Some(deadline) = later {
+            broken = !self.pi_recheck_later(deadline);
+        }
         if broken {
             // The session's identity can't be confirmed, so nothing more may be sent to it.
             self.core.fail(&self.adapter, SessionFailure::Protocol);
@@ -1167,18 +1226,30 @@ impl SessionEvents {
         Some(mapped)
     }
 
-    /// Another thread only if the event names a session and the root is known to differ.
-    fn scope(&self, state: &mut State, portable: &EventV1) -> Scope {
+    /// The event's scope, and whether it's known. Another thread only if the event names
+    /// a session and the root is known to differ. An event that names a session before a
+    /// new Codex thread or ACP session is bound stays `Root`, but unknown: it can be
+    /// another thread's, so it gives no reply text.
+    fn scope(&self, state: &mut State, portable: &EventV1) -> (Scope, bool) {
         let Some(id) = &portable.context.session_id else {
-            return Scope::Root;
+            return (Scope::Root, true);
         };
         // A bound root never changes: each adapter refuses a second session.
         if state.root.is_none() {
             state.root = self.adapter.root();
         }
-        match &state.root {
-            Some(root) if root != id => Scope::Other,
-            _ => Scope::Root,
+        // Until then, a resumed session's root can only be the one asked for.
+        match state.root.as_ref().or(self.core.resume.as_ref()) {
+            Some(root) if root != id => (Scope::Other, true),
+            Some(_) => (Scope::Root, true),
+            // Claude's and Pi's events are always the root's: see `Scope`.
+            None => {
+                let single = matches!(
+                    self.core.protocol,
+                    RpcProtocol::ClaudeStreamJson | RpcProtocol::PiRpc
+                );
+                (Scope::Root, single)
+            }
         }
     }
 }
@@ -1200,6 +1271,31 @@ fn is_request(portable: &EventV1, id: &str) -> bool {
 
 /// A turn that the agent refused: it never started.
 const REJECTED: (CompletionStatus, bool) = (CompletionStatus::Failed, true);
+
+/// How the identity check of a handled Pi prompt was admitted.
+enum Recheck {
+    /// The `get_state` request's ID.
+    Admitted(String),
+    /// The request budget is full: ask again until this deadline.
+    Full(Instant),
+    Refused,
+}
+
+/// Whether an ACP event is the response to one of this client's requests, by the name
+/// that the adapter gives it. Everything else is the agent's own: an update or a request.
+fn acp_response(method: &str) -> bool {
+    matches!(
+        method,
+        "initialize"
+            | "session/new"
+            | "session/load"
+            | "session/resume"
+            | "session/set_mode"
+            | "session/set_config_option"
+            | "session/prompt"
+            | "control"
+    )
+}
 
 /// What a root, live text event adds to its reply item.
 fn reply(replies: &mut Replies, portable: &EventV1) -> Option<Reply> {

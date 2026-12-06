@@ -17,6 +17,6 @@
     "dist/core/session-manager.js",
     "dist/main.js"
   ],
-  "scope": "Record shapes of the commands, responses, session events and extension UI requests that the adapter sends or reads, and the order of a prompt's response, its run and agent_settled.",
+  "scope": "Record shapes of the commands, responses, session events and extension UI requests that the adapter sends or reads, the order of a prompt's response, its run and agent_settled, and the extension_error that precedes the handled response of a prompt whose extension command threw.",
   "limits": "Hand-written records with made-up values, shaped after the documents and type definitions of the installed 1.8.0 package. No Pi process was started, no prompt was sent and no live interoperability is claimed. No version allowlist."
 }

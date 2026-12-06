@@ -51,6 +51,8 @@ def main():
     env["RUSTDOCFLAGS"] = (env.get("RUSTDOCFLAGS", "") + " -D warnings").strip()
     run("cargo", "doc", "--locked", "-p", "agent-link", "--no-deps", env=env)
     run("cargo", "doc", "--locked", "-p", "agent-link", "--no-deps", "--no-default-features", "--features", "turns", env=env)
+    # Without `tokio`: links to its optional methods must not break the build.
+    run("cargo", "doc", "--locked", "-p", "agent-link", "--no-deps", "--features", "session", env=env)
     run("cargo", "doc", "--locked", "--workspace", "--no-deps", "--all-features", env=env)
     if not args.skip_tests:
         run("cargo", "test", "--locked", "-p", "agent-link-config", "--no-default-features", "--test", "secrets", "--", "--test-threads=1")

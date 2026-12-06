@@ -14,7 +14,11 @@ use crate::portable::{CompletionStatus, EventKind, EventV1};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Scope {
-    /// The root session or thread, or an event that names none.
+    /// The root session or thread, or an event that names none. Also an event that names
+    /// a session before the root's own identity is known, which only a new Codex thread's
+    /// or ACP session's handshake can deliver: it can be another thread's, so it has no
+    /// [`reply`](SessionEvent::reply) text, and the same event read after the handshake
+    /// can be [`Other`](Self::Other). A resumed session's root is known from the start.
     Root,
     /// Another native thread that the agent reports, such as a Codex subagent. It never
     /// ends the root turn and never carries a usable approval token.
@@ -30,12 +34,23 @@ pub struct TurnEnd {
     /// and Pi (`agent_settled` with `aborted`), but an error result for Claude: `Failed`, or
     /// `Unknown` for a result subtype that the adapter doesn't know. See
     /// [`interrupt_requested`](Self::interrupt_requested). A Pi prompt that started no run
-    /// is `Completed` when an extension handled it, and `Unknown` for any other disposition.
+    /// is `Completed` when an extension handled it, `Failed` when Pi reported that the
+    /// extension command's handler failed (Pi answers that prompt as handled too), and
+    /// `Unknown` for any other disposition. `Completed` there means only that Pi reported
+    /// no failure of the command.
     pub status: CompletionStatus,
     /// The agent refused the turn with a native error, so it never started: Codex's error
-    /// response to `turn/start`, ACP's to `session/prompt`, or Pi's `success: false`
-    /// response to `prompt`. Claude has no such answer; its refusals arrive as an error
-    /// result.
+    /// response to `turn/start`, Pi's `success: false` response to `prompt`, or ACP's error
+    /// response to `session/prompt` when the agent sent nothing of its own (no update and
+    /// no request) between the prompt and that error. Claude has no such answer; its
+    /// refusals arrive as an error result.
+    ///
+    /// **An ACP error after the agent's own messages is a failed turn, not a refusal**
+    /// (`Failed`, with this `false`): ACP's request stays open for the whole turn, so the
+    /// agent can have streamed text or run an approved tool before the error. Don't send
+    /// such a turn again as if nothing had happened. ACP gives no stronger proof of a
+    /// refusal than that silence: an agent that works without reporting anything and then
+    /// answers with an error is indistinguishable from one that refused.
     pub rejected: bool,
     /// [`Session::interrupt`](super::Session::interrupt) was admitted during this turn, on
     /// every protocol alike. The status stays the agent's own: the turn can still have
@@ -119,7 +134,9 @@ impl SessionEvent {
     /// arrives a block at a time; see [`profile_launch`](super::profile_launch).
     ///
     /// `None` for an event without new reply text, for another thread's text
-    /// ([`Scope::Other`]) and for replayed history: read those from `portable`. Root text
+    /// ([`Scope::Other`]), for text that names a session before the root's identity is
+    /// known (see [`Scope::Root`]) and for replayed history: read those from `portable`.
+    /// Root text
     /// that arrives outside a turn is given the same way, and its items are forgotten at
     /// the next turn end.
     ///

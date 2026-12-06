@@ -103,7 +103,9 @@ pub enum NativeApproval {
 /// using the token, and no `*_always` or session-wide choice is ever made. Clones share
 /// one native claim: once a reply is admitted, every clone is stale. An ended session,
 /// the end of the request's turn, the agent's own cancellation or expiry also make it
-/// stale. Dropping it sends nothing. Answers don't wait for the pipe.
+/// stale. The turn's end is the receive that returns it: an answer on another thread is
+/// admitted before that receive or refused as stale, never after it. Dropping it sends
+/// nothing. Answers don't wait for the pipe.
 ///
 /// **A request that its turn left unanswered is still pending in the adapter.** Unless the
 /// agent withdraws it, it expires and ends the connection as any unanswered request does
@@ -198,11 +200,19 @@ impl SessionApproval {
     /// full reply queue (`Transport(Error::QueueFull)`) leaves the token usable. An expired
     /// Codex token also ends its connection, as the adapter does.
     pub fn answer(&self, decision: Decision) -> Result<ReplyTicket, SessionError> {
-        if let Some((core, epoch)) = &self.turn {
-            if crate::protocol::lock(&core.state).epoch != *epoch {
-                return Err(SessionError::StaleApproval);
+        // Held until the native claim is made: receiving the turn's end takes the same
+        // lock, so a reply is admitted before that end or refused as stale, never after
+        // it. The adapters only admit the reply here; none of them waits for the pipe.
+        let _turn = match &self.turn {
+            Some((core, epoch)) => {
+                let state = crate::protocol::lock(&core.state);
+                if state.epoch != *epoch {
+                    return Err(SessionError::StaleApproval);
+                }
+                Some(state)
             }
-        }
+            None => None,
+        };
         let choice = self
             .choice(decision)
             .ok_or(SessionError::DecisionNotOffered)?;
@@ -326,7 +336,7 @@ impl ReplyTicket {
     }
 
     /// Blocks until the outcome or `deadline`. `None` is a timeout; it cancels nothing.
-    /// Use a blocking worker in async code, or [`wait_async`](Self::wait_async).
+    /// Use a blocking worker in async code, or `wait_async` (feature `tokio`).
     pub fn wait_until(&self, deadline: Instant) -> Option<ReplyOutcome> {
         match &self.0 {
             Reply::Codex(ticket) => ticket.wait_until(deadline).map(|o| codex_reply(&o)),

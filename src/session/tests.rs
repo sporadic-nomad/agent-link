@@ -6,7 +6,7 @@ use serde_json::{Value, json};
 use super::approval::{
     Choice, acp_choice, acp_reply, claude_choice, claude_reply, codex_choice, codex_reply, pi_reply,
 };
-use super::handshake::acp_restore;
+use super::handshake::{acp_restore, admit};
 use super::*;
 use crate::agent::{AgentProfile, ProfileRegistry, RpcLaunch, RpcLaunchOptions};
 use crate::rpc::{RpcSpawnSpec, RpcTransportError};
@@ -566,4 +566,86 @@ fn debug_output_hides_arguments_and_identities() {
         session_id: Some("private-session".into()),
     };
     assert!(!format!("{info:?}").contains("private-session"));
+}
+
+/// The facade's own follow-up requests wait for a slot in the adapter's request budget:
+/// the request before can still hold the only one when its ticket's waiter wakes.
+#[test]
+fn follow_up_requests_wait_for_a_request_slot_within_their_deadline() {
+    let full = || SessionError::Transport(crate::Error::QueueFull);
+    let later = || Instant::now() + Duration::from_secs(30);
+    // Asked again until admitted.
+    let mut calls = 0;
+    let admitted = admit(
+        later(),
+        || false,
+        || {
+            calls += 1;
+            if calls < 3 { Err(full()) } else { Ok(calls) }
+        },
+    );
+    assert!(matches!(admitted, Ok(3)));
+    // Any other refusal is final at once.
+    let mut calls = 0;
+    let refused: Result<(), _> = admit(
+        later(),
+        || false,
+        || {
+            calls += 1;
+            Err(SessionError::Busy)
+        },
+    );
+    assert!(matches!(refused, Err(SessionError::Busy)));
+    assert_eq!(calls, 1);
+    // A closed session and a passed deadline end the wait with the refusal.
+    let mut calls = 0;
+    let closed: Result<(), _> = admit(
+        later(),
+        || true,
+        || {
+            calls += 1;
+            Err(full())
+        },
+    );
+    assert!(
+        matches!(&closed, Err(e) if matches!(e, SessionError::Transport(crate::Error::QueueFull)))
+    );
+    assert_eq!(calls, 1);
+    let soon = Instant::now() + Duration::from_millis(30);
+    let mut calls = 0;
+    let expired: Result<(), _> = admit(
+        soon,
+        || false,
+        || {
+            calls += 1;
+            Err(full())
+        },
+    );
+    assert!(expired.is_err() && calls > 1);
+    assert!(Instant::now() >= soon);
+}
+
+/// Only the responses to this client's own requests don't show an ACP turn at work.
+#[test]
+fn acp_agent_messages_are_everything_but_this_clients_responses() {
+    for method in [
+        "initialize",
+        "session/new",
+        "session/load",
+        "session/resume",
+        "session/set_mode",
+        "session/set_config_option",
+        "session/prompt",
+        "control",
+    ] {
+        assert!(acp_response(method), "{method}");
+    }
+    for method in [
+        "session/update",
+        "session/request_permission",
+        "fs/read_text_file",
+        "",
+    ] {
+        assert!(!acp_response(method), "{method}");
+    }
 }

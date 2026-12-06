@@ -136,6 +136,12 @@ struct Run {
     messages: u64,
     /// The assistant message being streamed.
     current: Option<u64>,
+    /// The prompt request whose response said that a run started for it, until that run's
+    /// `agent_start`. Pi sends that response before the run's first record.
+    announced: Option<String>,
+    /// Pi reported a failed extension command (`extension_error` with `event: "command"`)
+    /// since the last prompt was admitted. Pi sends it before that prompt's response.
+    command_failed: bool,
 }
 
 #[derive(Default)]
@@ -354,6 +360,8 @@ impl PiSession {
     }
 
     /// Asks Pi to abort the active run, retry or compaction. Sent ahead of queued prompts.
+    /// Pi's abort names no run: it stops whichever is active, including one that an
+    /// extension started. [`Snapshot::run_prompt`] tells whose the active run is.
     ///
     /// **Pi answers only once the session is idle**, after the run's `agent_settled`, so
     /// `deadline` must leave time for the run to stop: missing it ends the session with
@@ -434,6 +442,10 @@ impl Shared {
             control,
             deadline,
         )?;
+        if command == Command::Prompt {
+            // Only a command error after this prompt can be its own.
+            state.run.command_failed = false;
+        }
         drop(state);
         self.wake();
         Ok(ticket)
@@ -980,10 +992,21 @@ fn response(shared: &Shared, record: &Record) -> Result<(), Failure> {
         }
         let mut disposition = None;
         let mut matches = true;
+        let mut command_failed = false;
         if success {
             match sent {
                 Command::GetState => matches = bind(shared, &mut state, &frame["data"])?,
-                Command::Prompt => disposition = Some(PromptDisposition::from_data(&frame["data"])),
+                Command::Prompt => {
+                    let prompt = PromptDisposition::from_data(&frame["data"]);
+                    disposition = Some(prompt);
+                    let failed = std::mem::take(&mut state.run.command_failed);
+                    match prompt {
+                        // The run's `agent_start` comes next.
+                        PromptDisposition::Started => state.run.announced = Some(id.clone()),
+                        PromptDisposition::Handled => command_failed = failed,
+                        _ => {}
+                    }
+                }
                 Command::Abort => {}
             }
         }
@@ -1004,6 +1027,7 @@ fn response(shared: &Shared, record: &Record) -> Result<(), Failure> {
             command: sent,
             success,
             disposition,
+            command_failed,
         };
         (p.request.clone(), outcome, response)
     };
@@ -1126,6 +1150,7 @@ fn project(state: &mut State, frame: &Value) -> Projected {
             run.running = true;
             run.stop_reason = None;
             state.snapshot.running = true;
+            state.snapshot.run_prompt = run.announced.take();
             Projected::kind(EventKind::TurnStarted)
         }
         "agent_settled" => {
@@ -1142,9 +1167,12 @@ fn project(state: &mut State, frame: &Value) -> Projected {
                 None => CompletionStatus::Unknown,
             };
             run.running = false;
+            // Also a run that settled without an `agent_start`.
+            run.announced = None;
             run.stop_reason = None;
             run.current = None;
             state.snapshot.running = false;
+            state.snapshot.run_prompt = None;
             state.snapshot.last_settled = Some(status);
             Projected::kind(EventKind::TurnCompleted { status })
         }
@@ -1164,6 +1192,12 @@ fn project(state: &mut State, frame: &Value) -> Projected {
             Projected::other()
         }
         "message_update" => text(run.current, &frame["assistantMessageEvent"]),
+        // Pi reports a command handler that threw this way, and still answers the prompt as
+        // handled.
+        "extension_error" => {
+            run.command_failed |= frame["event"] == "command";
+            Projected::other()
+        }
         kind @ ("tool_execution_start" | "tool_execution_update" | "tool_execution_end") => {
             let item_id = frame["toolCallId"].as_str().filter(|id| !id.is_empty());
             let tool = match frame["toolName"].as_str() {

@@ -76,6 +76,30 @@ format. Versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   shows the same session. An expired startup timeout is always `DeadlineExceeded`.
   `SessionSpec`'s `Debug` no longer prints launch options, and a Pi dialog answer over
   the frame limit is refused before it's copied.
+- `session` fixes, each with a changed contract:
+  - **`TurnEnd::rejected` for ACP** is set only for an error response that arrives before
+    any update or request from the agent in that turn. An error after one is `Failed`
+    with `rejected: false`: ACP's `session/prompt` stays open for the whole turn, so the
+    agent can have done work first. Hosts that retried on `rejected` no longer repeat it.
+  - **A Pi `interrupt`** returns `NoActiveTurn` unless the active run is the one that this
+    turn's prompt started. Pi's abort names no run, so it could stop an extension's run
+    while the turn's prompt was still unanswered or refused.
+  - **A handled Pi prompt whose extension command failed** ends its turn as `Failed`, not
+    `Completed`. Pi 1.8.0 answers it as handled after an `extension_error` for `command`.
+  - **Text that names a session before the root's identity is known** (a new Codex thread
+    or ACP session, read during the handshake) has no `reply()` text any more: it can be
+    another thread's. A resumed session's root is known from the ID asked for.
+  - **An approval answer on another thread** is admitted before the receive that returns
+    its turn's end or refused as stale, never after it. A Claude answer could be written
+    after its turn had ended.
+  - **A request budget of one** (`pending_requests: 1`) no longer fails the Codex or ACP
+    handshake with `WriteFailed`, or a handled Pi prompt with `Protocol`, now and then:
+    the facade's own follow-up requests wait for a slot within their deadline. A handled
+    Pi prompt's identity check that finds the budget full waits on a short-lived thread.
+  - `cargo doc --features session` without `tokio` builds again with warnings denied.
+- `pi::Snapshot::run_prompt` names the prompt request that started the active run, and
+  `pi::Response::command_failed` marks a handled prompt whose extension command Pi
+  reported as failed.
 - `session` now drives Pi too, and implies `pi`. The built-in `pi` profile declares the new
   `RpcProtocol::PiRpc`, and `session::profile_launch` starts `pi::launch_with_options` for
   a profile with the ID `pi`. The handshake is `get_state`; `with_resume` adds

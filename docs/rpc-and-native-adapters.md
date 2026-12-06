@@ -472,7 +472,14 @@ A prompt's response reports a `PromptDisposition`: `Started` (a run began; wait 
 turn end), `Handled` (an extension command or input handler consumed it; no run starts),
 `Queued` (not expected, because the adapter never sends `streamingBehavior`) or `Unknown`.
 Pi writes a `Started` response before that run's `agent_start`, and doesn't start a new run
-until the previous one's `agent_settled` was written.
+until the previous one's `agent_settled` was written. So `Snapshot::run_prompt` names the
+prompt request (`Ticket::id`) that started the active run. It's `None` while idle and for a
+run that something else started, such as an extension.
+
+**`Handled` doesn't mean that an extension command worked.** Pi 1.8.0 answers a prompt
+whose command handler threw as `Handled`, after an `extension_error` record with
+`event: "command"`. `Response::command_failed` is then set on the prompt's response in the
+event stream: the adapter saw that record between the prompt's admission and its response.
 
 | Pi record | `EventKind` |
 | --- | --- |
@@ -500,7 +507,9 @@ totals that `portable::Usage` needs, so it stays in the native record. Tool cate
 come from the built-in tool names, which an extension can replace.
 
 `abort` is answered only once the session is idle, after the run's `agent_settled`, so its
-deadline must leave time for the run to stop.
+deadline must leave time for the run to stop. **It names no run:** Pi stops whichever run
+is active, including one that an extension started. Check `Snapshot::run_prompt` first if
+only your own prompt's run may be stopped.
 
 ### Session Identity and Resume
 

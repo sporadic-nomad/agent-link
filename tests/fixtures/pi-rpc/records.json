@@ -97,6 +97,7 @@
     {"type":"thinking_level_changed","level":"high"},
     {"type":"bash_execution_update","id":"fixture-bash","delta":"fixture output\n"},
     {"type":"extension_error","extensionPath":"/fixture/extension.ts","event":"tool_call","error":"fixture"},
+    {"type":"extension_error","extensionPath":"command:fixture","event":"command","error":"fixture"},
     {"type":"future_event_from_fixture","kept":true}
   ]
 }

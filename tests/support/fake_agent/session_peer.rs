@@ -35,12 +35,18 @@
 //! | `dialog` | Pi: a select, a confirm, an input and an editor dialog, each awaited in turn; then the reply lists the answers, separated by spaces (`cancelled` for a cancellation) |
 //! | `retry` | Pi: a failed attempt, `agent_end` with `willRetry`, then a retry in the same run that says `Recovered.`, then `agent_settled` |
 //! | `handled`, `queued`, `unknown` | Pi: the prompt's response says `handled`, `queued` or no disposition, and no run follows |
+//! | `failed` | Pi: an extension command whose handler threw: an `extension_error` for `command`, then a `handled` response, as Pi 1.8.0 answers it |
+//! | `background` | Pi: a `handled` prompt whose extension command starts a run of its own. Until an abort settles that run, Pi refuses every prompt |
+//! | `hold` | Pi: a `handled` prompt that Pi answers only once [`RELEASE`] exists |
+//! | `midfail` | ACP: text `partial`, then an error response to the prompt |
 //! | `switch` | Pi: a `handled` prompt whose extension command switched sessions, so every later `get_state` names another one |
 //! | `abandon` | Claude: asks for an approval and ends the turn without waiting for the answer |
 //!
 //! Scenes: `session` (ordinary), `hang` (never answers `initialize`, or Pi's `get_state`),
-//! `load` (ACP offers only `session/load`, which replays two `history` updates) and
-//! `norestore` (ACP offers neither restore). Known sessions: Codex `t`, ACP `s`, Claude
+//! `load` (ACP offers only `session/load`, which replays two `history` updates),
+//! `norestore` (ACP offers neither restore) and `early` (Codex sends a `child` thread's
+//! text before it answers `thread/start` or `thread/resume`, which it does only once
+//! [`RELEASE`] exists). Known sessions: Codex `t`, ACP `s`, Claude
 //! `provider-session`, Pi `pi-session`; others are refused, and Claude and Pi exit at once.
 //! Like Pi, the peer opens its session for a `--session` that the ID only starts with. In
 //! its working folder the peer writes its PID to `peer.pid`, its arguments to `peer-args`
@@ -54,6 +60,16 @@ pub(super) const SCENE: &str = "AGENT_LINK_TEST_SESSION";
 const CLAUDE_ID: &str = "provider-session";
 
 const PI_ID: &str = "pi-session";
+
+/// The file in the working folder whose creation lets a held answer go.
+const RELEASE: &str = "release";
+
+/// Waits until the test has created [`RELEASE`].
+fn released() {
+    while !std::path::Path::new(RELEASE).exists() {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+}
 
 /// How many reply items `many` sends: one more than the facade tracks.
 const MANY: usize = 65;
@@ -140,6 +156,15 @@ fn codex(scene: &str) {
         match request["method"].as_str().unwrap_or_default() {
             "initialize" if scene == "hang" => {}
             "initialize" => respond(&request, json!({"userAgent": "session-peer/0"})),
+            "thread/start" | "thread/resume" if scene == "early" => {
+                // Another thread's text, before this response says which thread is the root.
+                emit(
+                    &json!({"method": "item/agentMessage/delta", "params": {"threadId": "child",
+                    "turnId": "child-turn", "itemId": "m", "delta": "early"}}),
+                );
+                released();
+                respond(&request, json!({"thread": {"id": "t", "turns": []}}));
+            }
             "thread/start" => respond(&request, json!({"thread": {"id": "t", "turns": []}})),
             "thread/resume" if request["params"]["threadId"] == "t" => {
                 respond(&request, json!({"thread": {"id": "t", "turns": []}}));
@@ -326,6 +351,10 @@ fn acp_turn(input: &mut Input, request: &Value, text: &str) {
     match text {
         "hello" | "quick" => acp_update("hi"),
         "reject" => return refuse(request),
+        "midfail" => {
+            acp_update("partial");
+            return refuse(request);
+        }
         "approve" | "narrow" => {
             let mut options = vec![
                 json!({"optionId": "always", "name": "Always allow", "kind": "allow_always"}),
@@ -579,6 +608,7 @@ fn pi(scene: &str, args: &[String]) {
     let mut pi = Pi {
         input: Input::new(),
         switched: false,
+        extension_run: false,
     };
     loop {
         let record = pi.input.next();
@@ -593,6 +623,12 @@ fn pi(scene: &str, args: &[String]) {
             Some("prompt") => {
                 let text = record["message"].as_str().unwrap().to_owned();
                 pi.turn(&record, &text);
+            }
+            // An abort stops whichever run is active, an extension's included.
+            Some("abort") if pi.extension_run => {
+                pi.extension_run = false;
+                pi.settle(true);
+                pi_response(&record, Value::Null);
             }
             // Idle: Pi answers an abort at once.
             Some("abort") => pi_response(&record, Value::Null),
@@ -643,6 +679,8 @@ struct Pi {
     input: Input,
     /// An extension command has switched to another session.
     switched: bool,
+    /// A run that an extension started, not a prompt, is active.
+    extension_run: bool,
 }
 
 impl Pi {
@@ -705,6 +743,8 @@ impl Pi {
     }
 
     fn turn(&mut self, request: &Value, text: &str) {
+        // As Pi refuses a prompt without a streaming behavior while a run is active.
+        let text = if self.extension_run { "reject" } else { text };
         match text {
             "reject" => {
                 return emit(&json!({"type": "response", "id": request["id"],
@@ -712,6 +752,23 @@ impl Pi {
             }
             "handled" | "queued" => {
                 return pi_response(request, json!({"disposition": text}));
+            }
+            "failed" => {
+                // Pi reports the handler's error, then answers the prompt as handled.
+                emit(
+                    &json!({"type": "extension_error", "extensionPath": "command:synthetic",
+                    "event": "command", "error": "synthetic"}),
+                );
+                return pi_response(request, json!({"disposition": "handled"}));
+            }
+            "background" => {
+                self.extension_run = true;
+                pi_response(request, json!({"disposition": "handled"}));
+                return emit(&json!({"type": "agent_start"}));
+            }
+            "hold" => {
+                released();
+                return pi_response(request, json!({"disposition": "handled"}));
             }
             "switch" => {
                 self.switched = true;
