@@ -689,6 +689,135 @@ fn the_first_identity_binds_and_another_fails_after_settling_its_ticket() {
     assert!(snapshot.session_file.is_none());
 }
 
+/// The session that the event of `record` names.
+fn named(shared: &Arc<Shared>, seq: u64, record: &Value) -> Option<String> {
+    feed(shared, seq, record).unwrap();
+    recv(shared).portable.context.session_id
+}
+
+fn text_delta() -> Value {
+    json!({"type": "message_update",
+        "assistantMessageEvent": {"type": "text_delta", "contentIndex": 0, "delta": "x"}})
+}
+
+/// An extension command can switch sessions and write text before Pi answers its prompt
+/// as handled. From the prompt's write until a `get_state` that was written after that
+/// response matches, no event names the bound session, text least of all.
+#[test]
+fn events_name_no_session_while_a_command_can_have_switched_it() {
+    let shared = shared();
+    let (_, bound) = get_state(&shared, 0, "bound", None);
+    bound.unwrap();
+    assert_eq!(
+        recv(&shared).portable.context.session_id.as_deref(),
+        Some("bound")
+    );
+    let start = json!({"type": "message_start", "message": {"role": "assistant"}});
+    assert_eq!(named(&shared, 1, &start).as_deref(), Some("bound"));
+    // A prompt that isn't written yet can't have reached Pi.
+    let prompt = command(&shared, Command::Prompt).unwrap();
+    assert_eq!(named(&shared, 2, &text_delta()).as_deref(), Some("bound"));
+    // On its way: Pi can be running its command already.
+    written(&shared);
+    let event = {
+        feed(&shared, 3, &text_delta()).unwrap();
+        recv(&shared)
+    };
+    assert!(text(&event.portable.kind).is_some());
+    assert_eq!(event.portable.context.session_id, None);
+    // A `get_state` that is on its way when Pi answers the prompt as handled.
+    let early = command(&shared, Command::GetState).unwrap();
+    written(&shared);
+    let handled = answer("prompt_handled", prompt.id());
+    assert_eq!(named(&shared, 4, &handled), None);
+    assert_eq!(named(&shared, 5, &text_delta()), None);
+    // Pi can have answered it before the command switched: its match settles nothing.
+    let mut same = answer("get_state", early.id());
+    same["data"]["sessionId"] = json!("bound");
+    same["data"]["sessionFile"] = Value::Null;
+    assert_eq!(named(&shared, 6, &same), None);
+    assert_eq!(named(&shared, 7, &text_delta()), None);
+    assert_eq!(snapshot(&shared).session_id.as_deref(), Some("bound"));
+    // One that was written after the handled response does, from its own event on.
+    let (_, later) = get_state(&shared, 8, "bound", None);
+    later.unwrap();
+    assert_eq!(
+        recv(&shared).portable.context.session_id.as_deref(),
+        Some("bound")
+    );
+    assert_eq!(named(&shared, 9, &text_delta()).as_deref(), Some("bound"));
+    assert!(none_left(&shared));
+    assert!(snapshot(&shared).failure.is_none());
+}
+
+/// Another session after a handled prompt ends the session, and nothing that arrived
+/// since the prompt was written named the bound one.
+#[test]
+fn a_switched_session_is_never_named_as_the_bound_one() {
+    let shared = shared();
+    let (_, bound) = get_state(&shared, 0, "bound", None);
+    bound.unwrap();
+    recv(&shared);
+    let prompt = command(&shared, Command::Prompt).unwrap();
+    written(&shared);
+    let start = json!({"type": "message_start", "message": {"role": "assistant"}});
+    assert_eq!(named(&shared, 1, &start), None);
+    assert_eq!(named(&shared, 2, &text_delta()), None);
+    assert_eq!(
+        named(&shared, 3, &answer("prompt_handled", prompt.id())),
+        None
+    );
+    assert_eq!(named(&shared, 4, &text_delta()), None);
+    let (_, other) = get_state(&shared, 5, "other", None);
+    assert_eq!(other, Err(Failure::SessionMismatch));
+    assert!(none_left(&shared));
+}
+
+/// Only a handled prompt leaves the doubt. A response that says that a run started, that
+/// the prompt was queued or that Pi refused it shows that no command ran, so the events
+/// after it name the session again.
+#[test]
+fn a_prompt_that_ran_no_command_leaves_the_session_named() {
+    for name in [
+        "prompt_started",
+        "prompt_queued",
+        "prompt_refused",
+        "prompt_future",
+    ] {
+        let shared = shared();
+        let (_, bound) = get_state(&shared, 0, "bound", None);
+        bound.unwrap();
+        recv(&shared);
+        let prompt = command(&shared, Command::Prompt).unwrap();
+        written(&shared);
+        let other = json!({"type": "queue_update"});
+        assert_eq!(named(&shared, 1, &other), None, "{name}");
+        let response = answer(name, prompt.id());
+        assert_eq!(
+            named(&shared, 2, &response).as_deref(),
+            Some("bound"),
+            "{name}"
+        );
+        assert_eq!(
+            named(&shared, 3, &other).as_deref(),
+            Some("bound"),
+            "{name}"
+        );
+        // A second prompt beside an unanswered one keeps the doubt until both are answered.
+        let first = command(&shared, Command::Prompt).unwrap();
+        let second = command(&shared, Command::Prompt).unwrap();
+        written(&shared);
+        let response = answer(name, first.id());
+        assert_eq!(named(&shared, 4, &response), None, "{name}");
+        let response = answer(name, second.id());
+        assert_eq!(
+            named(&shared, 5, &response).as_deref(),
+            Some("bound"),
+            "{name}"
+        );
+    }
+}
+
 #[test]
 fn a_resumed_session_takes_input_only_after_its_exact_identity() {
     let by_id = Resume::id("wanted");

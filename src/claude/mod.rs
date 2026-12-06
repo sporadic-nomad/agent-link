@@ -306,6 +306,14 @@ pub struct Event {
     pub portable: EventV1,
     /// Present only for supported can_use_tool reverse requests.
     pub approval: Option<Approval>,
+    /// For a `result` that names the user messages that its turn consumed: their UUIDs,
+    /// from `user_message_uuids` and `user_message_uuid`. An empty list names none of
+    /// them. `None` for a result without either field, as older Claude versions write
+    /// every result and newer ones the result of a turn that no client message started,
+    /// and for every other record. The session facade binds a result to its own send
+    /// with it.
+    #[cfg_attr(not(feature = "session"), allow(dead_code))]
+    pub(crate) result_messages: Option<Vec<String>>,
 }
 /// Single-consumer event stream; overflow fails the generation without blocking routing.
 pub struct Events(Arc<Queue<Event>>);
@@ -333,8 +341,9 @@ impl Events {
 /// sequence: the last one read before the message's admission, and every one that the
 /// transport's reader had read when its writer took the message, whenever the dispatcher
 /// comes to route it. Claude can't have read a message of which no byte was written.
-/// Results name no message, so this is all that tells them apart; a later result can
-/// still answer something else, such as a background task.
+/// A later result can still answer something else, such as a background task: only the
+/// messages that it names tell ([`Event::result_messages`]), and not every result names
+/// any.
 ///
 /// A lower bound: a result that Claude had sent but the reader hadn't read yet when the
 /// writer took the message, such as one that the pipe still held, isn't told apart.
@@ -739,9 +748,10 @@ impl ClaudeSession {
     /// same lock), or the transport's reader had read it when its writer took the
     /// message. The transport records that count with the writer's claim, so it also
     /// covers a result that reached the receiver while the dispatcher was busy and is
-    /// routed only after the write. Such a result's event can still be unread: results
-    /// name no message, so the session facade takes only a later one as the end of this
-    /// message's turn.
+    /// routed only after the write. Such a result's event can still be unread, so the
+    /// session facade takes only a later one as the end of this message's turn, and of
+    /// those only one that names `uuid` or no message at all
+    /// ([`Event::result_messages`]).
     pub(crate) fn send_after_results(
         &self,
         text: &str,
@@ -1154,6 +1164,9 @@ fn route_line(shared: &Arc<Shared>, seq: u64, line: &str) -> Result<(), Failure>
     let mut cancelled = Vec::new();
     let mut approval = None;
     let mut projection = EventKind::Other;
+    let result_messages = (kind == "result")
+        .then(|| result_messages(&native))
+        .flatten();
     let session_id = native
         .get("session_id")
         .and_then(Value::as_str)
@@ -1411,19 +1424,40 @@ fn route_line(shared: &Arc<Shared>, seq: u64, line: &str) -> Result<(), Failure>
         } else {
             0
         })
-        .saturating_add(if approval.is_some() { line.len() } else { 0 });
+        .saturating_add(if approval.is_some() { line.len() } else { 0 })
+        .saturating_add(result_messages.iter().flatten().map(String::len).sum());
     let native = (shared.native_events == NativeEvents::Retain).then_some(native);
     if !shared.events.push(
         Event {
             native,
             portable,
             approval,
+            result_messages,
         },
         bytes,
     ) {
         return Err(Failure::Overload);
     }
     Ok(())
+}
+
+/// The user messages that a `result` names: every string in `user_message_uuids`, and
+/// `user_message_uuid` beside them. A list names only its members, also when it's empty,
+/// which Claude writes for an interrupted turn whose message it put back for a later
+/// turn. `None` without a list and without a nonempty `user_message_uuid`.
+fn result_messages(native: &Value) -> Option<Vec<String>> {
+    let list = native.get("user_message_uuids").and_then(Value::as_array);
+    let one = native.get("user_message_uuid").and_then(Value::as_str);
+    let one = one.filter(|uuid| !uuid.is_empty());
+    if list.is_none() && one.is_none() {
+        return None;
+    }
+    let listed = list.into_iter().flatten().filter_map(Value::as_str);
+    let mut names: Vec<String> = listed.map(str::to_owned).collect();
+    if let Some(one) = one.filter(|one| !names.iter().any(|name| name == one)) {
+        names.push(one.to_owned());
+    }
+    Some(names)
 }
 
 fn validate_json(value: &Value, max: usize) -> crate::Result<()> {

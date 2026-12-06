@@ -361,7 +361,9 @@ pub struct Snapshot {
     /// Sticky terminal reason.
     pub failure: Option<Failure>,
     /// Pi's session ID, from the first successful `get_state`. For a resumed session, only
-    /// once it matched. Every later `get_state` must report it again.
+    /// once it matched. Every later `get_state` must report it again. It stays while an
+    /// extension command can have switched sessions; events name no session then
+    /// ([`Event::portable`]).
     pub session_id: Option<String>,
     /// Pi's session file, as `get_state` reported it with the ID. `None` without a file,
     /// for example with `--no-session`.
@@ -385,6 +387,18 @@ pub struct Snapshot {
 #[non_exhaustive]
 pub struct Event {
     /// The conservative projection.
+    ///
+    /// Its context names the bound session ([`Snapshot::session_id`]) only while that's
+    /// known to be the session that Pi is in. **It names none while a prompt is on its way
+    /// or unanswered, or after a prompt that Pi answered as
+    /// [`Handled`](PromptDisposition::Handled) until a `get_state` that was sent after
+    /// that response matches:** an extension command can switch sessions before Pi
+    /// answers its prompt, and what Pi sends meanwhile, text included, can be the other
+    /// session's. A mismatch then ends the session with [`Failure::SessionMismatch`].
+    /// **Never save such an event under the bound session's ID.** A `get_state` that was
+    /// already on its way when the handled response arrived settles nothing, because Pi
+    /// can have answered it before the command switched. So after a handled prompt, send
+    /// `get_state` once its response has arrived.
     pub portable: EventV1,
     /// The decoded record, unless [`NativeEvents::Omit`].
     pub native: Option<Arc<Value>>,

@@ -4,9 +4,10 @@ Enable `session` to drive Codex app-server, ACP agents (OpenCode, Antigravity), 
 stream-json and Pi's RPC mode through one API. `session::Session` starts an agent from its
 profile, performs the handshake, reports readiness once, starts one turn per `send`, marks
 the event that ends it, turns every approval request into one single-use token, and gives
-each Pi extension dialog a [token of its own](#dialogs-pi). It adds no dependency: it
-implies `codex`, `acp`, `claude` and `pi`, and only composes those four
-[native adapters](rpc-and-native-adapters.md). **Their semantics, limits and evidence stay
+each Pi extension dialog a [token of its own](#dialogs-pi). It implies `codex`, `acp`,
+`claude` and `pi`, and only composes those four
+[native adapters](rpc-and-native-adapters.md); its one dependency of its own is
+`getrandom`, for the UUID of each Claude message. **Their semantics, limits and evidence stay
 theirs.** Runnable example: [`examples/session_prompt.rs`](../examples/session_prompt.rs).
 
 ```toml
@@ -234,7 +235,7 @@ receives that event**, so `send` stays `Busy` until then.
 | --- | --- | --- | --- |
 | Codex | The root `turn/completed` for the turn that the `turn/start` response named. If that response is a native error, or the turn had already ended when it arrived, the `turn/start` response itself (`native_method` `"turn/start"`, kind `Other`) | Codex's turn status: `completed`, `interrupted` and `failed` map to `Completed`, `Interrupted` and `Failed`, anything else to `Unknown`. A response that ends a turn whose status the adapter didn't record gives `Unknown` | `true` for an error response to `turn/start` |
 | ACP | The `session/prompt` response | `end_turn` is `Completed`, `cancelled` is `Interrupted`, any other stop reason is `Unknown`. An error response is `Failed` | `true` for an error response that arrives before any update or request from the agent in that turn. An error after one is a failed turn, not a refusal |
-| Claude | The next `result` after the send | `success` with `is_error: false` is `Completed`; `error_during_execution`, `error_max_turns`, `error_max_budget_usd` and `error_max_structured_output_retries` are `Failed`; anything else is `Unknown` | Never: Claude's refusals arrive as an error result |
+| Claude | The first `result` after the send that names the message's UUID, or that names no message at all | `success` with `is_error: false` is `Completed`; `error_during_execution`, `error_max_turns`, `error_max_budget_usd` and `error_max_structured_output_retries` are `Failed`; anything else is `Unknown` | Never: Claude's refusals arrive as an error result |
 | Pi | The `agent_settled` that ends the run that the `prompt` started (its response's disposition `started`). A prompt that started no run ends at its response (`native_method` `"response"`, kind `Other`) | `aborted: true` is `Interrupted`; otherwise Pi's own rule, the run's last assistant stop reason: `stop`, `length` and `toolUse` (a run that ends on a terminating tool call) are `Completed`, `error` is `Failed`, `aborted` is `Interrupted`, anything else `Unknown`. A prompt without a run: `Completed` for disposition `handled` (an extension consumed it), or `Failed` if Pi reported that the extension command's handler failed (`Unknown` if that report can also be for a prompt that was sent beside the turn's through the native adapter), at the response to a `get_state` that the facade then sends, because an extension command can switch sessions: another identity ends the session with `SessionFailure::Protocol` instead of the turn; `Unknown` for `queued` or a disposition the adapter doesn't know; `Failed` for a `success: false` response | Never: a `success: false` response means that no run started, not that nothing happened |
 
 **Use `turn_end`, not `EventKind::TurnCompleted`:**
@@ -245,15 +246,25 @@ receives that event**, so `send` stays `Busy` until then.
   first, without `turn_end`. The response carries it.
 - A Codex subagent's `turn/completed` has [`Scope::Other`](#scope) and never ends the root
   turn, even when it reuses the root turn's ID.
-- Claude's results carry no turn identity, so the facade takes the next `result` after a
-  send as that turn's end. **A `result` that Claude sent before the `send` never ends
-  it**, even if you read it only afterwards, such as the result of a background task that
-  arrived while the session was idle. The same holds for a result that Claude sent while
-  the message still waited to be written. The transport records how many of Claude's
+- **Claude's `result` ends the turn of the user messages that it names.** The facade gives
+  each message a random UUID. Claude lists the messages that a turn consumed in its result
+  (`user_message_uuids`, and `user_message_uuid`), so a result that names user messages
+  ends the turn only if the message's UUID is among them. A result that names others, or
+  has an empty list, is another turn's and ends nothing: for example a turn that was
+  already running when Claude read the message, or one that an interrupt stopped after it
+  put the message back for a later turn.
+- **A Claude `result` that names no message ends the turn by its place in the stream.**
+  Older Claude versions name none, and Claude Code 2.1.337 names none in the result of a
+  turn that no client message started, such as a background task's. The facade takes the
+  first such result after the send. **A `result` that Claude sent before the `send` never
+  ends it**, even if you read it only afterwards, such as the result of a background task
+  that arrived while the session was idle. The same holds for a result that Claude sent
+  while the message still waited to be written. The transport records how many of Claude's
   lines it had read when its writer took the message, so the Claude adapter notes the
   last result among them even if it comes to it only after the write; the facade takes
-  only a later one. A result that Claude had sent but the transport hadn't read yet at
-  that moment can't be told apart.
+  only a later one. A result without names that Claude had sent but the transport hadn't
+  read yet at that moment can't be told apart, and neither can one that Claude sends
+  after it read the message.
 - **Pi's `agent_end` isn't the end.** Pi can retry or continue in the same run after it
   (`willRetry`), and a later `agent_start` in that run isn't a new turn. Only
   `agent_settled` ends the run.
@@ -262,6 +273,14 @@ receives that event**, so `send` stays `Busy` until then.
   come, and doesn't report it as `Completed`. A run that an extension starts after
   `handled` arrives outside any turn; Pi refuses a `send` while it runs, which ends that
   turn as `Failed`, and `interrupt` never aborts that run.
+- **Until a handled Pi prompt's identity check succeeds, nothing is the root's reply.** An
+  extension command can switch sessions and write text before Pi answers its prompt as
+  `handled`. So from the prompt's write until its response, and after a `handled`
+  response until the facade's `get_state` shows the same session, events name no session
+  (`portable.context.session_id` is `None`) and [`reply()`](#reply-text) is `None`.
+  **Don't save their text to this session's conversation.** If the session changed, the
+  stream then closes with `SessionFailure::Protocol`. A prompt that starts a run is
+  answered before the run's first record, so an ordinary turn loses nothing.
 - **A Pi refusal is never `rejected`.** Pi 1.8.0 runs extensions' input handlers before it
   checks the model, its credentials and the active run. A handler can ask a question or
   act, and Pi can refuse the prompt afterwards with `success: false`. No run started, but
@@ -426,6 +445,13 @@ if let Some(reply) = event.reply() {
 ([`Scope::Other`](#scope)) and for [replayed history](#replayed-history): read those from
 `portable`. Text with only an approval, a tool call or a turn end has none either.
 
+**Pi text whose session isn't confirmed has none.** While a prompt is unanswered, and
+after a prompt that an extension handled until the [identity check](#when-a-turn-ends)
+succeeds, Pi's text can be another session's, so the event names no session and `reply()`
+is `None`. Text of this session's that arrived in that time isn't given again as it was.
+If one of its blocks goes on after the check, `reply()` gives the block's later deltas
+and then, with Pi's `text_end`, its whole text as a `rewrite`.
+
 **Claude's partial messages.** `profile_launch`'s Claude launch doesn't ask for them, so
 Claude's text arrives a content block at a time. The adapter maps partial `text_delta`
 events, but that is covered only by a synthetic unit test; no recorded fixture or live
@@ -458,7 +484,9 @@ the start.
   adapter refuses their approval requests with `-32601`.
 - **Claude:** never `Other`. Its adapter ends the session with `SessionFailure::Protocol`
   for any other session ID.
-- **Pi:** never `Other`. A Pi process has one session, and its records name no other.
+- **Pi:** never `Other`. A Pi process has one session at a time, and its records name no
+  other. An extension command can switch it, so an event that the adapter can't vouch for
+  names no session: it's `Root`, [without reply text](#reply-text).
 - **ACP:** a `session/update` for another session ends the connection with
   `SessionFailure::Protocol`, and the adapter refuses a permission request for another
   session without a token. **OpenCode's subagent updates and requests carry the main
@@ -857,17 +885,26 @@ rest of its limits.
 - `Scope::Other` separates only Codex's other threads. OpenCode's subagent output and
   Claude's subagent messages (`parent_tool_use_id`) are `Root`, so their text is part of
   `reply()`.
-- Claude's turns end at the next `result`, which carries no turn identity. A result that
-  the library had read before the `send`, or before the message's write began, is never
-  taken, but one that Claude sends afterwards for something else, such as a background
-  task that ends just then, still ends the turn. So does one that Claude sent just before
-  the write and that was still in the pipe when the write began.
+- A Claude turn ends at the `result` that names its message's UUID. **A result that names
+  no message still ends the turn by its place alone**: every result of an older Claude,
+  and, with Claude Code 2.1.337, the result of a turn that no client message started. One
+  that the library had read before the `send`, or before the message's write began, is
+  never taken, but one that Claude sends afterwards, such as a background task's that
+  ends just then, still ends the turn. So does one that Claude sent just before the write
+  and that was still in the pipe when the write began. How Claude names messages comes
+  from the schema in the Claude Code 2.1.337 program, not from a recorded session.
   Claude never reports `Interrupted` (check `interrupt_requested`) and never sets
   `rejected`.
 - A resumed Claude session can send its first message before its ID is confirmed.
 - A Pi prompt that Pi queues or reports without a known disposition ends its turn at the
   response, as `Unknown`; its run, if one follows, arrives outside any turn. So does a run
   that an extension starts.
+- Pi text that arrives while a prompt is unanswered, or between a handled prompt and its
+  identity check, has no `reply()`, also when the session didn't change. The identity
+  check is one `get_state`: a session that an extension switches after answering it isn't
+  noticed until the next handled prompt. A prompt sent through `Session::native` beside
+  the facade's turn extends that time, and after a handled one, text has no `reply()`
+  until a `get_state` that you send yourself has matched.
 - After a Codex, Claude or Pi acknowledgement, nothing bounds a turn; use `interrupt` or
   `close`. An ACP turn ends the connection after the turn timeout, and so does a Pi abort
   that isn't answered within it.

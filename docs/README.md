@@ -89,7 +89,7 @@ For development, use `{ path = "../agent-link" }` instead of the version.
 | `acp` | no | `rpc` | `serde_json` | Bounded ACP stable-v1 adapter |
 | `claude` | no | `rpc` | `serde_json` | Bounded persistent Claude `stream-json` adapter |
 | `pi` | no | `rpc` | `serde_json` | Bounded adapter for Pi's RPC mode |
-| `session` | no | `codex`, `acp`, `claude`, `pi` | — | One session API over the four native adapters |
+| `session` | no | `codex`, `acp`, `claude`, `pi` | `getrandom` | One session API over the four native adapters |
 | `approvals` | no | — | — | Bounded worker pool for native approval callbacks (pair with `codex`/`acp`/`claude`) |
 | `observers` | no | — | — | `ObserverHub` raw PTY fanout and `Terminal::attach_live_recovery*` |
 | `transcript` | no | — | — | `Projector` bounded presentation view (also enables `portable` without `serde_json`) |

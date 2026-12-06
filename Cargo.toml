@@ -52,9 +52,9 @@ claude = ["rpc", "dep:serde_json"]
 # Pi's RPC mode: prompts, aborts, session identity and extension dialogs over owned stdio.
 pi = ["rpc", "dep:serde_json"]
 # One facade over the four native adapters: the profile's declared protocol, the
-# handshake, one readiness ticket, turn ends, unified approvals and Pi's dialogs. No new
-# dependency.
-session = ["codex", "acp", "claude", "pi"]
+# handshake, one readiness ticket, turn ends, unified approvals and Pi's dialogs.
+# `getrandom` makes the UUID of each Claude message.
+session = ["codex", "acp", "claude", "pi", "dep:getrandom"]
 # Installed / signed-in checks for agent CLIs.
 probe = ["agent"]    # probe_agents takes AgentProfile values
 # Model lookups. Separate, so that `probe` needs neither adapter. `tempfile` makes each
@@ -92,7 +92,8 @@ serde = { version = "1", features = ["derive"], optional = true }
 # feed; `questions`: host-bound question connections).
 base64 = { version = "0.22", optional = true }
 httparse = { version = "1.10", optional = true }
-# `turns`: OS randomness for the per-launch OpenCode server password; MSRV 1.85.
+# `turns`: OS randomness for the per-launch OpenCode server password. `session`: the UUID
+# of each Claude message. MSRV 1.85.
 getrandom = { version = "0.4", optional = true }
 percent-encoding = { version = "2.3", optional = true }
 # Private, automatically removed folders: `tools` configuration files, and the empty

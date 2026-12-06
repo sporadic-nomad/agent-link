@@ -1525,6 +1525,106 @@ fn a_claude_result_from_before_the_send_never_ends_the_turn() {
     assert_eq!(peer.send_turn("hello"), ("hi".into(), completed()));
 }
 
+/// Claude names the user messages that a turn consumed in its result, and the facade
+/// gives each message a UUID. A result that Claude sends after it read the message, but
+/// that names other messages or none of a list, is another turn's: a background task's
+/// that was under way, or an interrupted turn's that put the message back. It ends
+/// nothing, and `send` stays `Busy` until the result that names the message.
+#[test]
+fn a_claude_result_that_names_other_messages_never_ends_the_turn() {
+    let peer = start(RpcProtocol::ClaudeStreamJson, "session");
+    ready(&peer);
+    peer.session.send("foreign", deadline()).unwrap();
+    let mut results = Vec::new();
+    let (rendered, end) = peer.turn_end(|event| {
+        if event.portable.native_method != "result" {
+            return;
+        }
+        results.push(event.turn_end.is_some());
+        if event.turn_end.is_none() {
+            assert!(matches!(
+                peer.session.send("hello", deadline()),
+                Err(SessionError::Busy)
+            ));
+        }
+    });
+    assert_eq!(results, [false, false, false, true]);
+    assert_eq!(rendered.appended, "own");
+    assert_eq!((end.status, end.rejected), completed());
+    // An older Claude names no message: the next result after the send ends the turn.
+    assert_eq!(peer.send_turn("unnamed"), ("old".into(), completed()));
+    assert_eq!(peer.send_turn("hello"), ("hi".into(), completed()));
+    assert_eq!(peer.session.failure(), None);
+}
+
+/// The texts of the turn's text events, and whether any event named a session or gave
+/// reply text before the stream ended or `until` matched.
+fn unattributed(peer: &Peer, until: impl Fn(&SessionEvent) -> bool) -> (Vec<String>, bool) {
+    let mut texts = Vec::new();
+    let mut attributed = false;
+    while let Some(event) = peer.events.borrow_mut().recv_until(deadline()) {
+        if until(&event) {
+            break;
+        }
+        attributed |= event.portable.context.session_id.is_some() || event.reply().is_some();
+        assert_eq!(event.scope, Scope::Root);
+        if let EventKind::Text { text, .. } = &event.portable.kind {
+            texts.push(text.clone());
+        }
+    }
+    (texts, attributed)
+}
+
+/// A Pi extension command can switch sessions and write before Pi answers its prompt as
+/// handled. What arrives from the prompt's write until the identity is checked again can
+/// be the other session's, so none of it names this session or is its reply text. The
+/// session then ends instead of the turn.
+#[test]
+fn text_from_a_pi_session_that_a_command_switched_to_is_never_the_roots_reply() {
+    let peer = start(RpcProtocol::PiRpc, "session");
+    let id = ready(&peer).session_id;
+    assert_eq!(id.as_deref(), Some("pi-session"));
+    // The handshake's own response is the bound session's.
+    let bound = peer.next();
+    assert_eq!(bound.portable.context.session_id, id);
+    peer.session.send("switchtext", deadline()).unwrap();
+    let (texts, attributed) = unattributed(&peer, |event| {
+        assert!(event.turn_end.is_none(), "the turn must not end");
+        false
+    });
+    // Each block's delta and then its whole text, before and after the handled response.
+    assert_eq!(texts, ["other", "other", "more", "more"]);
+    assert!(!attributed, "another session's events as this session's");
+    assert_eq!(peer.session.failure(), Some(SessionFailure::Protocol));
+}
+
+/// The same doubt covers a command that stays in its session: its text arrives before
+/// the identity is confirmed, so it isn't reply text either. The check's own response
+/// names the session again and ends the turn, and the next turn's text is the root's.
+#[test]
+fn pi_text_before_a_handled_prompts_identity_check_has_no_reply() {
+    let peer = start(RpcProtocol::PiRpc, "session");
+    ready(&peer);
+    peer.next();
+    peer.session.send("chatty", deadline()).unwrap();
+    let ended = std::cell::Cell::new(None);
+    let (texts, attributed) = unattributed(&peer, |event| {
+        ended.set(event.turn_end);
+        event.turn_end.is_some().then(|| {
+            let session = event.portable.context.session_id.as_deref();
+            assert_eq!(session, Some("pi-session"));
+            assert_eq!(event.portable.native_method, "response");
+        });
+        event.turn_end.is_some()
+    });
+    assert_eq!(texts, ["aside", "aside"]);
+    assert!(!attributed);
+    let end = ended.get().expect("the turn's end");
+    assert_eq!((end.status, end.rejected), completed());
+    assert_eq!(peer.send_turn("hello"), ("hi".into(), completed()));
+    assert_eq!(peer.session.failure(), None);
+}
+
 /// A Pi run can end on a tool call: a final tool whose result says `terminate` makes Pi
 /// skip the follow-up response. That turn completed.
 #[test]

@@ -10,7 +10,10 @@ use crate::portable::{CompletionStatus, EventKind, EventV1};
 
 /// Whether an event belongs to the session's own native conversation. Claude and Pi
 /// events are always `Root`: Claude's adapter ends the session on another session's ID,
-/// and a Pi process has one session, whose events name no other.
+/// and a Pi process has one session at a time, whose events name no other. A Pi extension
+/// command can switch that session, though, so a Pi event that
+/// [names no session](crate::pi::Event::portable) is `Root` without being known to be the
+/// root's: it has no [`reply`](SessionEvent::reply) text.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Scope {
@@ -141,6 +144,17 @@ impl SessionEvent {
     /// `None` for an event without new reply text, for another thread's text
     /// ([`Scope::Other`]), for text that names a session before the root's identity is
     /// known (see [`Scope::Root`]) and for replayed history: read those from `portable`.
+    ///
+    /// **Also `None` for Pi text whose session isn't confirmed:** while a prompt is
+    /// unanswered, and after a prompt that an extension handled until the facade's
+    /// `get_state` has shown the same session, which is that turn's end. An extension
+    /// command can switch sessions and write text before Pi answers its prompt, and that
+    /// text is the other session's; if it was, the session then ends with
+    /// [`SessionFailure::Protocol`](super::SessionFailure::Protocol) instead of the turn.
+    /// Such an event's `portable` context names no session. **Don't save its text to
+    /// this session's conversation.** Text of the root's that arrived in that time isn't
+    /// given again as it was; a block that goes on afterwards gives its later deltas, and
+    /// then its whole text as a [`rewrite`](ReplyText::rewrite), with Pi's `text_end`.
     /// Root text
     /// that arrives outside a turn is given the same way, and its items are forgotten at
     /// the next turn end.

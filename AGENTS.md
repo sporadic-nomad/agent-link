@@ -9,7 +9,9 @@ completion, request-admission and event-queue machinery without sharing wire sem
 The public `portable` module exposes versioned native-event projections (currently with
 `codex`, `acp`, `claude` and `pi`); provider mappings and approval capabilities remain adapter-specific.
 `pi::PiSession` speaks Pi's RPC mode: commands correlated by ID, runs that end at
-`agent_settled`, an identity bound by `get_state` and checked exactly on resume,
+`agent_settled`, an identity bound by `get_state` and checked exactly on resume (its
+events name no session while an extension command can have switched it: a prompt
+unanswered, or handled without a later matching `get_state`),
 single-use extension dialog answers, and run-scoped aborts (`abort_run`) that are never
 written once their run has ended. The Pi profile declares `RpcProtocol::PiRpc`.
 The optional `session` facade (`session::Session`) gives one code path over those four
@@ -31,7 +33,10 @@ buffer: `protocol`'s completions and event queue wake the task, reached through
 crate-private hooks on the adapters' tickets and receivers.
 `SessionEvent::reply` reconciles each protocol's text updates into new reply text per
 item (`session/reply.rs`), keeping only `REPLY_ITEMS` digests and lengths, never text; its
-state changes only in the receive that returns the event. `send`'s deadline bounds the
+state changes only in the receive that returns the event. An unnamed Pi event is never
+the root's reply. Each Claude message gets a random UUID (`getrandom`), and a `result`
+that names user messages ends the turn only if it names that one; a result without names
+ends it by its place after the write. `send`'s deadline bounds the
 acknowledgement only; ACP turns use the spec's turn timeout, and so do Pi aborts, which Pi
 answers only once the run has settled (`interrupt`'s deadline is only checked there).
 Profiles expose operation-scoped compatibility evidence; optional probe reports keep

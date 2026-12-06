@@ -17,7 +17,10 @@
 //!   [`TurnCompleted`](crate::portable::EventKind::TurnCompleted), never at `agent_end`.
 //! - **Identity.** The first successful `get_state` binds the session ID, and every later
 //!   one must repeat it. [`PiSession::spawn_resumed`] adds `--session` and accepts only the
-//!   exact session asked for; nothing else falls back to another session.
+//!   exact session asked for; nothing else falls back to another session. An extension
+//!   command can switch sessions before Pi answers its prompt, so **events name no session
+//!   while a prompt is unanswered, or after one that Pi answered as handled until a later
+//!   `get_state` matches**: see [`Event::portable`].
 //! - **Dialogs.** Each `select`, `confirm`, `input` or `editor` request carries a
 //!   single-use [`Dialog`] with a deadline, after which the adapter cancels it.
 //! - **Failure.** EOF, transport errors, invalid records, unread events and missed
@@ -164,6 +167,22 @@ struct Run {
     command_errors: Vec<(String, bool)>,
 }
 
+/// Whether Pi's session can have changed since a `get_state` last matched the bound one.
+/// An extension command can switch sessions, and Pi answers its prompt as handled only
+/// once the command's handler has returned. So does a prompt that an input handler
+/// consumed, and the response doesn't say which it was.
+#[derive(Default)]
+struct Doubt {
+    /// Pi answered a prompt as handled, and no `get_state` that was written after that
+    /// response was read has matched since.
+    handled: bool,
+    /// The `get_state` requests that were already on their way when that response was
+    /// read. Pi handles commands concurrently and can have answered one of them before
+    /// the command switched sessions, so their match confirms nothing. At most the
+    /// request budget's worth of IDs.
+    early: Vec<String>,
+}
+
 #[derive(Default)]
 struct State {
     snapshot: Snapshot,
@@ -172,6 +191,22 @@ struct State {
     pending: VecDeque<Pending>,
     dialogs: HashMap<String, Offered>,
     run: Run,
+    identity: Doubt,
+}
+
+impl State {
+    /// Whether a record that Pi sends now can be another session's: after a handled
+    /// prompt ([`Doubt`]), and while any prompt is on its way or unanswered, because Pi
+    /// can already be running its command. The adapter can't tell an extension command
+    /// from any other prompt. A prompt whose response says that a run started, that it was
+    /// queued or that Pi refused it ran no command, and only `handled` leaves the doubt:
+    /// a disposition that this adapter doesn't know doesn't.
+    fn identity_unconfirmed(&self) -> bool {
+        let unanswered = |p: &Pending| {
+            p.action == Action::Command(Command::Prompt) && p.dispatched && !p.responded
+        };
+        self.identity.handled || self.pending.iter().any(unanswered)
+    }
 }
 
 struct Shared {
@@ -1162,16 +1197,41 @@ fn response(shared: &Shared, record: &Record) -> Result<(), Failure> {
         let mut disposition = None;
         let mut matches = true;
         let mut command_failure = CommandFailure::None;
+        // Whatever it says, this response is no longer one that was on its way.
+        let early = &mut state.identity.early;
+        let was_early = early.iter().position(|early| early == id);
+        let was_early = was_early.map(|index| early.swap_remove(index)).is_some();
         // Whatever the response says, no later command error is this prompt's.
         let errors = &mut state.run.command_errors;
         let reported = errors.iter().position(|(prompt, _)| prompt == id);
         let reported = reported.map(|index| errors.swap_remove(index).1);
         if success {
             match sent {
-                Command::GetState => matches = bind(shared, &mut state, &frame["data"])?,
+                Command::GetState => {
+                    matches = bind(shared, &mut state, &frame["data"])?;
+                    // Written after the last handled prompt's response was read, so Pi
+                    // read it after that command had returned.
+                    if matches && !was_early {
+                        state.identity.handled = false;
+                    }
+                }
                 Command::Prompt => {
                     let prompt = PromptDisposition::from_data(&frame["data"]);
                     disposition = Some(prompt);
+                    if prompt == PromptDisposition::Handled {
+                        // The command can have switched sessions: see `Doubt`.
+                        let on_its_way = |p: &&Pending| {
+                            p.action == Action::Command(Command::GetState)
+                                && p.dispatched
+                                && !p.responded
+                        };
+                        let early = state.pending.iter().filter(on_its_way);
+                        let early = early.filter_map(|p| p.id.clone()).collect();
+                        state.identity = Doubt {
+                            handled: true,
+                            early,
+                        };
+                    }
                     match (prompt, reported) {
                         // The run's `agent_start` comes next.
                         (PromptDisposition::Started, _) => state.run.announced = Some(id.clone()),
@@ -1455,7 +1515,14 @@ fn publish(
     response: Option<Response>,
     dialog: Option<Dialog>,
 ) -> Result<(), Failure> {
-    let session_id = lock(&shared.state).snapshot.session_id.clone();
+    // No session while it can have changed: a record of another session must never carry
+    // the bound one's ID. Read here, after the record's own effect: a response that settles
+    // the identity is itself the bound session's.
+    let session_id = {
+        let state = lock(&shared.state);
+        let confirmed = !state.identity_unconfirmed();
+        state.snapshot.session_id.clone().filter(|_| confirmed)
+    };
     let native_method = record.frame["type"].as_str().unwrap_or_default().to_owned();
     let portable = EventV1 {
         context: EventContext {

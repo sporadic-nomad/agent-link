@@ -134,6 +134,34 @@ format. Versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
     **A line that waits in the receiver when a message is sent is now handled before the
     message is written**, also for `claude::ClaudeSession::send`: a wrong session ID
     among them ends the session with the message unwritten.
+  - **A Claude `result` that names other user messages no longer ends a turn.** The
+    facade sent its message without a UUID and took the first result after the write. A
+    result of a turn that was already running when Claude read the message, or of one
+    that an interrupt stopped after putting the message back, ended the turn and admitted
+    another `send` while the prompt was still running. The facade now gives each message
+    a random UUID (version 4, from `getrandom`, which `session` now depends on), and a
+    result that names user messages (`user_message_uuids`, `user_message_uuid`) ends the
+    turn only if that UUID is among them; an empty list names none. **A result that names
+    no message is still taken by its place in the stream**, as before: older Claude
+    versions name none, and Claude Code 2.1.337 names none in the result of a turn that
+    no client message started, such as a background task's. That naming is read from the
+    schema in the 2.1.337 program, and tested only against the fake agent. `send` returns
+    `SessionError::Transport` if the OS gives no randomness. `claude::Event` has a
+    private field for the names, so it can no longer be built or matched without `..`
+    outside the crate.
+  - **Pi events name no session while an extension command can have switched it**, and
+    their text is never the root's `reply()`. An extension command can switch sessions
+    and write text before Pi answers its prompt as `handled`. The Pi adapter stamped
+    those events with the bound session's ID, and the facade gave their text as the
+    root's reply, before the identity check ended the session. Now
+    `portable.context.session_id` is `None` from a prompt's write until its response,
+    and after a `handled` response until a `get_state` that was sent after it reports the
+    bound session again; one that was already on its way settles nothing. `started`,
+    `queued` and refused prompts ran no command, so events after those responses are
+    named again, and a run's own events always are. The facade gives no `reply()` for an
+    unnamed Pi event. **Hosts of `pi::PiSession` must send `get_state` after a handled
+    prompt** to get named events again, and text of the same session that arrived in
+    that time has no `reply()`.
   - **Readiness can't report a failure after a turn was admitted.** The handshake made
     the session ready and settled the `ReadyTicket` in two steps, so a `send` and a
     `close` on other threads could come between them: the turn was admitted and every

@@ -435,6 +435,28 @@ fn profile_launch_uses_adapter_launches_and_refuses_before_spawn() {
     }
 }
 
+/// Each Claude message gets a new random version 4 UUID, in lowercase as Claude writes
+/// them. A resumed conversation already has its earlier messages' UUIDs, so a counter
+/// wouldn't do.
+#[test]
+fn claude_message_uuids_are_random_version_4() {
+    let uuids: Vec<String> = (0..64).map(|_| message_uuid().unwrap()).collect();
+    for uuid in &uuids {
+        let parts: Vec<&str> = uuid.split('-').collect();
+        let lengths: Vec<usize> = parts.iter().map(|part| part.len()).collect();
+        assert_eq!(lengths, [8, 4, 4, 4, 12], "{uuid}");
+        let hex = |b: u8| b.is_ascii_digit() || (b'a'..=b'f').contains(&b);
+        assert!(uuid.bytes().all(|b| b == b'-' || hex(b)), "{uuid}");
+        assert!(parts[2].starts_with('4'), "{uuid}");
+        assert!(
+            matches!(parts[3].as_bytes()[0], b'8' | b'9' | b'a' | b'b'),
+            "{uuid}"
+        );
+    }
+    let distinct: std::collections::HashSet<&String> = uuids.iter().collect();
+    assert_eq!(distinct.len(), uuids.len());
+}
+
 fn refused(spec: SessionSpec) -> SessionError {
     match Session::spawn(spec) {
         Ok(_) => panic!("spawned"),

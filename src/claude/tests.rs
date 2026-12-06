@@ -175,8 +175,8 @@ fn result_line(shared: &Shared, seq: u64) -> RpcEvent {
     }
 }
 
-/// Results name no message. One that already waits in the receiver when a message is
-/// admitted was sent before Claude could read that message, so the dispatcher routes it
+/// Not every result names a message. One that already waits in the receiver when a
+/// message is admitted was sent before Claude could read that message, so the dispatcher routes it
 /// before it hands the message to the writer, and records it as not the message's. A
 /// result that arrives once the message is written can be its answer.
 #[test]
@@ -995,4 +995,71 @@ fn default_limits_fit_a_32_bit_address_space() {
     ] {
         assert!(!limits_fit(limits, address));
     }
+}
+
+/// A result's event says which user messages it names, with or without the native
+/// envelope: the list's members and the single UUID beside them. An empty list names
+/// none; a result without either field, and any other record, says nothing.
+#[test]
+fn a_result_event_carries_the_messages_that_it_names() {
+    for retention in [NativeEvents::Retain, NativeEvents::Omit] {
+        let mut shared = shared(Limits::default(), None);
+        Arc::get_mut(&mut shared).unwrap().native_events = retention;
+        let cases = [
+            (
+                json!({"user_message_uuids": ["one", "two"]}),
+                Some(vec!["one", "two"]),
+            ),
+            (
+                json!({"user_message_uuid": "two", "user_message_uuids": ["one", "two"]}),
+                Some(vec!["one", "two"]),
+            ),
+            (
+                json!({"user_message_uuid": "last", "user_message_uuids": ["one", 2]}),
+                Some(vec!["one", "last"]),
+            ),
+            (json!({"user_message_uuid": "only"}), Some(vec!["only"])),
+            (json!({"user_message_uuids": []}), Some(vec![])),
+            (json!({}), None),
+            (
+                json!({"user_message_uuid": "", "user_message_uuids": null}),
+                None,
+            ),
+            (json!({"user_message_uuids": "one"}), None),
+        ];
+        for (seq, (fields, names)) in cases.into_iter().enumerate() {
+            let mut record = json!({"type": "result", "subtype": "success", "is_error": false});
+            record
+                .as_object_mut()
+                .unwrap()
+                .extend(fields.as_object().unwrap().clone());
+            route(&shared, seq as u64, &record.to_string()).unwrap();
+            let event = shared.events.recv_until(deadline()).unwrap();
+            let names = names.map(|names| names.into_iter().map(str::to_owned).collect::<Vec<_>>());
+            assert_eq!(event.result_messages, names, "{record}");
+        }
+        // Only a result names the messages that it answers.
+        let other = json!({"type": "assistant", "user_message_uuids": ["one"],
+            "message": {"id": "m", "content": []}});
+        route(&shared, 99, &other.to_string()).unwrap();
+        let event = shared.events.recv_until(deadline()).unwrap();
+        assert!(event.result_messages.is_none());
+    }
+}
+
+/// The names are kept beside the native envelope, so they count towards the event budget.
+#[test]
+fn a_results_names_are_charged_to_the_event_budget() {
+    let limits = Limits {
+        event_bytes: 256,
+        ..Limits::default()
+    };
+    let mut shared = shared(limits, None);
+    Arc::get_mut(&mut shared).unwrap().native_events = NativeEvents::Omit;
+    let names = vec!["n".repeat(100); 3];
+    let record = json!({"type": "result", "subtype": "success", "user_message_uuids": names});
+    assert_eq!(
+        route(&shared, 0, &record.to_string()),
+        Err(Failure::Overload)
+    );
 }

@@ -60,6 +60,12 @@
 //! A turn that the agent refuses before doing anything ends with [`TurnEnd::rejected`];
 //! a Pi refusal never does, because Pi's extensions can act before it. Nothing is resent.
 //!
+//! Claude's `result` ends the turn of the user messages that it names. The facade gives
+//! each message a random UUID, and takes a result that names user messages as its turn's
+//! end only if that UUID is among them. A result that names none, as older Claude versions
+//! write them all, ends the turn by its place in the stream alone: the first one that
+//! Claude can have sent after it read the message.
+//!
 //! The deadline of `send` means the same on every protocol: it bounds the agent's
 //! acknowledgement of the turn, never the turn, and missing it ends the connection. That's
 //! Codex's `turn/start` response, Pi's `prompt` response, and the write of Claude's
@@ -238,14 +244,17 @@ enum Turn {
     /// refusal only if the agent sent nothing of its own while the request was
     /// outstanding, which the adapter records as it reads the agent's records.
     Acp { request: String },
-    /// The next `result`. `sent` settles once the message is written: an interrupt
-    /// admitted before that would overtake it on the control lane. `before` is the last
-    /// `result` that the adapter read before it admitted the message, or that the
-    /// transport had read when its writer took the message: a result up to it was sent
-    /// before Claude could read the message and isn't the turn's end.
+    /// The next `result` that can be the message's. `sent` settles once the message is
+    /// written: an interrupt admitted before that would overtake it on the control lane.
+    /// `before` is the last `result` that the adapter read before it admitted the
+    /// message, or that the transport had read when its writer took the message: a result
+    /// up to it was sent before Claude could read the message and isn't the turn's end.
+    /// `uuid` is the message's own, which the facade made up for it: a result that names
+    /// user messages is the turn's end only if it names this one.
     Claude {
         sent: claude::Ticket,
         before: Arc<claude::ResultsBefore>,
+        uuid: String,
     },
     /// The `prompt` request; once its response says that a run started, that run's
     /// `agent_settled`. A handled prompt started no run, but an extension command can have
@@ -640,7 +649,8 @@ impl Session {
     ///   `agent_settled`.
     /// - Claude: the write of the message, which Claude doesn't answer, and for a resumed
     ///   session also Claude's report of its ID
-    ///   ([`with_resume`](SessionSpec::with_resume)).
+    ///   ([`with_resume`](SessionSpec::with_resume)). The message carries a random UUID of
+    ///   the facade's, by which Claude's `result` names it.
     /// - ACP: nothing, because its `session/prompt` response ends the turn. The spec's
     ///   [turn timeout](SessionSpec::with_turn_timeout) bounds that request instead.
     ///
@@ -652,7 +662,8 @@ impl Session {
     /// has succeeded, [`SessionError::Busy`] until the previous turn's end has been received
     /// (or while a resumed Codex thread is still active), [`SessionError::Closed`] after
     /// the session has ended, and [`SessionError::Transport`] for empty or oversized text,
-    /// an expired deadline (on every protocol) or a full queue.
+    /// an expired deadline (on every protocol), a full queue, or, for Claude, an OS that
+    /// gives no randomness for the message's UUID.
     pub fn send(&self, text: &str, deadline: Instant) -> Result<(), SessionError> {
         if text.is_empty() {
             return Err(invalid("session message must not be empty"));
@@ -680,10 +691,12 @@ impl Session {
                 }
             }
             Adapter::Claude(session) => {
+                // Claude names it in the result of the turn that consumes the message.
+                let uuid = message_uuid().map_err(SessionError::Transport)?;
                 let (sent, before) = session
-                    .send_after_results(text, None, deadline)
+                    .send_after_results(text, Some(&uuid), deadline)
                     .map_err(|e| self.claude_error(e))?;
-                Turn::Claude { sent, before }
+                Turn::Claude { sent, before, uuid }
             }
             Adapter::Pi(session) => Turn::Pi {
                 request: session.prompt(text, deadline)?.id().to_owned(),
@@ -1116,18 +1129,25 @@ impl SessionEvents {
             _ => None,
         };
         let mut turn_end = None;
-        if let (EventKind::TurnCompleted { status }, Some(Turn::Claude { before, .. })) =
+        if let (EventKind::TurnCompleted { status }, Some(Turn::Claude { before, uuid, .. })) =
             (&event.portable.kind, &state.turn)
         {
-            // Claude's results name no message. One that the adapter read before it
-            // admitted this turn's message, or that the transport had read before its
-            // writer took the message (such as a background task's, only read here now),
-            // can't be this turn's end. The adapter records that before it publishes the
-            // result.
-            if before
+            // A result that the adapter read before it admitted this turn's message, or
+            // that the transport had read before its writer took the message (such as a
+            // background task's, only read here now), can't be this turn's end. The
+            // adapter records that before it publishes the result.
+            let later = before
                 .last()
-                .is_none_or(|before| event.portable.context.seq > before)
-            {
+                .is_none_or(|before| event.portable.context.seq > before);
+            // Nor can a later one that names other user messages, or none of a list: the
+            // result of a turn that was running when Claude read the message, such as a
+            // background task's, or of one that an interrupt stopped before the message's
+            // own. A result without names is an older Claude's, or a turn's that no
+            // client message started: only its place in the stream is known.
+            let names = event.result_messages.as_ref();
+            let named =
+                names.is_none_or(|names| names.iter().any(|n| n.eq_ignore_ascii_case(uuid)));
+            if later && named {
                 let status = *status;
                 turn_end = Some(state.end_turn(status, false));
             }
@@ -1202,7 +1222,8 @@ impl SessionEvents {
                     }
                     // An extension command or input handler consumed it: no run started.
                     // The command can also have switched sessions, so the turn ends only
-                    // once `get_state` has shown the same identity.
+                    // once `get_state` has shown the same identity. Until then the
+                    // adapter's events name no session, and none is the root's reply.
                     (true, Some(PromptDisposition::Handled)) => {
                         *failure = response.command_failure;
                         match self.pi_identity_check() {
@@ -1280,10 +1301,12 @@ impl SessionEvents {
     /// The event's scope, and whether it's known. Another thread only if the event names
     /// a session and the root is known to differ. An event that names a session before a
     /// new Codex thread or ACP session is bound stays `Root`, but unknown: it can be
-    /// another thread's, so it gives no reply text.
+    /// another thread's, so it gives no reply text. Nor does a Pi event that names no
+    /// session: its adapter names the bound one unless an extension command can have
+    /// switched sessions, and such an event can be the other session's.
     fn scope(&self, state: &mut State, portable: &EventV1) -> (Scope, bool) {
         let Some(id) = &portable.context.session_id else {
-            return (Scope::Root, true);
+            return (Scope::Root, self.core.protocol != RpcProtocol::PiRpc);
         };
         // A bound root never changes: each adapter refuses a second session.
         if state.root.is_none() {
@@ -1371,6 +1394,23 @@ fn session_event(
         turn_end: facts.turn_end,
         reply: facts.reply,
     }
+}
+
+/// A random (version 4) UUID for one Claude user message, as Claude's own clients send:
+/// Claude names it in the result of the turn that consumes the message. From the OS, so
+/// that it's also new to a resumed conversation, whose earlier messages Claude knows.
+fn message_uuid() -> crate::Result<String> {
+    let mut bytes = [0u8; 16];
+    getrandom::fill(&mut bytes).map_err(|e| crate::Error::Io {
+        context: "OS randomness for a Claude message's UUID".into(),
+        source: std::io::Error::other(e.to_string()),
+    })?;
+    bytes[6] = bytes[6] & 0x0f | 0x40;
+    bytes[8] = bytes[8] & 0x3f | 0x80;
+    let hex = |range: std::ops::Range<usize>| -> String {
+        bytes[range].iter().map(|b| format!("{b:02x}")).collect()
+    };
+    Ok([hex(0..4), hex(4..6), hex(6..8), hex(8..10), hex(10..16)].join("-"))
 }
 
 fn invalid(message: &str) -> SessionError {
