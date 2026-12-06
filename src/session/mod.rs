@@ -1153,7 +1153,8 @@ impl SessionEvents {
             // result of a turn that was running when Claude read the message, such as a
             // background task's, or of one that an interrupt stopped before the message's
             // own. A result without names is an older Claude's, or a turn's that no
-            // client message started: only its place in the stream is known.
+            // client message started: only its place in the stream is known. So it is
+            // for one that lists more names than the adapter keeps.
             let names = event.result_messages.as_ref();
             let named =
                 names.is_none_or(|names| names.iter().any(|n| n.eq_ignore_ascii_case(uuid)));

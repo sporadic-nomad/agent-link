@@ -311,7 +311,8 @@ pub struct Event {
     /// them. `None` for a result without either field, as older Claude versions write
     /// every result and newer ones the result of a turn that no client message started,
     /// and for every other record. The session facade binds a result to its own send
-    /// with it.
+    /// with it. At most [`RESULT_NAMES`] names of at most [`RESULT_NAME_BYTES`] bytes
+    /// each, and the event is charged for all that they occupy.
     #[cfg_attr(not(feature = "session"), allow(dead_code))]
     pub(crate) result_messages: Option<Vec<String>>,
 }
@@ -1437,7 +1438,7 @@ fn route_line(shared: &Arc<Shared>, seq: u64, line: &str) -> Result<(), Failure>
             0
         })
         .saturating_add(if approval.is_some() { line.len() } else { 0 })
-        .saturating_add(result_messages.iter().flatten().map(String::len).sum());
+        .saturating_add(result_messages.as_deref().map_or(0, names_bytes));
     let native = (shared.native_events == NativeEvents::Retain).then_some(native);
     if !shared.events.push(
         Event {
@@ -1453,23 +1454,48 @@ fn route_line(shared: &Arc<Shared>, seq: u64, line: &str) -> Result<(), Failure>
     Ok(())
 }
 
-/// The user messages that a `result` names: every string in `user_message_uuids`, and
+/// How many user messages a `result`'s event names at most: as many as Claude lists
+/// (2.1.337's schema), and as its own clients read.
+const RESULT_NAMES: usize = 64;
+
+/// The longest name kept, as Claude's own clients read them. A UUID has 36 bytes.
+const RESULT_NAME_BYTES: usize = 128;
+
+/// The user messages that a `result` names: the strings in `user_message_uuids`, and
 /// `user_message_uuid` beside them. A list names only its members, also when it's empty,
 /// which Claude writes for an interrupted turn whose message it put back for a later
 /// turn. `None` without a list and without a nonempty `user_message_uuid`.
+///
+/// What is kept is bounded, whatever the record holds: an entry that is empty, longer
+/// than [`RESULT_NAME_BYTES`] or no string can't be a message's UUID and is left out, and
+/// nothing is copied before it is known to fit. **More than [`RESULT_NAMES`] names is
+/// `None` too:** a part of the list couldn't show that a message isn't in it, so such a
+/// result is taken as one that names none.
 fn result_messages(native: &Value) -> Option<Vec<String>> {
+    fn name(value: &Value) -> Option<&str> {
+        let name = value.as_str()?;
+        (!name.is_empty() && name.len() <= RESULT_NAME_BYTES).then_some(name)
+    }
     let list = native.get("user_message_uuids").and_then(Value::as_array);
-    let one = native.get("user_message_uuid").and_then(Value::as_str);
-    let one = one.filter(|uuid| !uuid.is_empty());
+    let one = native.get("user_message_uuid").and_then(name);
     if list.is_none() && one.is_none() {
         return None;
     }
-    let listed = list.into_iter().flatten().filter_map(Value::as_str);
-    let mut names: Vec<String> = listed.map(str::to_owned).collect();
-    if let Some(one) = one.filter(|one| !names.iter().any(|name| name == one)) {
-        names.push(one.to_owned());
+    let listed = || list.into_iter().flatten().filter_map(name);
+    let one = one.filter(|one| !listed().any(|name| name == *one));
+    let count = listed().take(RESULT_NAMES + 1).count() + usize::from(one.is_some());
+    if count > RESULT_NAMES {
+        return None;
     }
+    let mut names = Vec::with_capacity(count);
+    names.extend(listed().chain(one).map(str::to_owned));
     Some(names)
+}
+
+/// What a result's names occupy: each one's own record and its text.
+fn names_bytes(names: &[String]) -> usize {
+    let text: usize = names.iter().map(String::capacity).sum();
+    std::mem::size_of_val(names).saturating_add(text)
 }
 
 fn validate_json(value: &Value, max: usize) -> crate::Result<()> {

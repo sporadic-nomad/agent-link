@@ -148,7 +148,10 @@ format. Versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
     schema in the 2.1.337 program, and tested only against the fake agent. `send` returns
     `SessionError::Transport` if the OS gives no randomness. `claude::Event` has a
     private field for the names, so it can no longer be built or matched without `..`
-    outside the crate.
+    outside the crate. It keeps at most 64 names of at most 128 bytes each, as Claude's
+    own clients read them, never copies an entry that can't be a UUID, and charges
+    `claude::Limits::event_bytes` for each name's record as well as its text; a result
+    that lists more names is taken as one that names none.
   - **Pi events name no session while an extension command can have switched it**, and
     their text is never the root's `reply()`. An extension command can switch sessions
     and write text before Pi answers its prompt as `handled`. The Pi adapter stamped

@@ -1027,6 +1027,13 @@ fn a_result_event_carries_the_messages_that_it_names() {
                 None,
             ),
             (json!({"user_message_uuids": "one"}), None),
+            // What can't be a message's UUID is left out: nothing, and more than a name.
+            (
+                json!({"user_message_uuid": "n".repeat(RESULT_NAME_BYTES + 1),
+                    "user_message_uuids": ["", "n".repeat(RESULT_NAME_BYTES + 1), "one"]}),
+                Some(vec!["one"]),
+            ),
+            (json!({"user_message_uuids": [""]}), Some(vec![])),
         ];
         for (seq, (fields, names)) in cases.into_iter().enumerate() {
             let mut record = json!({"type": "result", "subtype": "success", "is_error": false});
@@ -1048,19 +1055,81 @@ fn a_result_event_carries_the_messages_that_it_names() {
     }
 }
 
-/// The names are kept beside the native envelope, so they count towards the event budget.
+/// As many different names as `count`, one byte each where they fit.
+fn result_naming(count: usize) -> Value {
+    let names: Vec<String> = (0..count).map(|i| format!("{i:x}")).collect();
+    json!({"type": "result", "subtype": "success", "user_message_uuids": names})
+}
+
+/// The names are kept beside the native envelope, with or without it. The event is
+/// charged for all that they occupy: each name's own record as well as its text, so that
+/// many short names can't hold more memory than the event budget allows.
 #[test]
-fn a_results_names_are_charged_to_the_event_budget() {
+fn a_results_names_are_charged_for_all_that_they_occupy() {
+    let record = result_naming(RESULT_NAMES).to_string();
+    let texts: usize = (0..RESULT_NAMES).map(|i| format!("{i:x}").len()).sum();
+    let records = RESULT_NAMES * std::mem::size_of::<String>();
+    assert!(records > 8 * texts, "the records outweigh the text");
+    for (event_bytes, fits) in [(records + texts - 1, false), (records + texts + 64, true)] {
+        let limits = Limits {
+            event_bytes,
+            ..Limits::default()
+        };
+        let mut shared = shared(limits, None);
+        Arc::get_mut(&mut shared).unwrap().native_events = NativeEvents::Omit;
+        let routed = route(&shared, 0, &record);
+        assert_eq!(routed.is_ok(), fits, "{event_bytes}");
+        if !fits {
+            assert_eq!(routed, Err(Failure::Overload));
+        }
+    }
+}
+
+/// What a result's event keeps is bounded, whatever the record lists: entries that can't
+/// be a UUID are never copied, and a list with more names than Claude writes is taken as
+/// naming none, because a part of it couldn't show that a message isn't in it.
+#[test]
+fn a_results_names_are_bounded_whatever_it_lists() {
+    let mut shared = shared(Limits::default(), None);
+    Arc::get_mut(&mut shared).unwrap().native_events = NativeEvents::Omit;
+    let kept = |seq: u64, record: &Value| {
+        route(&shared, seq, &record.to_string()).unwrap();
+        shared
+            .events
+            .recv_until(deadline())
+            .unwrap()
+            .result_messages
+    };
+    assert_eq!(
+        kept(0, &result_naming(RESULT_NAMES)).unwrap().len(),
+        RESULT_NAMES
+    );
+    assert_eq!(kept(1, &result_naming(RESULT_NAMES + 1)), None);
+    // The single UUID counts too, unless the list has it.
+    let mut record = result_naming(RESULT_NAMES);
+    record["user_message_uuid"] = json!("0");
+    assert_eq!(kept(2, &record).unwrap().len(), RESULT_NAMES);
+    record["user_message_uuid"] = json!("another");
+    assert_eq!(kept(3, &record), None);
+    // A hundred thousand empty names, and as many that are too long, hold nothing.
+    let empty = vec![String::new(); 100_000];
+    let record = json!({"type": "result", "subtype": "success", "user_message_uuids": empty});
+    let names = kept(4, &record).unwrap();
+    assert_eq!((names.len(), names.capacity()), (0, 0));
+    let long = vec!["n".repeat(RESULT_NAME_BYTES + 1); 1000];
+    let record = json!({"type": "result", "subtype": "success", "user_message_uuids": long});
+    assert_eq!(kept(5, &record), Some(Vec::new()));
+    // Every unread event together stays within what was charged for it.
     let limits = Limits {
-        event_bytes: 256,
+        event_bytes: 4096,
         ..Limits::default()
     };
-    let mut shared = shared(limits, None);
-    Arc::get_mut(&mut shared).unwrap().native_events = NativeEvents::Omit;
-    let names = vec!["n".repeat(100); 3];
-    let record = json!({"type": "result", "subtype": "success", "user_message_uuids": names});
+    let mut tight = self::shared(limits, None);
+    Arc::get_mut(&mut tight).unwrap().native_events = NativeEvents::Omit;
+    let record = json!({"type": "result", "subtype": "success",
+        "user_message_uuids": vec!["n".repeat(RESULT_NAME_BYTES); RESULT_NAMES]});
     assert_eq!(
-        route(&shared, 0, &record.to_string()),
+        route(&tight, 0, &record.to_string()),
         Err(Failure::Overload)
     );
 }

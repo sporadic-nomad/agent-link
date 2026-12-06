@@ -252,7 +252,10 @@ receives that event**, so `send` stays `Busy` until then.
   ends the turn only if the message's UUID is among them. A result that names others, or
   has an empty list, is another turn's and ends nothing: for example a turn that was
   already running when Claude read the message, or one that an interrupt stopped after it
-  put the message back for a later turn.
+  put the message back for a later turn. The Claude adapter keeps at most 64 names of at
+  most 128 bytes for that, as Claude's own clients read them, and charges them to
+  `claude::Limits::event_bytes` in full. A result that lists more names than that is
+  taken as one that names none.
 - **A Claude `result` that names no message ends the turn by its place in the stream.**
   Older Claude versions name none, and Claude Code 2.1.337 names none in the result of a
   turn that no client message started, such as a background task's. The facade takes the
