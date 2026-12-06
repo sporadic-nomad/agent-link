@@ -235,7 +235,7 @@ receives that event**, so `send` stays `Busy` until then.
 | Codex | The root `turn/completed` for the turn that the `turn/start` response named. If that response is a native error, or the turn had already ended when it arrived, the `turn/start` response itself (`native_method` `"turn/start"`, kind `Other`) | Codex's turn status: `completed`, `interrupted` and `failed` map to `Completed`, `Interrupted` and `Failed`, anything else to `Unknown`. A response that ends a turn whose status the adapter didn't record gives `Unknown` | `true` for an error response to `turn/start` |
 | ACP | The `session/prompt` response | `end_turn` is `Completed`, `cancelled` is `Interrupted`, any other stop reason is `Unknown`. An error response is `Failed` | `true` for an error response that arrives before any update or request from the agent in that turn. An error after one is a failed turn, not a refusal |
 | Claude | The next `result` after the send | `success` with `is_error: false` is `Completed`; `error_during_execution`, `error_max_turns`, `error_max_budget_usd` and `error_max_structured_output_retries` are `Failed`; anything else is `Unknown` | Never: Claude's refusals arrive as an error result |
-| Pi | The `agent_settled` that ends the run that the `prompt` started (its response's disposition `started`). A prompt that started no run ends at its response (`native_method` `"response"`, kind `Other`) | `aborted: true` is `Interrupted`; otherwise Pi's own rule, the run's last assistant stop reason: `stop` and `length` are `Completed`, `error` is `Failed`, `aborted` is `Interrupted`, anything else `Unknown`. A prompt without a run: `Completed` for disposition `handled` (an extension consumed it), or `Failed` if Pi reported that the extension command's handler failed (`Unknown` if that report can also be for a prompt that was sent beside the turn's through the native adapter), at the response to a `get_state` that the facade then sends, because an extension command can switch sessions: another identity ends the session with `SessionFailure::Protocol` instead of the turn; `Unknown` for `queued` or a disposition the adapter doesn't know | `true` for a `success: false` response, with status `Failed` |
+| Pi | The `agent_settled` that ends the run that the `prompt` started (its response's disposition `started`). A prompt that started no run ends at its response (`native_method` `"response"`, kind `Other`) | `aborted: true` is `Interrupted`; otherwise Pi's own rule, the run's last assistant stop reason: `stop`, `length` and `toolUse` (a run that ends on a terminating tool call) are `Completed`, `error` is `Failed`, `aborted` is `Interrupted`, anything else `Unknown`. A prompt without a run: `Completed` for disposition `handled` (an extension consumed it), or `Failed` if Pi reported that the extension command's handler failed (`Unknown` if that report can also be for a prompt that was sent beside the turn's through the native adapter), at the response to a `get_state` that the facade then sends, because an extension command can switch sessions: another identity ends the session with `SessionFailure::Protocol` instead of the turn; `Unknown` for `queued` or a disposition the adapter doesn't know; `Failed` for a `success: false` response | Never: a `success: false` response means that no run started, not that nothing happened |
 
 **Use `turn_end`, not `EventKind::TurnCompleted`:**
 
@@ -246,7 +246,10 @@ receives that event**, so `send` stays `Busy` until then.
 - A Codex subagent's `turn/completed` has [`Scope::Other`](#scope) and never ends the root
   turn, even when it reuses the root turn's ID.
 - Claude's results carry no turn identity, so the facade takes the next `result` after a
-  send as that turn's end.
+  send as that turn's end. **A `result` that Claude sent before the `send` never ends
+  it**, even if you read it only afterwards, such as the result of a background task that
+  arrived while the session was idle. The Claude adapter notes the last result that it had
+  read when it admitted the message, and the facade takes only a later one.
 - **Pi's `agent_end` isn't the end.** Pi can retry or continue in the same run after it
   (`willRetry`), and a later `agent_start` in that run isn't a new turn. Only
   `agent_settled` ends the run.
@@ -254,7 +257,19 @@ receives that event**, so `send` stays `Busy` until then.
   a run that this turn didn't start, so the facade doesn't wait for a run that may never
   come, and doesn't report it as `Completed`. A run that an extension starts after
   `handled` arrives outside any turn; Pi refuses a `send` while it runs, which ends that
-  turn as `rejected`, and `interrupt` never aborts that run.
+  turn as `Failed`, and `interrupt` never aborts that run.
+- **A Pi refusal is never `rejected`.** Pi 1.8.0 runs extensions' input handlers before it
+  checks the model, its credentials and the active run. A handler can ask a question or
+  act, and Pi can refuse the prompt afterwards with `success: false`. No run started, but
+  something may have happened, so the turn ends as `Failed` with `rejected: false`: don't
+  send it again as if nothing had happened.
+- **A Pi run can end on a tool call.** When every result of a run's last tool batch says
+  `terminate`, such as a final structured-output tool's, Pi skips the follow-up response,
+  and the last assistant stop reason is `toolUse`. That turn is `Completed`.
+- **An ACP agent's own request never ends a turn.** The two directions number their
+  requests separately, so an agent's request can carry the method and ID of the
+  outstanding `session/prompt`. The adapter marks responses, and the facade ends the turn
+  only at one.
 - **A handled Pi prompt can be a failed extension command.** Pi 1.8.0 answers a prompt
   whose command handler threw as `handled`, after an `extension_error` record for
   `command`. The turn then ends as `Failed`, not `Completed`. `Completed` means only that
@@ -327,9 +342,10 @@ another abort, each answered once the run has settled.
   anyway. **Pi's abort names no run**, so the facade never sends one while the active run
   isn't this turn's, such as a run that an extension started: that prompt is refused, and
   an abort would stop the extension's run instead. The facade sends the abort with the Pi
-  adapter's `abort_run`, which checks the run together with the admission and again before
-  it writes the abort. If the turn's run has ended by then, nothing is written.
-  **Once the abort is written, Pi stops whichever run is active when it reads it.** If
+  adapter's `abort_run`, which checks the run together with the admission and until the
+  transport's writer takes the abort, also while it waits behind another write. If the
+  turn's run has ended by then, nothing is written.
+  **Once the abort is being written, Pi stops whichever run is active when it reads it.** If
   the turn's run settles and an extension starts another in that time, that run is
   aborted, and nothing sent to Pi can prevent it. An ACP or Claude turn needs its prompt
   to be written to the agent first, because
@@ -828,8 +844,11 @@ rest of its limits.
 - `Scope::Other` separates only Codex's other threads. OpenCode's subagent output and
   Claude's subagent messages (`parent_tool_use_id`) are `Root`, so their text is part of
   `reply()`.
-- Claude's turns end at the next `result`, which carries no turn identity. Claude never
-  reports `Interrupted` (check `interrupt_requested`) and never sets `rejected`.
+- Claude's turns end at the next `result`, which carries no turn identity. A result that
+  Claude sent before the `send` is never taken, but one that it sends afterwards for
+  something else, such as a background task that ends just then, still ends the turn.
+  Claude never reports `Interrupted` (check `interrupt_requested`) and never sets
+  `rejected`.
 - A resumed Claude session can send its first message before its ID is confirmed.
 - A Pi prompt that Pi queues or reports without a known disposition ends its turn at the
   response, as `Unknown`; its run, if one follows, arrives outside any turn. So does a run

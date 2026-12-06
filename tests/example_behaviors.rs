@@ -374,9 +374,10 @@ fn session_example_denies_approval_requests_visibly() {
 fn session_example_reports_unsuccessful_and_unfinished_turns() {
     for (profile, _) in SESSION_PROFILES {
         let error = session_example(profile, "reject").unwrap_err();
-        // Codex, ACP and Pi refuse the turn; Claude ends it with an error result.
+        // Codex and ACP refuse the turn; Claude ends it with an error result, and a Pi
+        // refusal never shows that nothing happened.
         let expected = match profile {
-            "claude" => "status: Failed, rejected: false",
+            "claude" | "pi" => "status: Failed, rejected: false",
             _ => "status: Failed, rejected: true",
         };
         assert!(error.contains(expected), "{profile}: {error}");

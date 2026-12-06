@@ -1317,6 +1317,7 @@ fn publish(
             portable,
             native: (shared.native_events == NativeEvents::Retain).then(|| Arc::new(frame.clone())),
             permission,
+            response: frame.get("method").is_none(),
         },
         bytes,
     ) {

@@ -142,6 +142,7 @@ refuses arguments that contain control characters, including line breaks.
 - `child.send_line_tracked(line, deadline: Instant) -> Result<RpcWriteReceipt>`:
   - Enforces an absolute deadline covering queueing, writing, and flushing.
   - Inspect via `receipt.status()`, `receipt.wait()`, or `receipt.wait_until(deadline)`. Dropping a receipt does **not** cancel the write.
+  - `receipt.cancel_queued()` withdraws the line if the writer hasn't claimed it yet. `true` means that no byte of it was or will be written: the receipt finishes with `NotWritten(RpcWriteFailure::Cancelled)`, and its queue capacity is free again. `false` means that nothing changed: the writer has claimed the line, the receipt has finished, or the transport is gone.
   - `RpcWriteOutcome`:
     - `Written`: entire line + `\n` written and flushed before deadline.
     - `NotWritten(reason)`: writer never started this line (safe to know nothing was sent).
@@ -463,10 +464,10 @@ answers affirmatively. Use the adapter directly for what the facade doesn't cove
 | Outcome | Meaning |
 | --- | --- |
 | `Response(record)` | `success: true`, with the whole record. For a prompt this means accepted, not finished: see `Outcome::disposition()` |
-| `CommandError(record)` | `success: false`: Pi refused the command, for example a prompt while a run is active. Pi's error text stays in the record, never in errors or `Debug` |
+| `CommandError(record)` | `success: false`: Pi refused the command, for example a prompt while a run is active. Pi's error text stays in the record, never in errors or `Debug`. **A refused prompt started no run, but something may have happened:** Pi 1.8.0 runs extensions' input handlers before it checks the model, its credentials and the active run |
 | `Written` | A dialog reply was flushed. Pi sends nothing back |
 | `NotSent(failure)` | No byte was written |
-| `RunEnded` | An `abort_run` whose run had ended before the abort was written. Nothing was sent, and the session goes on |
+| `RunEnded` | An `abort_run` whose run had ended before the writer took the abort. Nothing was sent, and the session goes on |
 | `OutcomeUnknown { failure, write }` | No response arrived, and Pi may have acted on the command. Never resend it automatically |
 
 ### Turns
@@ -502,8 +503,10 @@ failed command can be any of theirs. Send one prompt at a time to avoid that.
 **`agent_end` is never the turn end:** retries, overflow recovery, compaction and queued
 messages can follow it. `agent_settled` with `aborted: true` is `Interrupted`. Otherwise the
 status follows the last assistant message's `stopReason` in the run, as Pi's own outcome
-does: `stop` or `length` is `Completed`, `error` is `Failed`, `aborted` is `Interrupted`, and
-anything else, or none, is `Unknown`. A provider failure after acceptance therefore ends
+does: `stop`, `length` or `toolUse` is `Completed`, `error` is `Failed`, `aborted` is
+`Interrupted`, and anything else, or none, is `Unknown`. A run ends on `toolUse` when every
+result of its last tool batch says `terminate`, as a final structured-output tool's does:
+Pi then skips the follow-up response. A provider failure after acceptance therefore ends
 the turn as `Failed`, while the prompt's ticket stays `Response`.
 
 Pi's records name no message, so a text item is the adapter's own
@@ -518,14 +521,16 @@ is active, including one that an extension started.
 
 If only your own prompt's run may be stopped, use `abort_run(prompt_id, deadline)` with
 the prompt's `Ticket::id`. It's admitted only while `Snapshot::run_prompt` names that
-prompt (`PiError::InvalidState` otherwise), and the adapter checks the run again when the
-abort's turn to be written comes. If the run has ended by then, it writes nothing, and the
-ticket settles as `Outcome::RunEnded`. Checking `run_prompt` yourself and then calling
+prompt (`PiError::InvalidState` otherwise), and the adapter checks the run again after
+each of Pi's records until the transport's writer takes the abort. If the run has ended by
+then, it writes nothing, and the ticket settles as `Outcome::RunEnded`. That includes an
+abort that already waits in the transport's queue behind another write that the pipe holds
+up: the adapter withdraws it there. Checking `run_prompt` yourself and then calling
 `abort` doesn't give you that: the run can end, and an extension's can start, between the
 two calls or while the abort waits for the pipe.
 
-**One race is left, and nothing sent to Pi can close it.** Once the abort is written, Pi
-stops whichever run is active when it reads it. If your run settles and another one starts
+**One race is left, and nothing sent to Pi can close it.** Once the writer has taken the
+abort, Pi stops whichever run is active when it reads it. If your run settles and another one starts
 in that time, the other run is aborted. The adapter only learns of both from the records
 that Pi sends afterwards.
 

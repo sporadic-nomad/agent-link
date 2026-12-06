@@ -107,6 +107,28 @@ format. Versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
     handshake with `WriteFailed`, or a handled Pi prompt with `Protocol`, now and then:
     the facade's own follow-up requests wait for a slot within their deadline. A handled
     Pi prompt's identity check that finds the budget full waits on a short-lived thread.
+  - **A Pi refusal is never `TurnEnd::rejected`.** A `success: false` response to
+    `prompt` ended the turn as `rejected`, which says that nothing happened. Pi 1.8.0 runs
+    extensions' input handlers before it checks the model, its credentials and the active
+    run, so a handler can have asked a question or acted before the refusal. The turn now
+    ends as `Failed` with `rejected: false`. Hosts that retried on `rejected` no longer
+    repeat that work.
+  - **A Claude `result` that arrived before a `send` no longer ends that send's turn.**
+    Results name no message, and the facade took the next one that the host read. A
+    result that was queued while the session was idle, such as a background task's, and
+    read only after `send`, ended the new turn at once and admitted another `send` while
+    the prompt was still running. The Claude adapter now notes the last result that it had
+    read when it admitted the message, and the facade takes only a later one.
+  - **An ACP agent's own request no longer ends a turn or a history replay.** The facade
+    matched the `session/prompt` and `session/load` responses by method and request ID
+    only, and an agent's request can carry both: the two directions number their requests
+    separately. Such a request ended the turn as `Failed` while the adapter still waited
+    for the real response. `AcpEvent` now marks responses for the facade, with or
+    without native envelopes.
+  - **A Pi run that ends on a terminating tool call is `Completed`**, not `Unknown`. When
+    every result of a run's last tool batch says `terminate`, as a final
+    structured-output tool's does, Pi skips the follow-up response, so the last assistant
+    stop reason is `toolUse`. The adapter's `TurnCompleted` status changes the same way.
   - `cargo doc --features session` without `tokio` builds again with warnings denied.
 - `pi::Snapshot::run_prompt` names the prompt request that started the active run, and
   `pi::Response::command_failure` (`pi::CommandFailure`) says whether Pi reported a
@@ -117,10 +139,19 @@ format. Versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 - `pi::PiSession::abort_run(prompt_id, deadline)` aborts only the run that a prompt
   started. It's refused with `PiError::InvalidState` unless that run is active, and an
   abort whose run ended before its write is never written: its ticket settles with the
-  new `pi::Outcome::RunEnded`. `abort` still stops whichever run is active.
+  new `pi::Outcome::RunEnded`. That holds until the transport's writer takes the abort: one
+  that already waits in the transport's queue behind another write is withdrawn there,
+  instead of being written into a later run. `abort` still stops whichever run is active.
 - `pi::PiSession::close` returns with every ticket settled even when it races another
   close or the session's own failure. The second caller returned at once, before the
-  first had settled them.
+  first had settled them. A request that a close settled as `NotSent` is never written
+  afterwards: the dispatcher could still take it between the close's classification and
+  its removal, so a host that sent it again had Pi receive it twice.
+- `rpc::RpcWriteReceipt::cancel_queued` withdraws a tracked line that the writer hasn't
+  claimed yet, under the lock that the writer claims lines under. `true` means that no
+  byte of it was or will be written: the receipt finishes with `NotWritten` and the new
+  `RpcWriteFailure::Cancelled`, and its queue capacity is free again. It changes nothing
+  for a line that the writer has claimed, a finished receipt or a transport that is gone.
 - `session` now drives Pi too, and implies `pi`. The built-in `pi` profile declares the new
   `RpcProtocol::PiRpc`, and `session::profile_launch` starts `pi::launch_with_options` for
   a profile with the ID `pi`. The handshake is `get_state`; `with_resume` adds
@@ -129,8 +160,8 @@ format. Versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   prompt started (`Interrupted` when `aborted`, else Pi's own stop-reason rule), never at
   an `agent_end` that Pi follows with a retry; a prompt that starts no run ends at its
   response, `Completed` for `handled` and `Unknown` for `queued` or an unknown
-  disposition, and a `success: false` response is `rejected`. `interrupt` sends `abort`
-  only once the run has started (`NoActiveTurn` before); because Pi answers an abort only
+  disposition, and a `success: false` response is `Failed`, never `rejected`. `interrupt`
+  sends `abort` only once the run has started (`NoActiveTurn` before); because Pi answers an abort only
   after the run settles, `interrupt`'s deadline is only checked there, and the turn
   timeout bounds the abort instead. Pi's extension dialogs arrive in the new
   `SessionEvent::dialog` as a `session::SessionDialog` (`DialogKind`, `NativeDialog`):

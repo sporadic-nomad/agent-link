@@ -2,9 +2,11 @@
 //!
 //! Lock order: input state -> receipt state. Neither lock guards pipe I/O or event
 //! publication. Receipts use condition variables, never host-owned wake callbacks.
+//! Nothing here calls out of the transport, so a caller may read or cancel a receipt
+//! while it holds a lock of its own.
 
 use std::collections::VecDeque;
-use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak};
 use std::time::Instant;
 
 use super::receipt::ReceiptState;
@@ -65,6 +67,19 @@ pub(super) enum WriteCompletion {
 #[derive(Clone)]
 pub(super) struct Input(Arc<Shared>);
 
+/// A receipt's way back to the queue that admitted its line, without keeping it alive.
+#[derive(Debug)]
+pub(super) struct QueuedInput(Weak<Shared>);
+
+impl QueuedInput {
+    /// [`Input::cancel`], or `false` once the transport is gone.
+    pub(super) fn cancel(&self, receipt: &Arc<ReceiptState>) -> bool {
+        self.0
+            .upgrade()
+            .is_some_and(|shared| Input(shared).cancel(receipt))
+    }
+}
+
 impl Input {
     pub(super) fn new(limits: RpcLimits) -> Self {
         Self(Arc::new(Shared {
@@ -94,7 +109,10 @@ impl Input {
         // Allocate a receipt only after admission succeeds; no rejection history.
         let receipt = ReceiptState::new();
         self.enqueue(&mut state, text, Some(deadline), Some(Arc::clone(&receipt)));
-        Ok(RpcWriteReceipt { state: receipt })
+        Ok(RpcWriteReceipt {
+            state: receipt,
+            input: Some(QueuedInput(Arc::downgrade(&self.0))),
+        })
     }
 
     fn line_size(&self, text: &str) -> Result<usize> {
@@ -205,6 +223,31 @@ impl Input {
 
     pub(super) fn stop(&self, reason: RpcWriteFailure) {
         self.stop_locked(&mut lock(&self.0.state), reason);
+    }
+
+    /// Withdraws the queued line of `receipt`, under the lock that the writer claims
+    /// lines under: `true` means that it was still queued and is now gone, unwritten.
+    /// `false` for a line that the writer has claimed or that has already left the queue.
+    fn cancel(&self, receipt: &Arc<ReceiptState>) -> bool {
+        let mut state = lock(&self.0.state);
+        let queued = state.queue.iter().position(|line| {
+            let own = line.meta.receipt.as_ref();
+            own.is_some_and(|own| Arc::ptr_eq(own, receipt))
+        });
+        let Some(line) = queued.and_then(|index| state.queue.remove(index)) else {
+            return false;
+        };
+        state.bytes -= line.meta.size;
+        line.meta
+            .status(RpcWriteStatus::Finished(RpcWriteOutcome::NotWritten(
+                RpcWriteFailure::Cancelled,
+            )));
+        // Removing a deadline cannot bring the next timeout forward. The monitor only
+        // needs a wakeup if this was the last line of a half-closed queue.
+        if !state.accepting && state.queue.is_empty() && state.active.is_none() {
+            self.0.deadlines_changed.notify_one();
+        }
+        true
     }
 
     fn expire_queued(&self, state: &mut State, now: Instant) {
@@ -347,6 +390,42 @@ impl Input {
                     .unwrap_or_else(|e| e.into_inner()),
             };
         }
+    }
+}
+
+/// A write queue without a writer thread, for adapter tests that decide when the writer
+/// claims a line.
+#[cfg(all(test, feature = "pi"))]
+pub(crate) struct QueueForTest(Input);
+
+#[cfg(all(test, feature = "pi"))]
+impl QueueForTest {
+    pub(crate) fn new(max_lines: usize) -> Self {
+        Self(Input::new(RpcLimits {
+            max_pending_stdin_lines: max_lines,
+            ..RpcLimits::default()
+        }))
+    }
+
+    pub(crate) fn send(&self, line: &str, deadline: Instant) -> Result<RpcWriteReceipt> {
+        self.0.send_tracked(line, deadline, || Ok(()))
+    }
+
+    /// Lines that the writer hasn't claimed.
+    pub(crate) fn queued(&self) -> usize {
+        lock(&self.0.0.state).queue.len()
+    }
+
+    /// The writer's claim of the next line, which the pipe then holds up.
+    pub(crate) fn claim(&self) -> Option<String> {
+        (self.queued() > 0).then(|| self.0.next()).flatten()
+    }
+
+    /// The writer's claim of the next line, written and flushed.
+    pub(crate) fn write(&self) -> Option<String> {
+        let line = self.claim()?;
+        self.0.finish(line.clone(), Ok(()), Instant::now());
+        Some(line)
     }
 }
 
@@ -729,6 +808,101 @@ mod tests {
             );
             assert_eq!(active.wait(), RpcWriteOutcome::PossiblyWritten(reason));
         }
+    }
+
+    #[test]
+    fn cancelling_takes_only_a_line_that_the_writer_has_not_claimed() {
+        let input = Input::new(RpcLimits {
+            max_pending_stdin_lines: 3,
+            ..RpcLimits::default()
+        });
+        let active = tracked(&input, "active");
+        let text = input.next().unwrap();
+        let first = tracked(&input, "first");
+        let second = tracked(&input, "second");
+        // The writer has claimed it: emission may have begun, so nothing changes.
+        assert!(!active.cancel_queued());
+        assert_eq!(active.status(), RpcWriteStatus::Writing);
+        assert!(matches!(input.send("full"), Err(Error::QueueFull)));
+        assert!(first.cancel_queued());
+        assert_eq!(
+            first.wait(),
+            RpcWriteOutcome::NotWritten(RpcWriteFailure::Cancelled)
+        );
+        assert!(!first.cancel_queued(), "only once");
+        // Its item and bytes are free again, and the order of the others is kept.
+        let third = tracked(&input, "third");
+        assert_eq!(lock(&input.0.state).bytes, "active second third".len() + 1);
+        assert_eq!(
+            input.finish(text, Ok(()), Instant::now()),
+            WriteCompletion::Written
+        );
+        input.half_close().unwrap();
+        for expected in ["second", "third"] {
+            let text = input.next().unwrap();
+            assert_eq!(text, expected);
+            input.finish(text, Ok(()), Instant::now());
+        }
+        assert!(input.next().is_none());
+        for receipt in [&active, &second, &third] {
+            assert_eq!(receipt.wait(), RpcWriteOutcome::Written);
+            assert!(!receipt.cancel_queued(), "a finished write stays finished");
+        }
+        assert_eq!(lock(&input.0.state).bytes, 0);
+    }
+
+    #[test]
+    fn cancelling_after_a_stop_or_without_the_transport_changes_nothing() {
+        let input = Input::new(RpcLimits::default());
+        let queued = tracked(&input, "queued");
+        input.stop(RpcWriteFailure::Closed);
+        assert!(!queued.cancel_queued());
+        assert_eq!(
+            queued.wait(),
+            RpcWriteOutcome::NotWritten(RpcWriteFailure::Closed)
+        );
+        let input = Input::new(RpcLimits::default());
+        let orphan = tracked(&input, "orphan");
+        drop(input);
+        assert!(!orphan.cancel_queued());
+        assert_eq!(orphan.status(), RpcWriteStatus::Queued);
+    }
+
+    #[test]
+    fn cancelling_the_last_line_of_a_half_closed_queue_wakes_the_deadline_monitor() {
+        use crossbeam_channel::bounded;
+
+        let input = Input::new(RpcLimits::default());
+        let expiring = input
+            .send_tracked(
+                "expires",
+                Instant::now() + Duration::from_millis(100),
+                || Ok(()),
+            )
+            .unwrap();
+        let last = tracked(&input, "last");
+        input.half_close().unwrap();
+        let worker_input = input.clone();
+        let (done_tx, done) = bounded(1);
+        let monitor = std::thread::spawn(move || done_tx.send(worker_input.monitor()).unwrap());
+        let limit = Instant::now() + Duration::from_secs(5);
+        let expired = expiring.wait_until(limit);
+        // Expiry settles the receipt under this lock. Acquiring it proves that the
+        // monitor reached its next wait, which is for the distant deadline of `last`.
+        drop(lock(&input.0.state));
+        let cancelled = last.cancel_queued();
+        let finished = done.recv_deadline(limit);
+        // Always release the worker, even if the notification was lost.
+        input.stop(RpcWriteFailure::Closed);
+        monitor.join().unwrap();
+        assert_eq!(
+            expired,
+            Some(RpcWriteOutcome::NotWritten(
+                RpcWriteFailure::DeadlineExceeded
+            ))
+        );
+        assert!(cancelled);
+        assert!(!finished.unwrap());
     }
 
     #[test]

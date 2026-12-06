@@ -35,15 +35,20 @@ pub struct TurnEnd {
     /// `Unknown` for a result subtype that the adapter doesn't know. See
     /// [`interrupt_requested`](Self::interrupt_requested). A Pi prompt that started no run
     /// is `Completed` when an extension handled it, `Failed` when Pi reported that the
-    /// extension command's handler failed (Pi answers that prompt as handled too), and
-    /// `Unknown` for any other disposition. `Completed` there means only that Pi reported
-    /// no failure of the command.
+    /// extension command's handler failed (Pi answers that prompt as handled too) or when
+    /// Pi refused the prompt (`success: false`), and `Unknown` for any other disposition.
+    /// `Completed` there means only that Pi reported no failure of the command.
     pub status: CompletionStatus,
     /// The agent refused the turn with a native error, so it never started: Codex's error
-    /// response to `turn/start`, Pi's `success: false` response to `prompt`, or ACP's error
-    /// response to `session/prompt` when the agent sent nothing of its own (no update and
-    /// no request) between the prompt and that error. Claude has no such answer; its
-    /// refusals arrive as an error result.
+    /// response to `turn/start`, or ACP's error response to `session/prompt` when the
+    /// agent sent nothing of its own (no update and no request) between the prompt and
+    /// that error. Claude has no such answer; its refusals arrive as an error result.
+    ///
+    /// **Never set for Pi.** A `success: false` response to `prompt` means that no run
+    /// started, not that nothing happened: Pi 1.8.0 runs extensions' input handlers before
+    /// it checks the model, its credentials and the active run, so a handler can have
+    /// asked a question or acted before Pi refused the prompt. That turn ends as `Failed`
+    /// with this `false`.
     ///
     /// **An ACP error after the agent's own messages is a failed turn, not a refusal**
     /// (`Failed`, with this `false`): ACP's request stays open for the whole turn, so the

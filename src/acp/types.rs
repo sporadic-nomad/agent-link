@@ -325,6 +325,13 @@ pub struct AcpEvent {
     pub native: Option<Arc<Value>>,
     /// Only permission requests carry a reply capability.
     pub permission: Option<Permission>,
+    /// A response to one of this client's requests, as opposed to the agent's own
+    /// notification or request. The two directions number their requests separately, so
+    /// an agent's request can carry the method and ID of one that this client has
+    /// outstanding. For the session facade, which correlates responses without the
+    /// native envelope.
+    #[cfg_attr(not(feature = "session"), allow(dead_code))]
+    pub(crate) response: bool,
 }
 
 /// Single consumer; dropping it does not cancel admitted work.

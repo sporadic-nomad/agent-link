@@ -355,6 +355,16 @@ fn acp_turn(input: &mut Input, request: &Value, text: &str) {
             acp_update("partial");
             return refuse(request);
         }
+        // The agent's own request with the prompt's method and ID: the two directions
+        // number their requests separately. The client answers it with an error.
+        "mirror" => {
+            emit(
+                &json!({"jsonrpc": "2.0", "id": request["id"], "method": "session/prompt",
+                "params": {}}),
+            );
+            input.until(|v| v["id"] == request["id"] && v.get("error").is_some());
+            acp_update("hi");
+        }
         // An update after the turn's end, which belongs to no prompt.
         "trail" => {
             acp_update("hi");
@@ -533,6 +543,16 @@ impl Claude {
         match text {
             "hello" | "quick" => self.message(&[Block::Text(&["h", "i"])]),
             "reject" => return claude_result("error_during_execution"),
+            // A second result after the turn's own, as for a background task that ends
+            // while the session is idle. It answers no message.
+            "late" => {
+                self.text("first");
+                claude_result("success");
+                return emit(
+                    &json!({"type": "result", "subtype": "success", "is_error": false,
+                    "session_id": CLAUDE_ID, "uuid": "late"}),
+                );
+            }
             "approve" | "narrow" => {
                 // Without an input object, there's nothing to allow.
                 let tool_input = if text == "approve" {
@@ -841,6 +861,17 @@ impl Pi {
                     );
                 }
                 self.message(&[PiBlock::Text(&["Wor", "ld"])], "stop");
+            }
+            // A final tool whose result says `terminate`: Pi skips the follow-up
+            // response, so the run's last assistant message stops for the tool call.
+            "terminate" => {
+                self.message(&[PiBlock::Text(&["Done"]), PiBlock::Tool], "toolUse");
+                for kind in ["tool_execution_start", "tool_execution_end"] {
+                    emit(
+                        &json!({"type": kind, "toolCallId": "call", "toolName": "bash",
+                        "args": {"command": "true"}}),
+                    );
+                }
             }
             "blocks" => self.message(
                 &[PiBlock::Text(&["Hel", "lo"]), PiBlock::Text(&["Wor", "ld"])],

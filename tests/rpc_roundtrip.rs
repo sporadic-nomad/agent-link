@@ -315,6 +315,48 @@ mod unix {
     }
 
     #[test]
+    fn a_queued_line_is_withdrawn_behind_a_blocked_write_and_a_claimed_one_is_not() {
+        use agent_link::rpc::{RpcWriteFailure, RpcWriteOutcome, RpcWriteStatus};
+        let dir = temp();
+        let mut spec = sh_spec(
+            dir.path(),
+            "cancel-queued",
+            "sh",
+            &["-c", "echo ready; exec sleep 60"],
+        );
+        spec.limits.max_pending_stdin_lines = 2;
+        let (child, events) = RpcChild::spawn(spec).unwrap();
+        next_event(&events, "ready");
+        // The writer claims the 1 MiB line and blocks on the unread stdin pipe.
+        let active = child
+            .send_line_tracked(&"x".repeat(1024 * 1024 - 1), deadline())
+            .unwrap();
+        wait_for("the writer's claim", || {
+            active.status() == RpcWriteStatus::Writing
+        });
+        let queued = child.send_line_tracked("queued", deadline()).unwrap();
+        assert!(matches!(child.send_line("full"), Err(Error::QueueFull)));
+        assert!(!active.cancel_queued(), "emission may have begun");
+        assert_eq!(active.status(), RpcWriteStatus::Writing);
+        assert!(queued.cancel_queued());
+        assert_eq!(
+            queued.wait_until(deadline()),
+            Some(RpcWriteOutcome::NotWritten(RpcWriteFailure::Cancelled))
+        );
+        assert!(!queued.cancel_queued());
+        // Its slot is free again, and the stream is still valid.
+        let later = child.send_line_tracked("later", deadline()).unwrap();
+        assert_eq!(later.status(), RpcWriteStatus::Queued);
+        child.kill();
+        assert!(!later.cancel_queued(), "teardown already settled it");
+        assert_eq!(
+            later.wait_until(deadline()),
+            Some(RpcWriteOutcome::NotWritten(RpcWriteFailure::Closed))
+        );
+        assert_disconnects_without_exit(&events);
+    }
+
+    #[test]
     fn eof_and_teardown_settle_receipts_without_waiting_for_blocked_stdin() {
         use agent_link::rpc::{RpcWriteFailure, RpcWriteOutcome, RpcWriteStatus};
         for close_stdout in [false, true] {

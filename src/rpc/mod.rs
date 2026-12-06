@@ -77,6 +77,8 @@ use std::time::Instant;
 
 use crossbeam_channel::{Receiver, bounded};
 
+#[cfg(all(test, feature = "pi"))]
+pub(crate) use self::input::QueueForTest;
 pub use self::receipt::{RpcWriteFailure, RpcWriteOutcome, RpcWriteReceipt, RpcWriteStatus};
 
 use self::child::{ChildGuard, ChildState};
@@ -650,7 +652,8 @@ impl RpcChild {
     /// Receipts distinguish flush completion from provider acceptance. The transport
     /// retains only admitted receipts within the stdin item budget, including active
     /// writes; host-retained finished receipts are the host's responsibility. This
-    /// call never waits for child I/O. Dropping a receipt does not cancel its write.
+    /// call never waits for child I/O. Dropping a receipt does not cancel its write;
+    /// [`RpcWriteReceipt::cancel_queued`] withdraws a line that the writer hasn't claimed.
     pub fn send_line_tracked(&self, line: &str, deadline: Instant) -> Result<RpcWriteReceipt> {
         if self.publisher.stopped() {
             return Err(Error::Closed);

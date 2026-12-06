@@ -57,8 +57,8 @@
 //! [`SessionError::NotReady`], and until the turn's end is received it returns
 //! [`SessionError::Busy`]. Each admitted send ends in exactly one event with
 //! [`SessionEvent::turn_end`], or the event stream closes with [`Session::failure`] set.
-//! A turn that the agent refuses before doing anything ends with [`TurnEnd::rejected`].
-//! Nothing is resent.
+//! A turn that the agent refuses before doing anything ends with [`TurnEnd::rejected`];
+//! a Pi refusal never does, because Pi's extensions can act before it. Nothing is resent.
 //!
 //! The deadline of `send` means the same on every protocol: it bounds the agent's
 //! acknowledgement of the turn, never the turn, and missing it ends the connection. That's
@@ -239,8 +239,13 @@ enum Turn {
     /// outstanding, which the adapter records as it reads the agent's records.
     Acp { request: String },
     /// The next `result`. `sent` settles once the message is written: an interrupt
-    /// admitted before that would overtake it on the control lane.
-    Claude { sent: claude::Ticket },
+    /// admitted before that would overtake it on the control lane. `after` is the
+    /// transport sequence of the last `result` that the adapter had read when it admitted
+    /// the message: a result up to it was queued before the turn and isn't its end.
+    Claude {
+        sent: claude::Ticket,
+        after: Option<u64>,
+    },
     /// The `prompt` request; once its response says that a run started, that run's
     /// `agent_settled`. A handled prompt started no run, but an extension command can have
     /// switched sessions: `recheck` is then the `get_state` request whose response ends
@@ -652,10 +657,10 @@ impl Session {
                 }
             }
             Adapter::Claude(session) => {
-                let sent = session
-                    .send(text, None, deadline)
+                let (sent, after) = session
+                    .send_after_results(text, None, deadline)
                     .map_err(|e| self.claude_error(e))?;
-                Turn::Claude { sent }
+                Turn::Claude { sent, after }
             }
             Adapter::Pi(session) => Turn::Pi {
                 request: session.prompt(text, deadline)?.id().to_owned(),
@@ -733,7 +738,7 @@ impl Session {
                 // Control requests are written ahead of messages: before the message is
                 // on the wire, the interrupt would arrive first and stop nothing.
                 let written = match &state.turn {
-                    Some(Turn::Claude { sent }) => {
+                    Some(Turn::Claude { sent, .. }) => {
                         matches!(sent.outcome().as_deref(), Some(claude::Outcome::Written))
                     }
                     _ => false,
@@ -1026,7 +1031,10 @@ impl SessionEvents {
         let (scope, known) = self.scope(&mut state, &event.portable);
         let method = event.portable.native_method.as_str();
         let replayed = state.acp_load.is_some() && method == "session/update";
-        if method == "session/load"
+        // Only a response: the agent numbers its own requests separately, so one of them
+        // can carry the method and ID of a request that this client has outstanding.
+        if event.response
+            && method == "session/load"
             && state
                 .acp_load
                 .as_ref()
@@ -1036,7 +1044,8 @@ impl SessionEvents {
         }
         let mut end = None;
         if let (Some(Turn::Acp { request }), Adapter::Acp(client)) = (&state.turn, &*self.adapter) {
-            if method == "session/prompt" && is_request(&event.portable, request) {
+            if event.response && method == "session/prompt" && is_request(&event.portable, request)
+            {
                 end = Some(match &event.portable.kind {
                     EventKind::TurnCompleted { status } => (*status, false),
                     // Only a native error response has no stop reason. The request stays
@@ -1083,11 +1092,16 @@ impl SessionEvents {
             _ => None,
         };
         let mut turn_end = None;
-        if let (EventKind::TurnCompleted { status }, Some(Turn::Claude { .. })) =
+        if let (EventKind::TurnCompleted { status }, Some(Turn::Claude { after, .. })) =
             (&event.portable.kind, &state.turn)
         {
-            let status = *status;
-            turn_end = Some(state.end_turn(status, false));
+            // Claude's results name no message. One that the adapter had read before it
+            // admitted this turn's message (while idle, such as a background task's, and
+            // only read here now) can't be this turn's end.
+            if after.is_none_or(|after| event.portable.context.seq > after) {
+                let status = *status;
+                turn_end = Some(state.end_turn(status, false));
+            }
         }
         drop(state);
         let approval = event.approval.map(NativeApproval::Claude);
@@ -1148,7 +1162,11 @@ impl SessionEvents {
                 Some(response),
             ) if response.id == *request => {
                 end = match (response.success, response.disposition) {
-                    (false, _) => Some(REJECTED),
+                    // Refused, and no run started. Never `rejected`, which says that
+                    // nothing happened: Pi runs extensions' input handlers before it
+                    // checks the model, its credentials and the active run, so a handler
+                    // can have asked a question or acted before the refusal.
+                    (false, _) => Some((CompletionStatus::Failed, false)),
                     (true, Some(PromptDisposition::Started)) => {
                         *started = true;
                         None

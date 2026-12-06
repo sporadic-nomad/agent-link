@@ -368,6 +368,9 @@ struct State {
     // Deadline of the only message accepted before the resumed ID is checked, until the ID
     // matches. Set where that message is queued, under the same lock.
     unchecked_until: Option<Instant>,
+    // Transport sequence of the last `result` read. A message admitted after it can't be
+    // what that result answers, even while the result's event is still unread.
+    last_result_seq: Option<u64>,
     pending: VecDeque<Pending>,
     approvals: HashMap<String, Permission>,
     tasks: HashMap<String, ()>,
@@ -431,6 +434,18 @@ impl Shared {
         deadline: Instant,
         control: bool,
     ) -> crate::Result<Ticket> {
+        self.admit(action, payload, deadline, control)
+            .map(|(ticket, _)| ticket)
+    }
+    /// Admits a frame. Also returns the transport sequence of the last `result` read
+    /// before this admission, taken under the same lock.
+    fn admit(
+        &self,
+        action: Action,
+        payload: Value,
+        deadline: Instant,
+        control: bool,
+    ) -> crate::Result<(Ticket, Option<u64>)> {
         if deadline <= Instant::now() {
             return Err(Error::InvalidInput("expired Claude deadline".into()));
         }
@@ -521,7 +536,7 @@ impl Shared {
             approval_id: None,
             dispatched: false,
         });
-        Ok(Ticket(ticket))
+        Ok((Ticket(ticket), state.last_result_seq))
     }
 }
 /// Owned persistent connection. Drop settles tickets immediately; dispatcher then
@@ -684,6 +699,19 @@ impl ClaudeSession {
     /// After a resume, [`ResumeCheck`] decides what is accepted before Claude reports its
     /// ID, and whether the first message's deadline also covers that ID.
     pub fn send(&self, text: &str, uuid: Option<&str>, deadline: Instant) -> crate::Result<Ticket> {
+        self.send_after_results(text, uuid, deadline)
+            .map(|(ticket, _)| ticket)
+    }
+    /// [`send`](Self::send), with the transport sequence of the last `result` that was read
+    /// before this admission, under the same lock. That result's event can still be
+    /// unread, and it isn't this message's: results name no message, so the session
+    /// facade takes only a later one as the end of this message's turn.
+    pub(crate) fn send_after_results(
+        &self,
+        text: &str,
+        uuid: Option<&str>,
+        deadline: Instant,
+    ) -> crate::Result<(Ticket, Option<u64>)> {
         if text.len().saturating_add(uuid.map_or(0, str::len)) >= self.shared.limits.frame_bytes {
             return Err(Error::InvalidInput("Claude message exceeds limit".into()));
         }
@@ -691,7 +719,7 @@ impl ClaudeSession {
         if let Some(uuid) = uuid {
             message["uuid"] = json!(uuid);
         }
-        self.shared.enqueue(Action::Write, message, deadline, false)
+        self.shared.admit(Action::Write, message, deadline, false)
     }
     /// Reserved control admission. A successful response is not turn completion.
     /// After a resume, it's refused until Claude reports the expected ID.
@@ -1098,6 +1126,7 @@ fn route(shared: &Arc<Shared>, seq: u64, line: &str) -> Result<(), Failure> {
         match kind {
             "result" => {
                 state.snapshot.last_result = Some(Arc::new(native.clone()));
+                state.last_result_seq = Some(seq);
                 projection = EventKind::TurnCompleted {
                     status: match native.get("subtype").and_then(Value::as_str) {
                         Some("success")

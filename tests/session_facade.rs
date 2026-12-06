@@ -672,8 +672,9 @@ fn a_refused_turn_still_ends_and_admits_the_next_send() {
         let peer = start(protocol, "session");
         ready(&peer);
         let (_, end) = peer.send_turn("reject");
-        // Claude has no refusal; its error result ends the turn.
-        let rejected = protocol != RpcProtocol::ClaudeStreamJson;
+        // Claude has no refusal; its error result ends the turn. Pi's refusal doesn't
+        // show that nothing happened: its extensions' input handlers run before it.
+        let rejected = matches!(protocol, RpcProtocol::CodexAppServer | RpcProtocol::Acp);
         assert_eq!(
             end,
             self::end(CompletionStatus::Failed, rejected),
@@ -1425,9 +1426,10 @@ fn a_pi_interrupt_never_aborts_a_run_that_its_turn_did_not_start() {
         Err(SessionError::NoActiveTurn)
     ));
     let (text, end) = peer.send_turn_end();
+    // Pi refuses the prompt, after its extensions' input handlers: never `rejected`.
     assert_eq!(
         (text.as_str(), end),
-        ("", self::end(CompletionStatus::Failed, true))
+        ("", self::end(CompletionStatus::Failed, false))
     );
     assert!(pi.snapshot().running, "the extension's run goes on");
     assert!(!peer.inputs().contains(&"abort".into()));
@@ -1471,6 +1473,65 @@ fn an_acp_update_from_before_the_send_never_hides_a_refusal() {
         peer.send_turn("reject"),
         (String::new(), end(CompletionStatus::Failed, true))
     );
+    assert_eq!(peer.send_turn("hello"), ("hi".into(), completed()));
+}
+
+/// The two directions of ACP number their requests separately, so an agent's own request
+/// can carry the method and ID of the outstanding `session/prompt`. The adapter refuses
+/// it and publishes it; only the response ends the turn.
+#[test]
+fn an_acp_request_with_the_prompts_method_and_id_never_ends_the_turn() {
+    let peer = start(RpcProtocol::Acp, "session");
+    ready(&peer);
+    peer.session.send("mirror", deadline()).unwrap();
+    let mut prompts = Vec::new();
+    let (rendered, end) = peer.turn_end(|event| {
+        if event.portable.native_method == "session/prompt" {
+            prompts.push(event.turn_end.is_some());
+        }
+    });
+    assert_eq!(rendered.appended, "hi");
+    assert_eq!((end.status, end.rejected), completed());
+    assert_eq!(prompts, [false, true], "the request, then the response");
+    assert_eq!(peer.session.failure(), None);
+    assert_eq!(peer.send_turn("hello"), ("hi".into(), completed()));
+}
+
+/// Claude's results name no message. One that arrived while the session was idle, and is
+/// read only after the next send, isn't that turn's end: the turn ends at its own result,
+/// and `send` stays `Busy` until then.
+#[test]
+fn a_claude_result_from_before_the_send_never_ends_the_turn() {
+    let peer = start(RpcProtocol::ClaudeStreamJson, "session");
+    ready(&peer);
+    assert_eq!(peer.send_turn("late"), ("first".into(), completed()));
+    let NativeSession::Claude(claude) = peer.session.native() else {
+        unreachable!()
+    };
+    // The adapter has read the idle result. Its event is still unread.
+    common::wait_until("the idle result", || {
+        let result = claude.snapshot().last_result;
+        result.is_some_and(|result| result["uuid"] == "late")
+    });
+    peer.session.send("hello", deadline()).unwrap();
+    let idle = peer.next();
+    assert_eq!(idle.portable.native_method, "result");
+    assert!(idle.turn_end.is_none(), "the idle result ends nothing");
+    assert!(matches!(
+        peer.session.send("hello", deadline()),
+        Err(SessionError::Busy)
+    ));
+    assert_eq!(peer.send_turn_end(), ("hi".into(), completed()));
+    assert_eq!(peer.send_turn("hello"), ("hi".into(), completed()));
+}
+
+/// A Pi run can end on a tool call: a final tool whose result says `terminate` makes Pi
+/// skip the follow-up response. That turn completed.
+#[test]
+fn a_pi_run_that_ends_on_a_terminating_tool_call_is_completed() {
+    let peer = start(RpcProtocol::PiRpc, "session");
+    ready(&peer);
+    assert_eq!(peer.send_turn("terminate"), ("Done".into(), completed()));
     assert_eq!(peer.send_turn("hello"), ("hi".into(), completed()));
 }
 

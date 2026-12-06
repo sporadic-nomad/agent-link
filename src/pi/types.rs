@@ -167,8 +167,11 @@ pub enum Outcome {
     /// For a prompt, this means accepted, queued or handled, not finished: see
     /// [`Outcome::disposition`].
     Response(Arc<Value>),
-    /// Pi answered with `success: false`, before acting on the command. The whole record,
-    /// including Pi's `error` text.
+    /// Pi answered with `success: false`: it refused the command. The whole record,
+    /// including Pi's `error` text. No run started for a refused prompt, but extensions'
+    /// input handlers can have run before the refusal
+    /// ([`PiSession::prompt`](super::PiSession::prompt)), so don't send it again as if
+    /// nothing had happened.
     CommandError(Arc<Value>),
     /// A dialog reply was written and flushed. Pi sends nothing back, so this doesn't show
     /// that the dialog was still waiting for it.

@@ -183,7 +183,10 @@ fn settlement_status_follows_aborted_and_the_last_stop_reason() {
             CompletionStatus::Interrupted,
         ),
         (json!("deferred"), json!(false), CompletionStatus::Unknown),
-        (json!("toolUse"), json!(false), CompletionStatus::Unknown),
+        // A final tool whose result says `terminate` ends the run on its tool call.
+        (json!("toolUse"), json!(false), CompletionStatus::Completed),
+        (json!("toolUse"), json!(true), CompletionStatus::Interrupted),
+        (json!("pending"), json!(false), CompletionStatus::Unknown),
         (Value::Null, json!(false), CompletionStatus::Unknown),
         (json!("stop"), Value::Null, CompletionStatus::Unknown),
         (json!("stop"), json!("yes"), CompletionStatus::Unknown),
@@ -1093,6 +1096,96 @@ fn an_abort_for_a_run_is_never_written_after_that_run() {
     shared.stop(Failure::Closed);
     assert!(matches!(
         &*unwritten.outcome().unwrap(),
+        Outcome::NotSent(Failure::Closed)
+    ));
+}
+
+/// An abort can already wait in the transport's queue, behind a write that the pipe holds
+/// up, when its run ends. It's withdrawn there, because the writer could otherwise write it
+/// into a later run. Only an abort that the writer has claimed is past recall.
+#[test]
+fn an_abort_queued_in_the_transport_is_withdrawn_when_its_run_ends() {
+    use crate::rpc::QueueForTest;
+
+    let start = json!({"type": "agent_start"});
+    let settled = json!({"type": "agent_settled", "aborted": false});
+    for claimed in [false, true] {
+        let shared = shared();
+        // As the adapter sets the transport up: one slot per lane.
+        let queue = QueueForTest::new(2);
+        let mut send = |line: &str, deadline: Instant| queue.send(line, deadline);
+        let prompt = command(&shared, Command::Prompt).unwrap();
+        dispatch(&shared, &mut false, &mut send);
+        assert!(queue.write().is_some_and(|line| line.contains("prompt")));
+        feed(&shared, 0, &answer("prompt_started", prompt.id())).unwrap();
+        feed(&shared, 1, &start).unwrap();
+        // The pipe holds up an ordinary write, so the abort waits behind it.
+        let blocked = command(&shared, Command::GetState).unwrap();
+        dispatch(&shared, &mut false, &mut send);
+        assert!(queue.claim().is_some_and(|line| line.contains("get_state")));
+        let abort = shared
+            .request(Command::Abort, None, Some(prompt.id()), deadline())
+            .unwrap();
+        dispatch(&shared, &mut false, &mut send);
+        assert_eq!(queue.queued(), 1, "the abort is in the transport's queue");
+        if claimed {
+            assert!(queue.claim().is_some_and(|line| line.contains("abort")));
+        }
+        // The run ends, and an extension's run starts, before the pipe moves again.
+        feed(&shared, 2, &settled).unwrap();
+        dispatch(&shared, &mut false, &mut send);
+        feed(&shared, 3, &start).unwrap();
+        dispatch(&shared, &mut false, &mut send);
+        assert_eq!(queue.queued(), 0);
+        assert_eq!(queue.claim(), None, "nothing is left to write");
+        let state = lock(&shared.state);
+        let controls = state.pending.iter().filter(|p| p.control).count();
+        assert_eq!(state.snapshot.failure, None);
+        assert!(!state.input_closed, "a withdrawn write isn't a failed one");
+        if claimed {
+            // Past recall: Pi answers it once it has read it.
+            assert!(abort.outcome().is_none());
+            assert_eq!(controls, 1);
+        } else {
+            assert!(matches!(&*abort.outcome().unwrap(), Outcome::RunEnded));
+            assert_eq!(controls, 0);
+        }
+        drop(state);
+        maintenance(&shared, &mut false).unwrap();
+        assert!(!lock(&shared.state).input_closed);
+        assert!(blocked.outcome().is_none());
+        // The control lane is free again for the next abort.
+        if !claimed {
+            command(&shared, Command::Abort).unwrap();
+            dispatch(&shared, &mut false, &mut send);
+            assert_eq!(queue.queued(), 1);
+            assert_eq!(lock(&shared.state).snapshot.failure, None);
+        }
+    }
+}
+
+/// A close settles an unwritten request as never sent before it removes it. A dispatcher
+/// that had already seen the session open must not write that request afterwards: a host
+/// that sends it again on `NotSent` would have Pi receive it twice.
+#[test]
+fn a_request_that_close_settled_as_not_sent_is_never_written() {
+    let shared = shared();
+    let prompt = command(&shared, Command::Prompt).unwrap();
+    let (entered, release) = prompt.completion.pause_next_finish();
+    let closer = {
+        let shared = Arc::clone(&shared);
+        std::thread::spawn(move || shared.stop(Failure::Closed))
+    };
+    entered
+        .recv_timeout(Duration::from_secs(5))
+        .expect("the close is settling its tickets");
+    // The close has classified the prompt and released the lock; the prompt is still
+    // registered. This is the dispatcher's pass after its own check of the failure.
+    assert_eq!(dispatch_once(&shared), Vec::<String>::new());
+    drop(release);
+    closer.join().unwrap();
+    assert!(matches!(
+        &*prompt.outcome().unwrap(),
         Outcome::NotSent(Failure::Closed)
     ));
 }

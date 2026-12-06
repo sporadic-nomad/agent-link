@@ -367,8 +367,11 @@ impl PiSession {
     /// The ticket settles with Pi's response: [`Outcome::Response`] when Pi accepted it
     /// ([`Outcome::disposition`] tells whether a run started), or
     /// [`Outcome::CommandError`] when it refused it, for example because a run is
-    /// already active. Pi reports failures after acceptance in the run's events, which end
-    /// with `agent_settled`. The deadline covers the write and the response, not the run.
+    /// already active. **A refusal doesn't show that nothing happened:** Pi 1.8.0 runs
+    /// extensions' input handlers before it checks the model, its credentials and the
+    /// active run, so a handler can have asked a question or acted before the refusal.
+    /// Pi reports failures after acceptance in the run's events, which end with
+    /// `agent_settled`. The deadline covers the write and the response, not the run.
     ///
     /// # Errors
     ///
@@ -398,14 +401,16 @@ impl PiSession {
     /// [`abort`](Self::abort) for one run only: the run that the prompt request `prompt`
     /// ([`Ticket::id`]) started, as [`Snapshot::run_prompt`] names it.
     ///
-    /// The run is checked together with the admission, and again when the abort's turn to
-    /// be written comes: if the run has ended by then, nothing is sent, and the ticket
-    /// settles with [`Outcome::RunEnded`]. So an abort that waited for the pipe never
-    /// stops a later run, such as one that an extension started meanwhile.
+    /// The run is checked together with the admission, and after each of Pi's records
+    /// until the transport's writer takes the abort: if the run has ended by then, nothing
+    /// is sent, and the ticket settles with [`Outcome::RunEnded`]. That covers an abort
+    /// that already waits in the transport's queue behind another write, which is
+    /// withdrawn from it. So an abort that waited for the pipe never stops a later run,
+    /// such as one that an extension started meanwhile.
     ///
-    /// **Pi's abort still names no run.** Once the abort is on its way, Pi stops whichever
-    /// run is active when it reads it. If this run settles and another starts in that
-    /// time, which the adapter can't see until Pi's records arrive, the other run is
+    /// **Pi's abort still names no run.** Once the writer has taken the abort, Pi stops
+    /// whichever run is active when it reads it. If this run settles and another starts in
+    /// that time, which the adapter can't see until Pi's records arrive, the other run is
     /// aborted. Nothing sent to Pi can prevent that.
     ///
     /// The deadline is as for [`abort`](Self::abort).
@@ -853,6 +858,11 @@ fn dispatch(
     for control in [true, false] {
         let outgoing = {
             let mut state = lock(&shared.state);
+            // Under the lock that `stop` classifies the requests under: one that it has
+            // settled as never sent must never be written afterwards.
+            if state.snapshot.failure.is_some() {
+                return;
+            }
             let busy = state.pending.iter().any(|p| {
                 p.control == control
                     && p.dispatched
@@ -919,22 +929,41 @@ fn dispatch(
 }
 
 /// Settles the unwritten aborts whose run has ended since their admission
-/// ([`PiSession::abort_run`]), without writing them.
+/// ([`PiSession::abort_run`]), without writing them: those that this adapter still holds,
+/// and those that wait in the transport's queue behind another write, which are
+/// withdrawn from it. Only an abort that the writer has already claimed stays.
 ///
-/// A run starts and ends only as this thread reads Pi's records, between two dispatches.
-/// So an abort that is written after this check is for the run that was active at the last
-/// record read. What Pi does before it reads the abort isn't known here.
+/// A run starts and ends only as this thread reads Pi's records, and this runs after each
+/// of them. So an abort that the writer claims was for the run that was active at the last
+/// record read before the claim. What Pi does before it reads the abort isn't known here.
 fn discard_ended_aborts(shared: &Shared) {
     let ended: Vec<_> = {
         let mut state = lock(&shared.state);
+        if state.snapshot.failure.is_some() {
+            return;
+        }
         let active = state.run.running.then_some(state.run.count);
-        let ended = |p: &&mut Pending| match p.action {
-            Action::AbortRun(run) => !p.dispatched && Some(run) != active,
-            _ => false,
-        };
         let mut completions = Vec::new();
-        for p in state.pending.iter_mut().filter(ended) {
+        for p in &mut state.pending {
+            let Action::AbortRun(run) = p.action else {
+                continue;
+            };
+            if Some(run) == active || p.responded {
+                continue;
+            }
+            // The transport removes a queued line under the lock that its writer claims
+            // lines under, so a withdrawn abort is never written. That lock guards no
+            // pipe I/O and no callback, and nothing that holds it takes this one.
+            let withdrawn = p
+                .receipt
+                .as_ref()
+                .is_some_and(RpcWriteReceipt::cancel_queued);
+            if p.dispatched && !withdrawn {
+                continue;
+            }
             // Committed first, so that a racing close settles the ticket the same way.
+            p.dispatched = false;
+            p.receipt = None;
             p.responded = true;
             p.request_outcome = Some(Outcome::RunEnded);
             p.line = None;
@@ -1267,9 +1296,11 @@ fn project(state: &mut State, frame: &Value) -> Projected {
             let status = match frame["aborted"].as_bool() {
                 Some(true) => CompletionStatus::Interrupted,
                 // Pi's own outcome rule (`_dispatchTurnEndBoundary`): its last assistant
-                // message's stop reason, with unknown ones left unknown.
+                // message's stop reason, with unknown ones left unknown. A run also ends
+                // on a tool call, without another assistant message, when every result of
+                // that tool batch says `terminate` (a final structured-output tool).
                 Some(false) => match run.stop_reason.as_deref() {
-                    Some("stop" | "length") => CompletionStatus::Completed,
+                    Some("stop" | "length" | "toolUse") => CompletionStatus::Completed,
                     Some("error") => CompletionStatus::Failed,
                     Some("aborted") => CompletionStatus::Interrupted,
                     _ => CompletionStatus::Unknown,
