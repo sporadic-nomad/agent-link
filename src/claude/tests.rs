@@ -193,7 +193,7 @@ fn a_result_that_waited_in_the_receiver_is_routed_before_the_message_is_written(
     .unwrap();
     let user = json!({"type":"user"});
     let (ticket, before) = shared
-        .admit(Action::Write, user, deadline(), false)
+        .admit(Action::Write, user, deadline(), false, Bind::None)
         .unwrap();
     assert_eq!(before.last(), Some(1), "read before the admission");
     // Two more wait in the receiver, behind another record.
@@ -294,7 +294,7 @@ fn a_result_read_while_the_message_waits_for_the_writer_is_not_its_answer() {
     lock(&shared.state).snapshot.initialized = true;
     let user = json!({"type":"user"});
     let (_ticket, before) = shared
-        .admit(Action::Write, user, deadline(), false)
+        .admit(Action::Write, user, deadline(), false, Bind::None)
         .unwrap();
     let reply = interrupt(&shared).unwrap();
     let result = json!({"type":"result","subtype":"success"}).to_string();
@@ -333,7 +333,7 @@ fn a_result_that_the_reader_had_before_the_writers_claim_is_not_the_messages_ans
     lock(&shared.state).snapshot.initialized = true;
     let user = json!({"type":"user"});
     let (ticket, before) = shared
-        .admit(Action::Write, user, deadline(), false)
+        .admit(Action::Write, user, deadline(), false, Bind::None)
         .unwrap();
     let (tx, rx) = crossbeam_channel::bounded(8);
     let queue = QueueForTest::new(2);
@@ -379,7 +379,7 @@ fn a_written_message_stays_registered_until_the_lines_read_before_it_are_routed(
     lock(&shared.state).snapshot.initialized = true;
     let user = json!({"type":"user"});
     let (ticket, before) = shared
-        .admit(Action::Write, user, deadline(), false)
+        .admit(Action::Write, user, deadline(), false, Bind::None)
         .unwrap();
     // Written after the reader has read two lines, and settled as the dispatcher does.
     let queue = QueueForTest::new(2);
@@ -572,6 +572,61 @@ fn cancellation_revokes_queued_reply_and_deadlines_settle_independently() {
         }
     ));
 }
+/// The transport's receipt says whether a write was on time: `Written` is flushed before
+/// its deadline. A message that the writer flushed just before its deadline, while the
+/// dispatcher's next pass comes only after it, is written and the session goes on. One
+/// that the transport still holds at its deadline ends the session.
+#[test]
+fn a_write_is_on_time_if_its_receipt_says_so_however_late_it_is_seen() {
+    let shared = shared(Limits::default(), None);
+    lock(&shared.state).snapshot.initialized = true;
+    let ticket = message(&shared).unwrap();
+    let (tx, rx) = crossbeam_channel::bounded(1);
+    let (written, event, failure) = std::thread::scope(|scope| {
+        scope.spawn(|| {
+            run_loop(Arc::clone(&shared), rx, |_, _| {
+                // Flushed in time; the deadline passes before the dispatcher looks again.
+                lock(&shared.state).pending[0].deadline = Instant::now();
+                Ok(RpcWriteReceipt::finished_for_test(RpcWriteOutcome::Written))
+            })
+        });
+        let written = ticket.wait_until(deadline());
+        // Routed only if the pass that settled the ticket didn't end the session.
+        let _ = tx.send(RpcEvent::Line {
+            id: shared.generation,
+            seq: 0,
+            line: json!({"type":"system","subtype":"status"}).to_string(),
+        });
+        let event = shared.events.recv_until(deadline());
+        let failure = lock(&shared.state).snapshot.failure;
+        // Ends the loop, so that this test can't hang.
+        shared.stop(Failure::Closed);
+        (written, event, failure)
+    });
+    assert!(matches!(written.as_deref(), Some(Outcome::Written)));
+    assert!(event.is_some(), "the session went on");
+    assert_eq!(failure, None);
+
+    use crate::rpc::QueueForTest;
+    let shared = self::shared(Limits::default(), None);
+    lock(&shared.state).snapshot.initialized = true;
+    let ticket = message(&shared).unwrap();
+    let queue = QueueForTest::new(1);
+    let (_tx, rx) = crossbeam_channel::bounded(1);
+    run_loop(Arc::clone(&shared), rx, |line, deadline| {
+        // The writer hasn't come to it when the deadline passes.
+        lock(&shared.state).pending[0].deadline = Instant::now();
+        queue.send(line, deadline)
+    });
+    assert!(matches!(
+        &*ticket.outcome().unwrap(),
+        Outcome::Failed {
+            failure: Failure::Deadline,
+            may_have_been_written: true
+        }
+    ));
+}
+
 #[test]
 fn launch_permissions_are_explicit_and_unknown_envelopes_survive() {
     use crate::agent::Permissions;
@@ -1033,138 +1088,208 @@ fn default_limits_fit_a_32_bit_address_space() {
     }
 }
 
-/// A result's event says which user messages it names, with or without the native
-/// envelope: the list's members and the single UUID beside them. An empty list names
-/// none; a result without either field, and any other record, says nothing.
+/// A result record whose fields are `names` beside the usual ones.
+fn result_naming(names: Value) -> String {
+    let mut record = json!({"type": "result", "subtype": "success", "is_error": false});
+    let fields = names.as_object().cloned().unwrap_or_default();
+    record.as_object_mut().unwrap().extend(fields);
+    record.to_string()
+}
+
+/// Reads every queued event; how many there were.
+fn unread(shared: &Shared) -> usize {
+    std::iter::from_fn(|| shared.events.recv_until(Instant::now())).count()
+}
+
+/// Settles the only unwritten message as written, as the dispatcher does.
+fn write_message(shared: &Shared) {
+    let mut state = lock(&shared.state);
+    let p = state.pending.iter_mut().find(|p| p.line.is_some()).unwrap();
+    p.line = None;
+    p.dispatched = true;
+    p.receipt = Some(RpcWriteReceipt::finished_for_test(RpcWriteOutcome::Written));
+}
+
+/// Which user messages a result names: the list's members and the single UUID beside
+/// them. An empty list names none; a result without either field says nothing.
 #[test]
-fn a_result_event_carries_the_messages_that_it_names() {
-    for retention in [NativeEvents::Retain, NativeEvents::Omit] {
-        let mut shared = shared(Limits::default(), None);
-        Arc::get_mut(&mut shared).unwrap().native_events = retention;
-        let cases = [
-            (
-                json!({"user_message_uuids": ["one", "two"]}),
-                Some(vec!["one", "two"]),
-            ),
-            (
-                json!({"user_message_uuid": "two", "user_message_uuids": ["one", "two"]}),
-                Some(vec!["one", "two"]),
-            ),
-            (
-                json!({"user_message_uuid": "last", "user_message_uuids": ["one", 2]}),
-                Some(vec!["one", "last"]),
-            ),
-            (json!({"user_message_uuid": "only"}), Some(vec!["only"])),
-            (json!({"user_message_uuids": []}), Some(vec![])),
-            (json!({}), None),
-            (
-                json!({"user_message_uuid": "", "user_message_uuids": null}),
-                None,
-            ),
-            (json!({"user_message_uuids": "one"}), None),
-            // What can't be a message's UUID is left out: nothing, and more than a name.
-            (
-                json!({"user_message_uuid": "n".repeat(RESULT_NAME_BYTES + 1),
-                    "user_message_uuids": ["", "n".repeat(RESULT_NAME_BYTES + 1), "one"]}),
-                Some(vec!["one"]),
-            ),
-            (json!({"user_message_uuids": [""]}), Some(vec![])),
-        ];
-        for (seq, (fields, names)) in cases.into_iter().enumerate() {
-            let mut record = json!({"type": "result", "subtype": "success", "is_error": false});
-            record
-                .as_object_mut()
-                .unwrap()
-                .extend(fields.as_object().unwrap().clone());
-            route(&shared, seq as u64, &record.to_string()).unwrap();
-            let event = shared.events.recv_until(deadline()).unwrap();
-            let names = names.map(|names| names.into_iter().map(str::to_owned).collect::<Vec<_>>());
-            assert_eq!(event.result_messages, names, "{record}");
-        }
-        // Only a result names the messages that it answers.
-        let other = json!({"type": "assistant", "user_message_uuids": ["one"],
-            "message": {"id": "m", "content": []}});
-        route(&shared, 99, &other.to_string()).unwrap();
-        let event = shared.events.recv_until(deadline()).unwrap();
-        assert!(event.result_messages.is_none());
+fn a_result_names_the_messages_in_its_list_and_beside_it() {
+    let cases = [
+        (
+            json!({"user_message_uuids": ["one", "two"]}),
+            Some(vec!["one", "two"]),
+        ),
+        (
+            json!({"user_message_uuid": "two", "user_message_uuids": ["one", "two"]}),
+            Some(vec!["one", "two"]),
+        ),
+        (
+            json!({"user_message_uuid": "last", "user_message_uuids": ["one", 2]}),
+            Some(vec!["one", "last"]),
+        ),
+        (json!({"user_message_uuid": "only"}), Some(vec!["only"])),
+        (json!({"user_message_uuids": []}), Some(vec![])),
+        (json!({}), None),
+        (
+            json!({"user_message_uuid": "", "user_message_uuids": null}),
+            None,
+        ),
+        (json!({"user_message_uuids": "one"}), None),
+        // What can't be a message's UUID is left out: nothing, and more than a name.
+        (
+            json!({"user_message_uuid": "n".repeat(RESULT_NAME_BYTES + 1),
+                "user_message_uuids": ["", "n".repeat(RESULT_NAME_BYTES + 1), "one"]}),
+            Some(vec!["one"]),
+        ),
+        (json!({"user_message_uuids": [""]}), Some(vec![])),
+    ];
+    for (fields, names) in cases {
+        let record: Value = serde_json::from_str(&result_naming(fields)).unwrap();
+        let names = names.map(|names| names.into_iter().map(str::to_owned).collect::<Vec<_>>());
+        assert_eq!(result_messages(&record), names, "{record}");
     }
 }
 
-/// As many different names as `count`, one byte each where they fit.
-fn result_naming(count: usize) -> Value {
+/// A result that lists as many different names as `count`, one byte each where they fit.
+fn result_listing(count: usize) -> Value {
     let names: Vec<String> = (0..count).map(|i| format!("{i:x}")).collect();
     json!({"type": "result", "subtype": "success", "user_message_uuids": names})
 }
 
-/// The names are kept beside the native envelope, with or without it. The event is
-/// charged for all that they occupy: each name's own record as well as its text, so that
-/// many short names can't hold more memory than the event budget allows.
-#[test]
-fn a_results_names_are_charged_for_all_that_they_occupy() {
-    let record = result_naming(RESULT_NAMES).to_string();
-    let texts: usize = (0..RESULT_NAMES).map(|i| format!("{i:x}").len()).sum();
-    let records = RESULT_NAMES * std::mem::size_of::<String>();
-    assert!(records > 8 * texts, "the records outweigh the text");
-    for (event_bytes, fits) in [(records + texts - 1, false), (records + texts + 64, true)] {
-        let limits = Limits {
-            event_bytes,
-            ..Limits::default()
-        };
-        let mut shared = shared(limits, None);
-        Arc::get_mut(&mut shared).unwrap().native_events = NativeEvents::Omit;
-        let routed = route(&shared, 0, &record);
-        assert_eq!(routed.is_ok(), fits, "{event_bytes}");
-        if !fits {
-            assert_eq!(routed, Err(Failure::Overload));
-        }
-    }
-}
-
-/// What a result's event keeps is bounded, whatever the record lists: entries that can't
-/// be a UUID are never copied, and a list with more names than Claude writes is taken as
-/// naming none, because a part of it couldn't show that a message isn't in it.
+/// What routing a result reads of its names is bounded, whatever the record lists:
+/// entries that can't be a UUID are never copied, and a list with more names than Claude
+/// writes is taken as naming none, because a part of it couldn't show that a message
+/// isn't in it.
 #[test]
 fn a_results_names_are_bounded_whatever_it_lists() {
-    let mut shared = shared(Limits::default(), None);
-    Arc::get_mut(&mut shared).unwrap().native_events = NativeEvents::Omit;
-    let kept = |seq: u64, record: &Value| {
-        route(&shared, seq, &record.to_string()).unwrap();
-        shared
-            .events
-            .recv_until(deadline())
-            .unwrap()
-            .result_messages
-    };
     assert_eq!(
-        kept(0, &result_naming(RESULT_NAMES)).unwrap().len(),
+        result_messages(&result_listing(RESULT_NAMES))
+            .unwrap()
+            .len(),
         RESULT_NAMES
     );
-    assert_eq!(kept(1, &result_naming(RESULT_NAMES + 1)), None);
+    assert_eq!(result_messages(&result_listing(RESULT_NAMES + 1)), None);
     // The single UUID counts too, unless the list has it.
-    let mut record = result_naming(RESULT_NAMES);
+    let mut record = result_listing(RESULT_NAMES);
     record["user_message_uuid"] = json!("0");
-    assert_eq!(kept(2, &record).unwrap().len(), RESULT_NAMES);
+    assert_eq!(result_messages(&record).unwrap().len(), RESULT_NAMES);
     record["user_message_uuid"] = json!("another");
-    assert_eq!(kept(3, &record), None);
+    assert_eq!(result_messages(&record), None);
     // A hundred thousand empty names, and as many that are too long, hold nothing.
     let empty = vec![String::new(); 100_000];
     let record = json!({"type": "result", "subtype": "success", "user_message_uuids": empty});
-    let names = kept(4, &record).unwrap();
+    let names = result_messages(&record).unwrap();
     assert_eq!((names.len(), names.capacity()), (0, 0));
     let long = vec!["n".repeat(RESULT_NAME_BYTES + 1); 1000];
     let record = json!({"type": "result", "subtype": "success", "user_message_uuids": long});
-    assert_eq!(kept(5, &record), Some(Vec::new()));
-    // Every unread event together stays within what was charged for it.
-    let limits = Limits {
-        event_bytes: 4096,
-        ..Limits::default()
+    assert_eq!(result_messages(&record), Some(Vec::new()));
+}
+
+/// The dispatcher records the result that ends a message's turn as it routes it, before
+/// anyone reads its event: the first one after the write that names the message, in any
+/// case, or no message at all. A result that Claude sent before it could read the
+/// message, one that names other messages or none of a list, and any other record never
+/// is one, and a later result doesn't replace it. Nothing keeps an answered message
+/// registered, and a message sent without being watched never has an answer.
+#[test]
+fn a_messages_answer_is_recorded_as_its_result_is_routed() {
+    let shared = shared(Limits::default(), None);
+    lock(&shared.state).snapshot.initialized = true;
+    let watch = |uuid: Option<&str>| {
+        let user = json!({"type":"user"});
+        let bind = uuid.map_or(Bind::None, Bind::Watch);
+        let (_, results) = shared
+            .admit(Action::Write, user, deadline(), false, bind)
+            .unwrap();
+        results
     };
-    let mut tight = self::shared(limits, None);
-    Arc::get_mut(&mut tight).unwrap().native_events = NativeEvents::Omit;
-    let record = json!({"type": "result", "subtype": "success",
-        "user_message_uuids": vec!["n".repeat(RESULT_NAME_BYTES); RESULT_NAMES]});
+    let results = watch(Some("abc"));
+    // Not written yet: Claude hasn't read it, whatever this names.
+    route(
+        &shared,
+        0,
+        &result_naming(json!({"user_message_uuid": "abc"})),
+    )
+    .unwrap();
+    assert_eq!((results.last(), results.answer()), (Some(0), None));
+    write_message(&shared);
+    let other = json!({"user_message_uuid": "other", "user_message_uuids": ["other"]});
+    route(&shared, 1, &result_naming(other)).unwrap();
+    route(
+        &shared,
+        2,
+        &result_naming(json!({"user_message_uuids": []})),
+    )
+    .unwrap();
+    let assistant = json!({"type": "assistant", "user_message_uuids": ["abc"],
+        "message": {"id": "m", "content": []}});
+    route(&shared, 3, &assistant.to_string()).unwrap();
+    assert_eq!(results.answer(), None);
+    let own = json!({"user_message_uuids": ["other", "ABC"]});
+    route(&shared, 4, &result_naming(own)).unwrap();
+    assert_eq!(results.answer(), Some(4));
+    assert_eq!(unread(&shared), 5, "recorded before any event was read");
+    route(
+        &shared,
+        5,
+        &result_naming(json!({"user_message_uuid": "abc"})),
+    )
+    .unwrap();
+    assert_eq!(results.answer(), Some(4));
+    assert!(lock(&shared.state).awaiting_answer.is_empty());
+
+    // Without names, the next result after the write is the answer.
+    let unnamed = watch(Some("def"));
+    write_message(&shared);
+    route(&shared, 6, &result_naming(json!({}))).unwrap();
+    assert_eq!(unnamed.answer(), Some(6));
+    let plain = watch(None);
+    write_message(&shared);
+    route(&shared, 7, &result_naming(json!({}))).unwrap();
+    assert_eq!((plain.last(), plain.answer()), (Some(6), None));
+    shared.stop(Failure::Closed);
+}
+
+/// Claude's interrupt names no turn. One for a message's turn is admitted only until the
+/// dispatcher has routed that turn's result, even while the result's event is unread:
+/// after that, Claude would stop whichever turn it runs next, such as a background
+/// task's. A refusal queues nothing.
+#[test]
+fn an_interrupt_for_a_turn_is_refused_once_its_result_is_routed() {
+    let shared = shared(Limits::default(), None);
+    lock(&shared.state).snapshot.initialized = true;
+    let user = json!({"type":"user"});
+    let (_, results) = shared
+        .admit(Action::Write, user, deadline(), false, Bind::Watch("abc"))
+        .unwrap();
+    write_message(&shared);
+    let interrupt = || {
+        let interrupt = json!({"subtype":"interrupt"});
+        let bind = Bind::Turn(&results);
+        shared.admit(Action::Control, interrupt, deadline(), true, bind)
+    };
+    interrupt().unwrap();
+    // A background task's result isn't the turn's end.
+    route(
+        &shared,
+        0,
+        &result_naming(json!({"user_message_uuids": []})),
+    )
+    .unwrap();
+    interrupt().unwrap();
+    route(
+        &shared,
+        1,
+        &result_naming(json!({"user_message_uuid": "abc"})),
+    )
+    .unwrap();
+    let queued = lock(&shared.state).pending.len();
+    assert!(matches!(interrupt(), Err(Error::InvalidInput(_))));
+    assert_eq!(lock(&shared.state).pending.len(), queued, "nothing queued");
     assert_eq!(
-        route(&tight, 0, &record.to_string()),
-        Err(Failure::Overload)
+        unread(&shared),
+        2,
+        "refused before the result's event was read"
     );
+    shared.stop(Failure::Closed);
 }

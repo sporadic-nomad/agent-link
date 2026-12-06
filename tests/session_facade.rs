@@ -1608,6 +1608,33 @@ fn a_claude_result_that_names_other_messages_never_ends_the_turn() {
     assert_eq!(peer.session.failure(), None);
 }
 
+/// Claude's interrupt names no turn. Once its adapter has read the turn's result, the
+/// turn is over, even before the host has received the event that ends it: an interrupt
+/// then would stop whichever turn Claude runs next, such as a background task's. So
+/// `interrupt` refuses it, and nothing is written.
+#[test]
+fn a_claude_interrupt_after_the_turns_result_was_read_is_refused() {
+    let peer = start(RpcProtocol::ClaudeStreamJson, "session");
+    ready(&peer);
+    peer.session.send("hello", deadline()).unwrap();
+    let NativeSession::Claude(claude) = peer.session.native() else {
+        unreachable!()
+    };
+    common::wait_until("the turn's result", || {
+        claude.snapshot().last_result.is_some()
+    });
+    assert!(matches!(
+        peer.session.interrupt(deadline()),
+        Err(SessionError::NoActiveTurn)
+    ));
+    let (_, end) = peer.turn_end(|_| {});
+    assert_eq!((end.status, end.rejected), completed());
+    assert!(!end.interrupt_requested);
+    // An interrupt would have been written ahead of the next message.
+    assert_eq!(peer.send_turn("hello"), ("hi".into(), completed()));
+    assert_eq!(peer.inputs(), ["initialize", "user", "user"]);
+}
+
 /// The texts of the turn's text events, and whether any event named a session or gave
 /// reply text before the stream ended or `until` matched.
 fn unattributed(peer: &Peer, until: impl Fn(&SessionEvent) -> bool) -> (Vec<String>, bool) {
