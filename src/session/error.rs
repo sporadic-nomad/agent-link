@@ -22,6 +22,9 @@ pub enum SessionFailure {
     Eof,
     /// The transport failed. The detail is `None` when the adapter didn't keep it: Claude
     /// keeps it for read failures, but not for a write that its pipe refused.
+    ///
+    /// Never [`RpcTransportError::WriteDeadlineExceeded`]: a write that missed its
+    /// deadline is [`DeadlineExceeded`](Self::DeadlineExceeded).
     #[error("agent transport failed{}", .0.as_ref().map(|e| format!(": {e}")).unwrap_or_default())]
     Transport(Option<RpcTransportError>),
     /// A write could not be admitted to the transport, including a handshake request
@@ -33,6 +36,11 @@ pub enum SessionFailure {
     /// handshake after the startup timeout. Whether the agent acted on the request is
     /// unknown. Claude's expired approvals end with this too: its adapter doesn't tell them
     /// apart.
+    ///
+    /// On every protocol, whether the adapter or the transport's deadline worker noticed
+    /// first: the Codex, ACP and Claude adapters report the worker's
+    /// [`RpcTransportError::WriteDeadlineExceeded`] as a transport failure, which stays
+    /// readable through [`Session::native`](super::Session::native).
     #[error("session deadline exceeded")]
     DeadlineExceeded,
     /// An approval request wasn't answered in time (Codex and ACP). Nothing was granted.
@@ -62,12 +70,35 @@ pub enum SessionFailure {
     ResumeUnsupported,
 }
 
+/// A transport failure. One that a write's deadline caused is the request's missed
+/// deadline: the transport's deadline worker and the adapter's own check report the same
+/// expired write, and which comes first depends on scheduling.
+pub(super) fn transport(error: RpcTransportError) -> SessionFailure {
+    match error {
+        RpcTransportError::WriteDeadlineExceeded => SessionFailure::DeadlineExceeded,
+        error => SessionFailure::Transport(Some(error)),
+    }
+}
+
+/// Claude's failure with `detail`, the transport failure that its adapter kept, if any.
+pub(super) fn claude_failure(
+    failure: claude::Failure,
+    detail: Option<RpcTransportError>,
+) -> SessionFailure {
+    match (failure, detail) {
+        (claude::Failure::Transport, Some(error)) => transport(error),
+        (failure, _) => failure.into(),
+    }
+}
+
+/// A transport failure that a write's deadline caused is
+/// [`DeadlineExceeded`](SessionFailure::DeadlineExceeded).
 impl From<codex::Failure> for SessionFailure {
     fn from(failure: codex::Failure) -> Self {
         match failure {
             codex::Failure::Closed => Self::Closed,
             codex::Failure::Eof => Self::Eof,
-            codex::Failure::Transport(error) => Self::Transport(Some(error)),
+            codex::Failure::Transport(error) => transport(error),
             codex::Failure::WriteFailed => Self::WriteFailed,
             codex::Failure::DeadlineExceeded => Self::DeadlineExceeded,
             codex::Failure::ApprovalExpired => Self::ApprovalExpired,
@@ -78,12 +109,14 @@ impl From<codex::Failure> for SessionFailure {
     }
 }
 
+/// A transport failure that a write's deadline caused is
+/// [`DeadlineExceeded`](SessionFailure::DeadlineExceeded).
 impl From<acp::Failure> for SessionFailure {
     fn from(failure: acp::Failure) -> Self {
         match failure {
             acp::Failure::Closed => Self::Closed,
             acp::Failure::Eof => Self::Eof,
-            acp::Failure::Transport(error) => Self::Transport(Some(error)),
+            acp::Failure::Transport(error) => transport(error),
             acp::Failure::WriteFailed => Self::WriteFailed,
             acp::Failure::DeadlineExceeded => Self::DeadlineExceeded,
             acp::Failure::ApprovalExpired => Self::ApprovalExpired,
@@ -101,7 +134,8 @@ impl From<pi::Failure> for SessionFailure {
         match failure {
             pi::Failure::Closed => Self::Closed,
             pi::Failure::Eof => Self::Eof,
-            pi::Failure::Transport(error) => Self::Transport(Some(error)),
+            // The adapter already reports a write's missed deadline as `DeadlineExceeded`.
+            pi::Failure::Transport(error) => transport(error),
             pi::Failure::WriteFailed => Self::WriteFailed,
             pi::Failure::DeadlineExceeded => Self::DeadlineExceeded,
             pi::Failure::ConsumerLagged => Self::ConsumerLagged,
@@ -111,8 +145,9 @@ impl From<pi::Failure> for SessionFailure {
     }
 }
 
-/// Without the transport detail; [`Session::failure`](super::Session::failure) adds it
-/// when Claude's adapter kept it.
+/// Without the transport detail; [`Session::failure`](super::Session::failure) and reply
+/// tickets add it when Claude's adapter kept it, and read a write's missed deadline as
+/// [`DeadlineExceeded`](SessionFailure::DeadlineExceeded).
 impl From<claude::Failure> for SessionFailure {
     fn from(failure: claude::Failure) -> Self {
         match failure {

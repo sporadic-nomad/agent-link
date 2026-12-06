@@ -314,23 +314,34 @@ response.
 ### What `send`'s deadline bounds
 
 `send`'s deadline bounds **only the agent's acknowledgement of the turn, never the turn
-itself**, so the same short deadline suits every protocol. A deadline that has already
-passed is refused with `SessionError::Transport`, and nothing is sent. **Missing it
-afterwards ends the connection** with `SessionFailure::DeadlineExceeded`, and whether the
-agent acted on the message is unknown.
+itself**, so the same short deadline suits every protocol, except for a Pi session whose
+[dialogs](#dialogs-pi) a person answers (below). A deadline that has already passed is
+refused with `SessionError::Transport`, and nothing is sent. **Missing it afterwards ends
+the connection** with `SessionFailure::DeadlineExceeded`, and whether the agent acted on
+the message is unknown.
 
 | Protocol | The deadline bounds | What bounds the turn |
 | --- | --- | --- |
 | Codex | The `turn/start` response | Nothing. Use `interrupt` or `close` |
 | ACP | Nothing once admitted: ACP has no acknowledgement before the `session/prompt` response, which ends the turn | The turn timeout: `SessionSpec::with_turn_timeout`, **one hour** by default, from `send`, for the request's write and its response. Missing it ends the connection with `DeadlineExceeded` |
 | Claude | Writing the message, and for a resumed session Claude's report of its ID | Nothing. Use `interrupt` or `close` |
-| Pi | The `prompt` request's write and response, which says whether a run started | Nothing. Use `interrupt` or `close` |
+| Pi | The `prompt` request's write and response, which says whether a run started, and any dialog that an extension opens before that response | Nothing. Use `interrupt` or `close` |
 
 The turn timeout must not be zero, or `spawn` refuses the spec. It bounds ACP turns,
 because the adapter needs the `session/prompt` response's deadline when the request is
 sent, and [Pi aborts](#interrupting); Codex, Claude and Pi turns aren't bounded, because the
 facade has no timer thread to end them. Keep your own deadline for reading events, as the
 example does, and call `interrupt` or `close` when a turn takes too long.
+
+**A Pi dialog can hold up the acknowledgement.** An extension's input handler or command
+can open a dialog before Pi answers `prompt`, and Pi answers only once the dialog is
+resolved. If `send`'s deadline passes first, the session ends with `DeadlineExceeded`,
+although the dialog's own deadline is later (5 minutes by default), and its token becomes
+stale. So when a person answers dialogs (`ApprovalPolicy::Surface`), give `send` a
+deadline that leaves time for that person's answer, such as the dialog timeout
+(`pi::Limits::dialog_timeout`). A short deadline is enough under the automatic policies,
+which cancel each dialog at once, and for a host that cancels or answers dialogs itself
+without asking anyone, as the example does.
 
 ### Interrupting
 
@@ -651,7 +662,9 @@ inferred from its title or options.
   `pi::Dialog`. The answers return a `ReplyTicket` that observes only the write.
 - `deadline()` is the earlier of Pi's own `timeout` and the adapter's `dialog_timeout`
   (`pi::Limits`, 5 minutes by default, set with `with_pi_limits`), measured from the
-  dialog's arrival.
+  dialog's arrival. **The session can end first:** a dialog that an extension opens
+  before Pi answers `prompt` holds up that answer, which `send`'s deadline bounds. See
+  [What `send`'s deadline bounds](#what-sends-deadline-bounds).
 
 **Unanswered, a dialog doesn't end the session, unlike an approval.** At its deadline, the
 adapter writes a cancellation itself (or Pi resolves it after its own `timeout`), and the
@@ -748,9 +761,9 @@ no prompt, argument, stderr or provider text; the native reason stays readable t
 | --- | --- |
 | `Closed` | The host closed or dropped the session |
 | `Eof` | The agent ended its output or exited |
-| `Transport(detail)` | The transport failed. The detail is `None` when the adapter didn't keep it: Claude keeps it for read failures, but not for a write that its pipe refused |
+| `Transport(detail)` | The transport failed. The detail is `None` when the adapter didn't keep it: Claude keeps it for read failures, but not for a write that its pipe refused. Never `WriteDeadlineExceeded`, which is `DeadlineExceeded` |
 | `WriteFailed` | A write couldn't be admitted to the transport, including a handshake request that the adapter refused |
-| `DeadlineExceeded` | A request's deadline passed, or the handshake didn't finish within the startup timeout. Whether the agent acted on the request is unknown. Claude's expired approvals end with this too, and so does a Pi abort that isn't answered within the turn timeout |
+| `DeadlineExceeded` | A request's deadline passed, or the handshake didn't finish within the startup timeout, on every protocol whether the adapter or the transport's deadline worker noticed first. Whether the agent acted on the request is unknown. Claude's expired approvals end with this too, and so does a Pi abort that isn't answered within the turn timeout |
 | `ApprovalExpired` | An approval request wasn't answered in time (Codex and ACP). Nothing was granted |
 | `ConsumerLagged` | Events weren't read in time, or their receiver was dropped (Codex, ACP and Pi) |
 | `Overloaded` | A finite queue or registry filled. For Claude, this also means unread events; for Pi, too many unanswered dialogs |
@@ -920,7 +933,7 @@ rest of its limits.
 
 | What | Evidence | Scope |
 | --- | --- | --- |
-| The facade | [`tests/session_facade.rs`](../tests/session_facade.rs) runs one test body per scenario against all four protocols, through the built-in `codex`, `opencode`, `claude` and `pi` profiles' own launches, with the fake agent's [session peer](../tests/support/fake_agent/session_peer.rs) as the program. Its reply text tests run Claude with and without `--include-partial-messages` too, with the peer sending each protocol's text shape: several items, a rewrite and more items than the cap. Pi's own tests cover dialogs answered, cancelled, expired and cancelled by the automatic policies, a retry after `agent_end`, prompts that start no run (a failed extension command among them), an abort that outlives a short `interrupt` deadline, an interrupt that leaves an extension's run alone, the identity check with a full request budget, and the exact resume ID. Others cover an ACP error after the agent's own messages, Codex text before the root is known, and a request budget of one. [`tests/session_async.rs`](../tests/session_async.rs) runs the async receives against the same peer. Unit tests in `src/session/tests.rs` and `src/session/reply.rs` cover the decision and failure mappings, the ACP restore choice, the built-ins' protocols, `profile_launch` (including `antigravity` and `pi`), refused specs, `Debug` redaction and the reply reconciliation | Synthetic messages, offline, on macOS only. The peer's Claude partial messages follow the stream-event shape that the adapter maps, not a recording. Its Pi records follow the Pi adapter's [fixtures](../tests/fixtures/pi-rpc/), derived from Pi 1.8.0's shipped documentation and type definitions; no live Pi interoperability has been checked. No real CLI, model or account; Linux and Windows results unverified |
+| The facade | [`tests/session_facade.rs`](../tests/session_facade.rs) runs one test body per scenario against all four protocols, through the built-in `codex`, `opencode`, `claude` and `pi` profiles' own launches, with the fake agent's [session peer](../tests/support/fake_agent/session_peer.rs) as the program. Its reply text tests run Claude with and without `--include-partial-messages` too, with the peer sending each protocol's text shape: several items, a rewrite and more items than the cap. Pi's own tests cover dialogs answered, cancelled, expired and cancelled by the automatic policies, a dialog that holds up the prompt's response past `send`'s deadline, a retry after `agent_end`, prompts that start no run (a failed extension command among them), an abort that outlives a short `interrupt` deadline, an interrupt that leaves an extension's run alone, the identity check with a full request budget, and the exact resume ID. Others cover an ACP error after the agent's own messages, Codex text before the root is known, and a request budget of one. [`tests/session_async.rs`](../tests/session_async.rs) runs the async receives against the same peer. Unit tests in `src/session/tests.rs` and `src/session/reply.rs` cover the decision and failure mappings, the ACP restore choice, the built-ins' protocols, `profile_launch` (including `antigravity` and `pi`), refused specs, `Debug` redaction and the reply reconciliation | Synthetic messages, offline, on macOS only. The peer's Claude partial messages follow the stream-event shape that the adapter maps, not a recording. Its Pi records follow the Pi adapter's [fixtures](../tests/fixtures/pi-rpc/), derived from Pi 1.8.0's shipped documentation and type definitions; no live Pi interoperability has been checked. No real CLI, model or account; Linux and Windows results unverified |
 | The example | [`tests/example_behaviors.rs`](../tests/example_behaviors.rs) runs [`examples/session_prompt.rs`](../examples/session_prompt.rs)'s turn against the same peer: each protocol's reply, items on their own lines, a rewrite, a denied approval, a cancelled Pi dialog, refused, failed and unfinished turns, Codex's other threads and snapshots | The same. The example itself makes real API calls, so tests only compile it |
 | The built-ins' protocols | `AgentProfile::rpc_protocol` | A declaration, not evidence that an installed CLI speaks the protocol. See [compatibility metadata](permissions-and-probes.md#profile-compatibility-metadata-compatibility) |
 | The adapters beneath | [Their own evidence](rpc-and-native-adapters.md#validation-evidence) and the [live adapter checks](agent-launch-validation.md) of Claude's resume order, Codex threads and ACP restore capabilities | These ran on the adapters, not through the facade |

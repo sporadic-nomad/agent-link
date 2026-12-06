@@ -33,6 +33,7 @@
 //! | `rewrite` | Codex, Pi and Claude's partial deltas say `draft`, then the item's whole text is `final`; ACP and Claude's whole messages say only `final` |
 //! | `many` | [`MANY`] reply items, `0 ` to `64 `, one more than the facade tracks; then Codex repeats item `0 `'s snapshot |
 //! | `dialog` | Pi: a select, a confirm, an input and an editor dialog, each awaited in turn; then the reply lists the answers, separated by spaces (`cancelled` for a cancellation) |
+//! | `ask` | Pi: as `approve`, but an input handler asks the confirm dialog before Pi answers the prompt, which it does only once the dialog is resolved |
 //! | `retry` | Pi: a failed attempt, `agent_end` with `willRetry`, then a retry in the same run that says `Recovered.`, then `agent_settled` |
 //! | `handled`, `queued`, `unknown` | Pi: the prompt's response says `handled`, `queued` or no disposition, and no run follows |
 //! | `failed` | Pi: an extension command whose handler threw: an `extension_error` for `command`, then a `handled` response, as Pi 1.8.0 answers it |
@@ -862,6 +863,20 @@ impl Pi {
                 return pi_response(request, json!({"disposition": "handled"}));
             }
             "unknown" => return pi_response(request, json!({})),
+            "ask" => {
+                // An input handler asks first: Pi answers the prompt only after that.
+                let answer = self.dialog(json!({"type": "extension_ui_request",
+                    "id": "confirm-1", "method": "confirm", "title": "Send it?",
+                    "message": "synthetic"}));
+                pi_response(request, json!({"disposition": "started"}));
+                emit(&json!({"type": "agent_start"}));
+                self.text(match answer.as_str() {
+                    "true" => "allowed",
+                    "false" => "denied",
+                    _ => "cancelled",
+                });
+                return self.settle(false);
+            }
             _ => {
                 pi_response(request, json!({"disposition": "started"}));
                 emit(&json!({"type": "agent_start"}));

@@ -181,6 +181,25 @@ format. Versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
     every result of a run's last tool batch says `terminate`, as a final
     structured-output tool's does, Pi skips the follow-up response, so the last assistant
     stop reason is `toolUse`. The adapter's `TurnCompleted` status changes the same way.
+  - **A write that misses its deadline is `SessionFailure::DeadlineExceeded` on every
+    protocol**, whichever noticed first: the adapter or the transport's deadline worker.
+    For Codex, ACP and Claude it was `Transport(Some(WriteDeadlineExceeded))` when the
+    worker's report was read first, so the same expired write could end the session
+    either way. `Session::failure`, `SessionError::Closed`, readiness and reply tickets
+    (Claude's too, which now keep the session's transport detail) and the public
+    `From<codex::Failure>` and `From<acp::Failure>` mappings all read it as a deadline.
+    `SessionFailure::Transport` never holds that error now; the adapters' own failures,
+    through `Session::native`, are unchanged.
+  - **A Pi dialog can hold up `send`'s acknowledgement**, which the guide and rustdoc
+    now say. An extension's input handler or command can ask before Pi answers `prompt`,
+    which Pi does only once the dialog is resolved, so a short `send` deadline ends the
+    session while the dialog's own deadline is still minutes ahead. A host whose user
+    answers dialogs needs a `send` deadline that leaves time for that answer; the
+    automatic policies and the example cancel dialogs at once.
+  - **Codex `turn/start` responses that the facade asks for keep the turn's ID once**, in
+    the event's portable context, which the event's byte charge counts. A second copy
+    stayed uncharged, so with native envelopes retained a long turn ID could push the
+    retained data past `CodexLimits::event_bytes`.
   - `cargo doc --features session` without `tokio` builds again with warnings denied.
 - `pi::Snapshot::run_prompt` names the prompt request that started the active run, and
   `pi::Response::command_failure` (`pi::CommandFailure`) says whether Pi reported a

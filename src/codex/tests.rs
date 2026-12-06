@@ -1416,17 +1416,18 @@ fn a_late_completion_of_another_turn_keeps_the_started_turns_status() {
     turn(&app, "turn/completed", "a", "completed");
     assert_eq!(app.snapshot().last_turn.unwrap().turn_id, "a");
     response(&app, &b, json!({"turn":{"id":"b","status":"inProgress"}}));
-    let mut starts = Vec::new();
+    let mut seen = Vec::new();
     while let Some(event) = events.recv_until(Instant::now()) {
-        starts.extend(event.turn_start);
+        if let Some(start) = event.turn_start {
+            seen.push((event.portable.context.turn_id, start.terminal));
+        }
     }
-    let seen: Vec<_> = starts
-        .iter()
-        .map(|start| (start.turn_id.as_deref(), start.terminal))
-        .collect();
     assert_eq!(
         seen,
-        [(Some("a"), None), (Some("b"), Some(TurnStatus::Failed))]
+        [
+            (Some("a".into()), None),
+            (Some("b".into()), Some(TurnStatus::Failed))
+        ]
     );
     assert!(app.failure().is_none());
 }
@@ -1822,7 +1823,8 @@ fn turn_start_responses_are_published_in_order_only_when_requested() {
                 assert_eq!(event.portable.native_method, "turn/start");
                 assert!(event.portable.kind == crate::portable::EventKind::Other);
                 assert_eq!(event.portable.context.session_id.as_deref(), Some("t"));
-                assert_eq!(seen.turn_id.as_deref(), (!turn.is_empty()).then_some(turn));
+                let named = event.portable.context.turn_id.as_deref();
+                assert_eq!(named, (!turn.is_empty()).then_some(turn));
                 assert_eq!((seen.rejected, seen.terminal), (rejected, terminal));
             }
             (expected, seen) => panic!("{expected:?} but {seen:?}"),

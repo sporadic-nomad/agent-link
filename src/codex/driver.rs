@@ -475,7 +475,9 @@ fn turn_start_event(
             generation: shared.generation,
             seq,
             session_id: state.snapshot.thread_id.clone(),
-            turn_id: turn_id.clone(),
+            // The only copy of the turn's ID that the event keeps, so the charge below
+            // counts every one.
+            turn_id,
             item_id: None,
             request_id: id.as_str().map(|id| RequestId::String(id.into())),
         },
@@ -489,11 +491,7 @@ fn turn_start_event(
         portable,
         native: (shared.native_events == NativeEvents::Retain).then(|| Arc::clone(value)),
         approval: None,
-        turn_start: Some(TurnStartResponse {
-            rejected,
-            turn_id,
-            terminal,
-        }),
+        turn_start: Some(TurnStartResponse { rejected, terminal }),
     };
     (event, bytes)
 }

@@ -56,6 +56,13 @@ pub enum NativeDialog {
 /// deadline, and Pi ignores an answer to a dialog that it has already resolved, for
 /// example after an abort.
 ///
+/// **The session can end before that deadline.** An extension can open a dialog before Pi
+/// answers the prompt, which Pi then answers only once the dialog is resolved: if
+/// [`Session::send`](super::Session::send)'s deadline passes first, the session ends with
+/// [`SessionFailure::DeadlineExceeded`](super::SessionFailure::DeadlineExceeded), and the
+/// token is stale. A host whose user answers dialogs needs a `send` deadline that leaves
+/// time for that answer.
+///
 /// **Unanswered, it doesn't end the session**, unlike an approval: at its
 /// [`deadline`](Self::deadline) the Pi adapter cancels it and the run goes on. Under an
 /// automatic [`ApprovalPolicy`](super::ApprovalPolicy) the facade has already cancelled it:

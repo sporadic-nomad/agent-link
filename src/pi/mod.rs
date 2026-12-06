@@ -409,6 +409,12 @@ impl PiSession {
     /// Pi reports failures after acceptance in the run's events, which end with
     /// `agent_settled`. The deadline covers the write and the response, not the run.
     ///
+    /// **A dialog can hold up the response:** an extension's input handler or command can
+    /// open one ([`Event::dialog`]) before Pi answers, and Pi answers only once the dialog
+    /// is resolved. Missing the deadline then ends the session with
+    /// [`Failure::DeadlineExceeded`] while the dialog's own deadline is still ahead, so
+    /// if a person answers dialogs, leave time for that answer.
+    ///
     /// # Errors
     ///
     /// As [`Self::get_state`], [`PiError::InvalidState`] before a resumed session is

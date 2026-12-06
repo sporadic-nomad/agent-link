@@ -1116,6 +1116,46 @@ fn an_unanswered_pi_dialog_is_cancelled_at_its_deadline_and_the_session_goes_on(
     assert_eq!(peer.send_turn("hello"), ("hi".into(), completed()));
 }
 
+/// An extension can ask before Pi answers the prompt, and Pi answers only once the dialog
+/// is resolved, so `send`'s deadline bounds the dialog too. Answered in time, the turn goes
+/// on. Still open when that deadline passes, the session ends, although the dialog's own
+/// deadline is minutes later, and its token is stale.
+#[test]
+fn a_pi_dialog_before_the_prompts_response_is_bounded_by_the_send_deadline() {
+    let peer = start(RpcProtocol::PiRpc, "session");
+    ready(&peer);
+    peer.session.send("ask", deadline()).unwrap();
+    let (text, end) = peer.turn(|event| {
+        if let Some(dialog) = &event.dialog {
+            drop(dialog.confirm(true).unwrap());
+        }
+    });
+    assert_eq!((text.as_str(), end), ("allowed", completed()));
+
+    // Long enough to write the prompt, short enough to wait out.
+    let acknowledged = Instant::now() + Duration::from_secs(1);
+    peer.session.send("ask", acknowledged).unwrap();
+    let dialog = loop {
+        let event = peer.next();
+        assert!(event.turn_end.is_none());
+        if let Some(dialog) = event.dialog {
+            break dialog;
+        }
+    };
+    let left = dialog.deadline().saturating_duration_since(acknowledged);
+    assert!(left > Duration::from_secs(240), "{left:?}");
+    common::wait_until("the prompt's deadline", || peer.session.failure().is_some());
+    assert_eq!(
+        peer.session.failure(),
+        Some(SessionFailure::DeadlineExceeded)
+    );
+    assert!(matches!(
+        dialog.confirm(true),
+        Err(SessionError::StaleApproval)
+    ));
+    assert!(!peer.drain(), "the turn never ends");
+}
+
 /// No policy ever confirms, selects or types in a dialog: both automatic policies cancel
 /// each one as it's received, and report the cancellation in `auto_cancel`.
 #[test]

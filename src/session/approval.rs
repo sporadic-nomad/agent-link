@@ -1,11 +1,13 @@
 //! One single-use approval token over the three adapters' native capabilities, and the
 //! write ticket of every reply, Pi's dialog answers included.
 use std::fmt;
+use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
 use serde_json::Value;
 
-use super::{SessionError, SessionFailure};
+use super::{SessionError, SessionFailure, error};
+use crate::rpc::RpcTransportError;
 use crate::{acp, claude, codex, pi};
 
 /// What to answer an approval request with.
@@ -255,13 +257,18 @@ impl SessionApproval {
                 Reply::Acp(token.select(&option)?)
             }
             (NativeApproval::Acp(token), Choice::AcpCancel) => Reply::Acp(token.cancel()?),
-            (NativeApproval::Claude(token), Choice::ClaudeAllow(input)) => Reply::Claude(
-                token
-                    .respond(Some(&input), None)
-                    .map_err(claude_reply_error)?,
-            ),
-            (NativeApproval::Claude(token), Choice::ClaudeDeny) => {
-                Reply::Claude(token.respond(None, None).map_err(claude_reply_error)?)
+            (NativeApproval::Claude(token), choice) => {
+                let input = match choice {
+                    Choice::ClaudeAllow(input) => Some(input),
+                    Choice::ClaudeDeny => None,
+                    _ => return Err(SessionError::DecisionNotOffered),
+                };
+                // Taken first: once the session is gone, `respond` fails too.
+                let transport = token.transport_error().unwrap_or_default();
+                let ticket = token
+                    .respond(input.as_ref(), None)
+                    .map_err(claude_reply_error)?;
+                Reply::Claude(ticket, transport)
             }
             _ => return Err(SessionError::DecisionNotOffered),
         };
@@ -337,7 +344,8 @@ fn claude_reply_error(error: crate::Error) -> SessionError {
 enum Reply {
     Codex(codex::ReplyTicket),
     Acp(acp::RequestTicket),
-    Claude(claude::Ticket),
+    /// With the session's transport detail, which the ticket's failure doesn't carry.
+    Claude(claude::Ticket, Arc<OnceLock<RpcTransportError>>),
     Pi(pi::Ticket),
 }
 
@@ -361,7 +369,9 @@ impl ReplyTicket {
         match &self.0 {
             Reply::Codex(ticket) => ticket.outcome().map(|o| codex_reply(&o)),
             Reply::Acp(ticket) => ticket.outcome().map(|o| acp_reply(&o)),
-            Reply::Claude(ticket) => ticket.outcome().map(|o| claude_reply(&o)),
+            Reply::Claude(ticket, transport) => {
+                ticket.outcome().map(|o| claude_reply(&o, transport.get()))
+            }
             Reply::Pi(ticket) => ticket.outcome().map(|o| pi_reply(&o)),
         }
     }
@@ -372,7 +382,9 @@ impl ReplyTicket {
         match &self.0 {
             Reply::Codex(ticket) => ticket.wait_until(deadline).map(|o| codex_reply(&o)),
             Reply::Acp(ticket) => ticket.wait_until(deadline).map(|o| acp_reply(&o)),
-            Reply::Claude(ticket) => ticket.wait_until(deadline).map(|o| claude_reply(&o)),
+            Reply::Claude(ticket, transport) => ticket
+                .wait_until(deadline)
+                .map(|o| claude_reply(&o, transport.get())),
             Reply::Pi(ticket) => ticket.wait_until(deadline).map(|o| pi_reply(&o)),
         }
     }
@@ -390,7 +402,9 @@ impl ReplyTicket {
         match &self.0 {
             Reply::Codex(ticket) => codex_reply(&*ticket.completion().settled().await),
             Reply::Acp(ticket) => acp_reply(&*ticket.completion().settled().await),
-            Reply::Claude(ticket) => claude_reply(&*ticket.completion().settled().await),
+            Reply::Claude(ticket, transport) => {
+                claude_reply(&*ticket.completion().settled().await, transport.get())
+            }
             Reply::Pi(ticket) => pi_reply(&*ticket.completion().settled().await),
         }
     }
@@ -429,14 +443,19 @@ pub(super) fn acp_reply(outcome: &acp::RequestOutcome) -> ReplyOutcome {
     }
 }
 
-pub(super) fn claude_reply(outcome: &claude::Outcome) -> ReplyOutcome {
+/// `transport` is why the session's transport failed, if the adapter kept it.
+pub(super) fn claude_reply(
+    outcome: &claude::Outcome,
+    transport: Option<&RpcTransportError>,
+) -> ReplyOutcome {
+    let mapped = |failure: &claude::Failure| error::claude_failure(*failure, transport.cloned());
     match outcome {
         claude::Outcome::Written | claude::Outcome::Response(_) => ReplyOutcome::Written,
         claude::Outcome::Failed {
             failure,
             may_have_been_written: false,
-        } => ReplyOutcome::NotWritten((*failure).into()),
-        claude::Outcome::Failed { failure, .. } => ReplyOutcome::Unknown((*failure).into()),
+        } => ReplyOutcome::NotWritten(mapped(failure)),
+        claude::Outcome::Failed { failure, .. } => ReplyOutcome::Unknown(mapped(failure)),
     }
 }
 

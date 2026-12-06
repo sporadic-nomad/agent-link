@@ -59,7 +59,9 @@ pub(crate) fn run(
     };
     writeln!(output, "Ready: {:?}", info.protocol)?;
     // The same short deadline on every protocol: it bounds the agent's acknowledgement,
-    // never the turn. Missing it ends the session, and nothing is resent.
+    // never the turn. A Pi dialog can hold that up, but this loop cancels each one at
+    // once; a host whose user answers them needs longer. Missing it ends the session,
+    // and nothing is resent.
     session.send(prompt, Instant::now() + SEND_WAIT)?;
 
     let end = Instant::now() + TURN_WAIT;

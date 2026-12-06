@@ -480,6 +480,11 @@ until the previous one's `agent_settled` was written. So `Snapshot::run_prompt` 
 prompt request (`Ticket::id`) that started the active run. It's `None` while idle and for a
 run that something else started, such as an extension.
 
+**A dialog can come before the response:** an extension's input handler or command can ask
+a question first, and Pi answers the prompt only once that dialog is resolved. The
+prompt's deadline bounds that wait too, so if a person answers dialogs, leave time for
+that answer.
+
 **`Handled` doesn't mean that an extension command worked.** Pi 1.8.0 answers a prompt
 whose command handler threw as `Handled`, after an `extension_error` record with
 `event: "command"`. `Response::command_failure` on the prompt's response in the event

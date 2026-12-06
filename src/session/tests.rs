@@ -42,7 +42,7 @@ fn async_waits_can_move_between_threads() {
 
 #[test]
 fn adapter_failures_map_one_for_one() {
-    let transport = RpcTransportError::WriteDeadlineExceeded;
+    let transport = RpcTransportError::InvalidUtf8;
     let codex = [
         (codex::Failure::Closed, SessionFailure::Closed),
         (codex::Failure::Eof, SessionFailure::Eof),
@@ -103,7 +103,7 @@ fn adapter_failures_map_one_for_one() {
     for (native, expected) in claude {
         assert_eq!(SessionFailure::from(native), expected);
     }
-    let transport = RpcTransportError::WriteDeadlineExceeded;
+    let transport = RpcTransportError::InvalidUtf8;
     let pi = [
         (pi::Failure::Closed, SessionFailure::Closed),
         (pi::Failure::Eof, SessionFailure::Eof),
@@ -125,6 +125,60 @@ fn adapter_failures_map_one_for_one() {
     for (native, expected) in pi {
         assert_eq!(SessionFailure::from(native), expected);
     }
+}
+
+/// The transport's deadline worker and the adapter's own check report the same expired
+/// write, in either order: the facade's failure is the same either way.
+#[test]
+fn a_missed_write_deadline_is_a_deadline_on_every_protocol() {
+    let late = RpcTransportError::WriteDeadlineExceeded;
+    let failures = [
+        SessionFailure::from(codex::Failure::Transport(late.clone())),
+        SessionFailure::from(codex::Failure::DeadlineExceeded),
+        SessionFailure::from(acp::Failure::Transport(late.clone())),
+        SessionFailure::from(acp::Failure::DeadlineExceeded),
+        SessionFailure::from(pi::Failure::Transport(late.clone())),
+        SessionFailure::from(pi::Failure::DeadlineExceeded),
+        error::claude_failure(claude::Failure::Transport, Some(late.clone())),
+        error::claude_failure(claude::Failure::Deadline, None),
+    ];
+    for failure in failures {
+        assert_eq!(failure, SessionFailure::DeadlineExceeded);
+    }
+    // As a refusal's reason, and a reply ticket's.
+    assert!(matches!(
+        SessionError::from(codex::CodexError::Closed(codex::Failure::Transport(
+            late.clone()
+        ))),
+        SessionError::Closed(SessionFailure::DeadlineExceeded)
+    ));
+    assert_eq!(
+        acp_reply(&acp::RequestOutcome::OutcomeUnknown {
+            failure: acp::Failure::Transport(late.clone()),
+            write: None
+        }),
+        ReplyOutcome::Unknown(SessionFailure::DeadlineExceeded)
+    );
+    assert_eq!(
+        claude_reply(
+            &claude::Outcome::Failed {
+                failure: claude::Failure::Transport,
+                may_have_been_written: true
+            },
+            Some(&late)
+        ),
+        ReplyOutcome::Unknown(SessionFailure::DeadlineExceeded)
+    );
+    // Claude's other transport failures keep their detail, if its adapter kept it.
+    let other = RpcTransportError::InvalidUtf8;
+    assert_eq!(
+        error::claude_failure(claude::Failure::Transport, Some(other.clone())),
+        SessionFailure::Transport(Some(other))
+    );
+    assert_eq!(
+        error::claude_failure(claude::Failure::Transport, None),
+        SessionFailure::Transport(None)
+    );
 }
 
 type Check = fn(&SessionError) -> bool;
@@ -195,7 +249,7 @@ fn adapter_refusals_map_to_session_errors() {
 
 #[test]
 fn messages_hold_no_native_text() {
-    let failure = SessionFailure::Transport(Some(RpcTransportError::WriteDeadlineExceeded));
+    let failure = SessionFailure::Transport(Some(RpcTransportError::InvalidUtf8));
     assert!(failure.to_string().starts_with("agent transport failed: "));
     assert_eq!(
         SessionFailure::Transport(None).to_string(),
@@ -312,21 +366,27 @@ fn reply_outcomes_keep_uncertainty() {
         ReplyOutcome::Unknown(SessionFailure::Eof)
     );
     assert_eq!(
-        claude_reply(&claude::Outcome::Written),
+        claude_reply(&claude::Outcome::Written, None),
         ReplyOutcome::Written
     );
     assert_eq!(
-        claude_reply(&claude::Outcome::Failed {
-            failure: claude::Failure::Closed,
-            may_have_been_written: false
-        }),
+        claude_reply(
+            &claude::Outcome::Failed {
+                failure: claude::Failure::Closed,
+                may_have_been_written: false
+            },
+            None
+        ),
         ReplyOutcome::NotWritten(SessionFailure::Closed)
     );
     assert_eq!(
-        claude_reply(&claude::Outcome::Failed {
-            failure: claude::Failure::Transport,
-            may_have_been_written: true
-        }),
+        claude_reply(
+            &claude::Outcome::Failed {
+                failure: claude::Failure::Transport,
+                may_have_been_written: true
+            },
+            None
+        ),
         ReplyOutcome::Unknown(SessionFailure::Transport(None))
     );
     assert_eq!(pi_reply(&pi::Outcome::Written), ReplyOutcome::Written);

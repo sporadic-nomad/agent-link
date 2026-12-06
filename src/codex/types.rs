@@ -441,15 +441,15 @@ pub struct CodexEvent {
 }
 
 /// What one `turn/start` response showed, committed with it under the controller lock.
+/// The turn that it names is the event's `portable.context.turn_id`: the event keeps that
+/// ID once, as its byte charge counts it.
 #[derive(Clone, Debug)]
 #[cfg_attr(not(feature = "session"), allow(dead_code))]
 pub(crate) struct TurnStartResponse {
     /// Codex answered with a native error, so no turn started.
     pub(crate) rejected: bool,
-    /// The turn that the response names.
-    pub(crate) turn_id: Option<String>,
-    /// That turn was already terminal when the response arrived: the response said so, or
-    /// a notification before it did.
+    /// The named turn was already terminal when the response arrived: the response said
+    /// so, or a notification before it did.
     pub(crate) terminal: Option<TurnStatus>,
 }
 

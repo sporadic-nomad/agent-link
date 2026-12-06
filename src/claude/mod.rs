@@ -11,7 +11,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::io::Write;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
@@ -389,12 +389,6 @@ struct Permission {
 #[derive(Default)]
 struct State {
     snapshot: Snapshot,
-    // `Failure::Transport` can't say why. Read by model lookups and the session facade.
-    #[cfg_attr(
-        not(any(feature = "probe-models", feature = "session")),
-        allow(dead_code)
-    )]
-    transport_error: Option<RpcTransportError>,
     next: u64,
     initializing: bool,
     draining: bool,
@@ -419,6 +413,14 @@ struct Shared {
     native_events: NativeEvents,
     state: Mutex<State>,
     events: Arc<Queue<Event>>,
+    // `Failure::Transport` can't say why. Set just before the dispatcher stops with it, if
+    // the transport said why, so it's final once that failure is. Read by model lookups
+    // and the session facade, whose reply tickets keep it without the rest of the session.
+    #[cfg_attr(
+        not(any(feature = "probe-models", feature = "session")),
+        allow(dead_code)
+    )]
+    transport_error: Arc<OnceLock<RpcTransportError>>,
     // Set once the child has been torn down. Read by model lookups only.
     #[cfg_attr(not(feature = "probe-models"), allow(dead_code))]
     dispatcher_finished: AtomicBool,
@@ -686,6 +688,7 @@ impl ClaudeSession {
             native_events: options.native_events,
             state: Mutex::new(State::default()),
             events: Queue::new(limits.events, limits.event_bytes),
+            transport_error: Arc::default(),
             dispatcher_finished: AtomicBool::new(false),
         });
         let worker = Arc::clone(&shared);
@@ -721,7 +724,7 @@ impl ClaudeSession {
     /// Why the transport failed, if it did.
     #[cfg(any(feature = "probe-models", feature = "session"))]
     pub(crate) fn transport_error(&self) -> Option<RpcTransportError> {
-        lock(&self.shared.state).transport_error.clone()
+        self.shared.transport_error.get().cloned()
     }
     /// Initialize the pinned minimal control subset (no hooks or SDK MCP bridge).
     /// External MCP servers may be registered through launch configuration, including
@@ -815,6 +818,13 @@ impl Approval {
     /// Absolute local capability deadline.
     pub fn deadline(&self) -> Instant {
         self.deadline
+    }
+    /// Where the session keeps why its transport failed, for the session facade's reply
+    /// tickets: final once a ticket has settled with [`Failure::Transport`]. `None` once
+    /// the session is gone, when [`Self::respond`] fails too.
+    #[cfg(feature = "session")]
+    pub(crate) fn transport_error(&self) -> Option<Arc<OnceLock<RpcTransportError>>> {
+        Some(Arc::clone(&self.shared.upgrade()?.transport_error))
     }
     /// Allow with provider-native updated input, or deny with a message. Responses
     /// use reserved control admission; a queue rejection leaves the token usable.
@@ -1089,7 +1099,9 @@ fn run_loop(
             }
             Ok(RpcEvent::Exit { .. }) => shared.stop(Failure::Eof),
             Ok(RpcEvent::Error { error, .. }) => {
-                lock(&shared.state).transport_error = Some(error);
+                // Before the failure, which settles the tickets: whoever reads one of them
+                // reads this too.
+                let _ = shared.transport_error.set(error);
                 shared.stop(Failure::Transport);
             }
             Err(crossbeam_channel::RecvTimeoutError::Disconnected) => shared.stop(Failure::Eof),

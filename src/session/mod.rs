@@ -73,7 +73,10 @@
 //! ID. ACP has no acknowledgement: its `session/prompt` response is the turn's end. So the
 //! spec's turn timeout ([`SessionSpec::with_turn_timeout`], 1 hour by default) bounds that
 //! request instead, and missing it ends the connection. Nothing bounds a Codex, Claude or
-//! Pi turn after its acknowledgement. [`Session::interrupt`] asks the agent to end a turn,
+//! Pi turn after its acknowledgement. **A Pi extension can ask a question before Pi
+//! acknowledges the prompt**, and Pi waits for its answer, so a host that shows dialogs to
+//! a person needs a `send` deadline that leaves time for that person to answer.
+//! [`Session::interrupt`] asks the agent to end a turn,
 //! and [`Session::close`] ends the session. The deadline of `interrupt` means the same,
 //! except for Pi, which answers an abort only once the run has settled: the turn timeout
 //! bounds that answer instead.
@@ -220,10 +223,8 @@ impl Adapter {
 
 /// Claude's failure with the transport detail that its adapter keeps.
 fn claude_failure(session: &ClaudeSession) -> Option<SessionFailure> {
-    session.failure().map(|failure| match failure {
-        claude::Failure::Transport => SessionFailure::Transport(session.transport_error()),
-        failure => failure.into(),
-    })
+    let failure = session.failure()?;
+    Some(error::claude_failure(failure, session.transport_error()))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -654,7 +655,16 @@ impl Session {
     /// - ACP: nothing, because its `session/prompt` response ends the turn. The spec's
     ///   [turn timeout](SessionSpec::with_turn_timeout) bounds that request instead.
     ///
-    /// So a short deadline suits every protocol. See the module's [turns](self#turns).
+    /// So a short deadline suits every protocol, **except a Pi session whose dialogs a
+    /// person answers**: an extension's input handler or command can open a
+    /// [dialog](SessionDialog) before Pi answers the prompt, and Pi answers only once it's
+    /// resolved. If this deadline passes first, the session ends and the dialog's token
+    /// becomes stale, although its own [deadline](SessionDialog::deadline) is later (5
+    /// minutes by default). Leave time for the person's answer then, such as the dialog
+    /// timeout ([`pi::Limits::dialog_timeout`](crate::pi::Limits)). The automatic
+    /// [`ApprovalPolicy`] values cancel dialogs at once, so a short deadline suits them, as
+    /// it does a host that answers dialogs without asking anyone. See the module's
+    /// [turns](self#turns).
     ///
     /// # Errors
     ///
@@ -1028,7 +1038,7 @@ impl SessionEvents {
                     } else if let Some(status) = response.terminal {
                         end = Some((status, false));
                     } else {
-                        turn.clone_from(&response.turn_id);
+                        turn.clone_from(&event.portable.context.turn_id);
                     }
                 }
             }
