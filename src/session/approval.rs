@@ -1,0 +1,391 @@
+//! One single-use approval token over the three adapters' native capabilities.
+use std::fmt;
+use std::time::Instant;
+
+use serde_json::Value;
+
+use super::{SessionError, SessionFailure};
+use crate::{acp, claude, codex};
+
+/// What to answer an approval request with.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Decision {
+    /// Allow this one request.
+    Allow,
+    /// Refuse this one request.
+    Deny,
+}
+
+/// What to do with approval requests, chosen at spawn
+/// ([`SessionSpec::with_approvals`](super::SessionSpec::with_approvals)).
+///
+/// Every policy delivers the request's event, so the host can audit it. None of them
+/// widens permission: no session-wide or persistent grant is ever chosen.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ApprovalPolicy {
+    /// The event carries a usable [`SessionApproval`] for the host to answer (default).
+    ///
+    /// **An unanswered request expires and ends the connection**, after the adapter's
+    /// approval timeout: 5 minutes by default on every protocol (the facade's default
+    /// [Claude limits](super::SessionSpec::with_claude_limits) raise the Claude adapter's
+    /// own 60 seconds). Codex and ACP end with [`SessionFailure::ApprovalExpired`]; Claude
+    /// with [`SessionFailure::DeadlineExceeded`], because its adapter ends an expired
+    /// approval and a missed request deadline alike. Nothing is granted by expiry.
+    #[default]
+    Surface,
+    /// The facade denies each request as it delivers its event, and records the reply in
+    /// [`SessionEvent::auto_answer`](super::SessionEvent::auto_answer).
+    ///
+    /// A request that offers no deny choice, such as a Codex request with neither
+    /// `"decline"` nor `"cancel"`, can't be denied: `auto_answer` then holds
+    /// [`SessionError::DecisionNotOffered`], and the request stays pending, so the event's
+    /// token can still answer it, or it expires as under [`Surface`](Self::Surface). ACP
+    /// and Claude requests always offer a deny.
+    AutoDeny,
+    /// The facade allows each request as it delivers its event, once and only that
+    /// request. A request that doesn't offer a one-time allow is denied instead, as under
+    /// [`AutoDeny`](Self::AutoDeny).
+    AutoAllow,
+}
+
+impl ApprovalPolicy {
+    pub(super) fn decision(self) -> Option<Decision> {
+        match self {
+            Self::Surface => None,
+            Self::AutoDeny => Some(Decision::Deny),
+            Self::AutoAllow => Some(Decision::Allow),
+        }
+    }
+}
+
+/// The native capability behind a [`SessionApproval`]. Answering it directly bypasses
+/// the facade's choice of decisions but not the adapter's own checks.
+#[derive(Clone)]
+#[non_exhaustive]
+pub enum NativeApproval {
+    /// A Codex command or file approval.
+    Codex(codex::Approval),
+    /// An ACP `session/request_permission`.
+    Acp(acp::Permission),
+    /// A Claude `can_use_tool` request.
+    Claude(claude::Approval),
+}
+
+/// A single-use answer to one approval request, from [`SessionEvent::approval`](super::SessionEvent::approval).
+///
+/// [`allow`](Self::allow) and [`deny`](Self::deny) choose the matching one-time native
+/// decision:
+///
+/// | Protocol | Allow | Deny |
+/// |---|---|---|
+/// | Codex | `"accept"` | `"decline"`, else `"cancel"` |
+/// | ACP | the option of kind `allow_once` | the option of kind `reject_once`, else the native `cancelled` outcome |
+/// | Claude | allow with the request's own tool input | deny with the adapter's denial message |
+///
+/// A decision that isn't offered returns [`SessionError::DecisionNotOffered`] without
+/// using the token, and no `*_always` or session-wide choice is ever made. Clones share
+/// one native claim: once a reply is admitted, every clone is stale. An ended session,
+/// the end of the request's turn, the agent's own cancellation or expiry also make it
+/// stale. Dropping it sends nothing. Answers don't wait for the pipe.
+#[derive(Clone)]
+pub struct SessionApproval {
+    native: NativeApproval,
+}
+
+impl fmt::Debug for SessionApproval {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("SessionApproval(<redacted>)")
+    }
+}
+
+pub(super) enum Choice {
+    Codex(Value),
+    AcpSelect(String),
+    AcpCancel,
+    ClaudeAllow(Value),
+    ClaudeDeny,
+}
+
+impl SessionApproval {
+    pub(super) fn new(native: NativeApproval) -> Self {
+        Self { native }
+    }
+
+    /// The native request's parameters: Codex's `params`, ACP's `params` and Claude's
+    /// `request` object (`subtype`, `tool_name`, `input`, …). They can hold commands, paths
+    /// and file contents, so treat them as sensitive.
+    pub fn request(&self) -> &Value {
+        match &self.native {
+            NativeApproval::Codex(token) => &token.request().params,
+            NativeApproval::Acp(token) => token.request(),
+            NativeApproval::Claude(token) => {
+                let request = token.request();
+                request.get("request").unwrap_or(request)
+            }
+        }
+    }
+
+    /// When the request expires, measured from its arrival. Afterwards answers are
+    /// stale and the connection ends ([`ApprovalPolicy::Surface`]).
+    pub fn deadline(&self) -> Instant {
+        match &self.native {
+            NativeApproval::Codex(token) => token.request().deadline,
+            NativeApproval::Acp(token) => token.deadline(),
+            NativeApproval::Claude(token) => token.deadline(),
+        }
+    }
+
+    /// The native token, for provider-specific answers. Using it bypasses this type's
+    /// decision rules, not the adapter's own checks.
+    pub fn native(&self) -> &NativeApproval {
+        &self.native
+    }
+
+    /// Whether the request offers `decision`. It reads only the request, so a token that
+    /// has gone stale can still say yes.
+    pub fn offers(&self, decision: Decision) -> bool {
+        self.choice(decision).is_some()
+    }
+
+    /// Allows this one request. See [`answer`](Self::answer).
+    pub fn allow(&self) -> Result<ReplyTicket, SessionError> {
+        self.answer(Decision::Allow)
+    }
+
+    /// Refuses this one request. See [`answer`](Self::answer).
+    pub fn deny(&self) -> Result<ReplyTicket, SessionError> {
+        self.answer(Decision::Deny)
+    }
+
+    /// Answers with the native choice for `decision`, from the table on this type. The
+    /// ticket only observes writing the reply, not the tool's execution.
+    ///
+    /// # Errors
+    ///
+    /// [`SessionError::DecisionNotOffered`] without using the token, and
+    /// [`SessionError::StaleApproval`] for a token that can't be used any more.
+    /// [`SessionError::Closed`] and [`SessionError::Transport`] come from the adapter; a
+    /// full reply queue (`Transport(Error::QueueFull)`) leaves the token usable. An expired
+    /// Codex token also ends its connection, as the adapter does.
+    pub fn answer(&self, decision: Decision) -> Result<ReplyTicket, SessionError> {
+        let choice = self
+            .choice(decision)
+            .ok_or(SessionError::DecisionNotOffered)?;
+        let reply = match (&self.native, choice) {
+            (NativeApproval::Codex(token), Choice::Codex(decision)) => {
+                Reply::Codex(token.respond(decision)?)
+            }
+            (NativeApproval::Acp(token), Choice::AcpSelect(option)) => {
+                Reply::Acp(token.select(&option)?)
+            }
+            (NativeApproval::Acp(token), Choice::AcpCancel) => Reply::Acp(token.cancel()?),
+            (NativeApproval::Claude(token), Choice::ClaudeAllow(input)) => Reply::Claude(
+                token
+                    .respond(Some(&input), None)
+                    .map_err(claude_reply_error)?,
+            ),
+            (NativeApproval::Claude(token), Choice::ClaudeDeny) => {
+                Reply::Claude(token.respond(None, None).map_err(claude_reply_error)?)
+            }
+            _ => return Err(SessionError::DecisionNotOffered),
+        };
+        Ok(ReplyTicket(reply))
+    }
+
+    fn choice(&self, decision: Decision) -> Option<Choice> {
+        match &self.native {
+            NativeApproval::Codex(token) => {
+                codex_choice(&token.request().decisions(), decision).map(Choice::Codex)
+            }
+            NativeApproval::Acp(token) => acp_choice(token.request(), decision),
+            NativeApproval::Claude(token) => claude_choice(token.request(), decision),
+        }
+    }
+}
+
+/// `accept` to allow; `decline`, else `cancel`, to deny. Never `acceptForSession` or an
+/// amendment, which widen permission.
+pub(super) fn codex_choice(offered: &[Value], decision: Decision) -> Option<Value> {
+    let wanted: &[&str] = match decision {
+        Decision::Allow => &["accept"],
+        Decision::Deny => &["decline", "cancel"],
+    };
+    wanted
+        .iter()
+        .find(|choice| offered.iter().any(|offer| offer == **choice))
+        .map(|choice| Value::from(*choice))
+}
+
+/// By the option's spec-defined `kind`, never its ID, name or position. Never an
+/// `*_always` option.
+pub(super) fn acp_choice(params: &Value, decision: Decision) -> Option<Choice> {
+    let kind = match decision {
+        Decision::Allow => "allow_once",
+        Decision::Deny => "reject_once",
+    };
+    let option = params["options"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|option| option["kind"] == kind)
+        .and_then(|option| option["optionId"].as_str());
+    match (option, decision) {
+        (Some(id), _) => Some(Choice::AcpSelect(id.to_owned())),
+        (None, Decision::Deny) => Some(Choice::AcpCancel),
+        (None, Decision::Allow) => None,
+    }
+}
+
+/// Allow replays the request's own input object unchanged; without one, there's nothing
+/// to allow.
+pub(super) fn claude_choice(request: &Value, decision: Decision) -> Option<Choice> {
+    match decision {
+        Decision::Allow => request
+            .pointer("/request/input")
+            .filter(|input| input.is_object())
+            .cloned()
+            .map(Choice::ClaudeAllow),
+        Decision::Deny => Some(Choice::ClaudeDeny),
+    }
+}
+
+/// Claude's adapter says `Closed` for a token that isn't live any more.
+fn claude_reply_error(error: crate::Error) -> SessionError {
+    match error {
+        crate::Error::Closed => SessionError::StaleApproval,
+        error => SessionError::Transport(error),
+    }
+}
+
+enum Reply {
+    Codex(codex::ReplyTicket),
+    Acp(acp::RequestTicket),
+    Claude(claude::Ticket),
+}
+
+/// Observes writing one approval reply. Dropping it changes nothing.
+pub struct ReplyTicket(Reply);
+
+impl fmt::Debug for ReplyTicket {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("ReplyTicket").field(&self.outcome()).finish()
+    }
+}
+
+impl ReplyTicket {
+    /// The settled outcome, if any.
+    pub fn outcome(&self) -> Option<ReplyOutcome> {
+        match &self.0 {
+            Reply::Codex(ticket) => ticket.outcome().map(|o| codex_reply(&o)),
+            Reply::Acp(ticket) => ticket.outcome().map(|o| acp_reply(&o)),
+            Reply::Claude(ticket) => ticket.outcome().map(|o| claude_reply(&o)),
+        }
+    }
+
+    /// Blocks until the outcome or `deadline`. `None` is a timeout; it cancels nothing.
+    /// Use a blocking worker in async code, or [`wait_async`](Self::wait_async).
+    pub fn wait_until(&self, deadline: Instant) -> Option<ReplyOutcome> {
+        match &self.0 {
+            Reply::Codex(ticket) => ticket.wait_until(deadline).map(|o| codex_reply(&o)),
+            Reply::Acp(ticket) => ticket.wait_until(deadline).map(|o| acp_reply(&o)),
+            Reply::Claude(ticket) => ticket.wait_until(deadline).map(|o| claude_reply(&o)),
+        }
+    }
+
+    /// The outcome, without blocking a thread (feature `tokio`): the adapter wakes the
+    /// task when the reply is written or proven otherwise. It always settles: when the
+    /// write finishes, or when the session ends ([`Session::close`](super::Session::close),
+    /// Drop or a failure settle every ticket). Once settled, every call returns the same
+    /// outcome at once.
+    ///
+    /// Cancel-safe: dropping the future cancels nothing, and the reply is still written.
+    /// It spawns nothing and keeps nothing alive but the ticket.
+    #[cfg(feature = "tokio")]
+    pub async fn wait_async(&self) -> ReplyOutcome {
+        match &self.0 {
+            Reply::Codex(ticket) => codex_reply(&*ticket.completion().settled().await),
+            Reply::Acp(ticket) => acp_reply(&*ticket.completion().settled().await),
+            Reply::Claude(ticket) => claude_reply(&*ticket.completion().settled().await),
+        }
+    }
+}
+
+/// Whether an approval reply was written. Not the agent's acceptance or the tool's result.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ReplyOutcome {
+    /// Written and flushed to the agent.
+    Written,
+    /// Proven not written, because the session ended or the agent withdrew the request.
+    NotWritten(SessionFailure),
+    /// Not confirmed: it may have reached the agent. Never resend it.
+    Unknown(SessionFailure),
+}
+
+pub(super) fn codex_reply(outcome: &codex::ReplyOutcome) -> ReplyOutcome {
+    match outcome {
+        codex::ReplyOutcome::Written => ReplyOutcome::Written,
+        codex::ReplyOutcome::Unknown(failure) => ReplyOutcome::Unknown(failure.clone().into()),
+    }
+}
+
+pub(super) fn acp_reply(outcome: &acp::RequestOutcome) -> ReplyOutcome {
+    match outcome {
+        // A reply has no native response; any answer comes after the write.
+        acp::RequestOutcome::Written
+        | acp::RequestOutcome::Response(_)
+        | acp::RequestOutcome::RemoteError(_) => ReplyOutcome::Written,
+        acp::RequestOutcome::NotSent(failure) => ReplyOutcome::NotWritten(failure.clone().into()),
+        acp::RequestOutcome::OutcomeUnknown { failure, .. } => {
+            ReplyOutcome::Unknown(failure.clone().into())
+        }
+    }
+}
+
+pub(super) fn claude_reply(outcome: &claude::Outcome) -> ReplyOutcome {
+    match outcome {
+        claude::Outcome::Written | claude::Outcome::Response(_) => ReplyOutcome::Written,
+        claude::Outcome::Failed {
+            failure,
+            may_have_been_written: false,
+        } => ReplyOutcome::NotWritten((*failure).into()),
+        claude::Outcome::Failed { failure, .. } => ReplyOutcome::Unknown((*failure).into()),
+    }
+}
+
+/// What an automatic [`ApprovalPolicy`] answered, on the request's event.
+#[non_exhaustive]
+pub struct AutoAnswer {
+    /// The decision sent: the policy's, or [`Decision::Deny`] when
+    /// [`ApprovalPolicy::AutoAllow`] found no one-time allow.
+    pub decision: Decision,
+    /// The reply's write ticket, or why it couldn't be sent. After an error the request
+    /// is still pending: the event's token can answer it, or it expires.
+    pub reply: Result<ReplyTicket, SessionError>,
+}
+
+impl fmt::Debug for AutoAnswer {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AutoAnswer")
+            .field("decision", &self.decision)
+            .field("reply", &self.reply)
+            .finish()
+    }
+}
+
+/// Answers `approval` with `policy`'s decision, falling back from allow to deny.
+pub(super) fn auto_answer(
+    approval: &SessionApproval,
+    policy: ApprovalPolicy,
+) -> Option<AutoAnswer> {
+    let mut decision = policy.decision()?;
+    if decision == Decision::Allow && !approval.offers(Decision::Allow) {
+        decision = Decision::Deny;
+    }
+    Some(AutoAnswer {
+        decision,
+        reply: approval.answer(decision),
+    })
+}

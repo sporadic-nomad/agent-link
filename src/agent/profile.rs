@@ -633,6 +633,27 @@ impl fmt::Debug for RpcLaunch {
     }
 }
 
+/// The native protocol that a profile's stdio launch speaks, from
+/// [`AgentProfile::rpc_protocol`].
+///
+/// It names which native adapter can drive the launch: [`CodexAppServer`](Self::CodexAppServer)
+/// for `codex::CodexAppServer`, [`Acp`](Self::Acp) for `acp::AcpClient` and
+/// [`ClaudeStreamJson`](Self::ClaudeStreamJson) for `claude::ClaudeSession` (features
+/// `codex`, `acp` and `claude`; the `session` feature's `session::Session` drives all three).
+/// It is a declaration, not evidence that an installed CLI speaks it: see
+/// [`AgentProfile::compatibility`] for evidence. Always available, whatever adapters are
+/// compiled. New protocols may be added.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum RpcProtocol {
+    /// Codex app-server v2 JSON-RPC over stdio (`codex app-server`).
+    CodexAppServer,
+    /// Agent Client Protocol stable v1 over stdio, such as `opencode acp` or `agy acp`.
+    Acp,
+    /// Claude Code's persistent stream-json control protocol.
+    ClaudeStreamJson,
+}
+
 /// One agent CLI: its screens and how to start it.
 ///
 /// Screen checks take text, not a screen: either the visible screen's rows joined by `\n`,
@@ -1084,6 +1105,21 @@ pub trait AgentProfile: Send + Sync {
     /// Default: none.
     fn rpc_overrides(&self) -> RpcOverrides {
         RpcOverrides::default()
+    }
+
+    /// The native protocol that [`rpc_launch_with_options`](Self::rpc_launch_with_options)
+    /// starts, if a native adapter can drive it. `None` (the default) means the launch is
+    /// plain JSON lines, or there is none, so the `session` feature's facade refuses the
+    /// profile before starting anything.
+    ///
+    /// Built-ins: `codex` is [`RpcProtocol::CodexAppServer`], `opencode` and `antigravity`
+    /// are [`RpcProtocol::Acp`], `claude` is [`RpcProtocol::ClaudeStreamJson`], and `pi` and
+    /// `cursor` have none. A host profile can declare one, for example for another CLI that
+    /// speaks ACP. Declare it only if the launch speaks that protocol on stdio as soon as it
+    /// starts. For the built-in `claude` id, the facade uses the adapter's own launch
+    /// (`claude::launch_with_options`) instead of this profile's.
+    fn rpc_protocol(&self) -> Option<RpcProtocol> {
+        None
     }
 
     /// Convenience launch with default unattended permissions (YOLO or equivalent).

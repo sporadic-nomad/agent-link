@@ -9,7 +9,8 @@ python3 scripts/check.py --skip-tests
 ```
 
 The static checks run formatting, feature checks (including isolated `claude`,
-`claude,tokio`, and `tools` with each native adapter), Clippy, default-feature and `turns`-only core rustdoc and all-feature workspace rustdoc. Tests use real
+`claude,tokio`, `tools` with each native adapter, and `session` alone and with
+`tokio`, `approvals` and `tools`), Clippy, default-feature and `turns`-only core rustdoc and all-feature workspace rustdoc. Tests use real
 local shells and a scripted agent; no account credentials or live API calls are needed.
 The `test-support` feature enables that helper executable and the integration tests
 that use it. Applications should leave it disabled.
@@ -178,6 +179,31 @@ network dependency or part of the published core archive. See [HTTP contracts](d
 The shared static gate checks `approvals` alone and with each native adapter without
 default features; the all-features MSRV gate includes approval callbacks. Callback
 regressions use synthetic state and offline pipes; they do not establish live CLI support.
+
+The `session` facade runs one test body per scenario against all three native protocols,
+through the built-in profiles' own launches and the fake agent's session peer. Run it,
+its unit tests and the adapter targets that a facade change touches:
+
+```sh
+cargo test --locked --features session --lib session:: -- --test-threads=1
+cargo test --locked --features session,test-support --test session_facade -- --test-threads=1
+```
+
+Its async waits (with `tokio`) have their own unit tests and target, with the same peer:
+
+```sh
+cargo test --locked --features session,tokio --lib -- --test-threads=1 protocol::async_tests session::
+cargo test --locked --features session,tokio,test-support --test session_async -- --test-threads=1
+```
+
+The `session_prompt` example makes real API calls, so tests only compile it.
+`tests/example_behaviors.rs` runs its turn offline against the same peer, and
+`tests/readme.rs` checks its README excerpts:
+
+```sh
+cargo test --locked --all-features --test example_behaviors -- --test-threads=1
+cargo test --locked --all-features --test readme -- --test-threads=1
+```
 
 HTTP shutdown may wait for synchronous core recovery-boundary processing; socket
 deadlines do not bound that lock wait. Daemon tests establish Unix local behavior,

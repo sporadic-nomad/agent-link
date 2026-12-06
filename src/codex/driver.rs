@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 use crossbeam_channel::Receiver;
 use serde_json::{Value, json};
 
-use crate::portable::{EventContext, EventKind, Provider};
+use crate::portable::{EventContext, EventKind, EventV1, Provider, RequestId};
 use crate::protocol::lock;
 use crate::rpc::{RpcChild, RpcEvent, RpcWriteOutcome, RpcWriteStatus};
 
@@ -337,6 +337,7 @@ pub(super) fn ingress(shared: &Arc<Shared>, seq: u64, line: &str) -> Result<(), 
                 portable,
                 native,
                 approval,
+                turn_start: None,
             },
             bytes,
         ) {
@@ -356,12 +357,18 @@ pub(super) fn ingress(shared: &Arc<Shared>, seq: u64, line: &str) -> Result<(), 
                 return Err(Failure::Protocol);
             }
         }
-        response(shared, seq, id, &value)
+        response(shared, seq, id, &value, bytes)
     }
 }
 
-fn response(shared: &Shared, seq: u64, id: &Value, value: &Value) -> Result<(), Failure> {
-    let (completion, outcome) = {
+fn response(
+    shared: &Shared,
+    seq: u64,
+    id: &Value,
+    value: &Arc<Value>,
+    bytes: usize,
+) -> Result<(), Failure> {
+    let (completion, outcome, published) = {
         let mut state = lock(&shared.state);
         if state.snapshot.failure.is_some() {
             return Ok(());
@@ -418,12 +425,81 @@ fn response(shared: &Shared, seq: u64, id: &Value, value: &Value) -> Result<(), 
         p.responded = true;
         // Shutdown can publish this same outcome if it races the finish below.
         p.request_outcome = Some(outcome.clone());
-        (p.request.clone(), outcome)
+        let completion = p.request.clone();
+        let published = (shared.turn_start_responses && matches!(action, Action::TurnStart))
+            .then(|| turn_start_event(shared, &state, seq, id, value, &outcome, bytes));
+        (completion, outcome, published)
     };
     if let Some(completion) = completion {
         completion.finish(outcome);
     }
+    // Like ACP's responses: the outcome commits before the event is published.
+    if let Some((event, bytes)) = published {
+        if !shared.events.push(event, bytes) {
+            return Err(Failure::ConsumerLagged);
+        }
+    }
     Ok(())
+}
+
+/// The `turn/start` response as an event, for the session facade. It records, in stream
+/// order, whether the turn was refused or had already ended.
+fn turn_start_event(
+    shared: &Shared,
+    state: &State,
+    seq: u64,
+    id: &Value,
+    value: &Arc<Value>,
+    outcome: &RequestOutcome,
+    bytes: usize,
+) -> (CodexEvent, usize) {
+    let (rejected, turn_id) = match outcome {
+        RequestOutcome::Response(result) => (
+            false,
+            result
+                .pointer("/turn/id")
+                .and_then(Value::as_str)
+                .map(str::to_owned),
+        ),
+        _ => (true, None),
+    };
+    // `terminal_turns` holds every terminal identity since this start was admitted,
+    // including one that the response itself reported.
+    let terminal = turn_id
+        .as_ref()
+        .filter(|turn| state.terminal_turns.contains(*turn))
+        .map(|turn| {
+            let last = state.snapshot.last_turn.as_ref();
+            last.filter(|last| &last.turn_id == turn)
+                .map_or(TurnStatus::Unknown, |last| last.status)
+        });
+    let portable = EventV1 {
+        context: EventContext {
+            provider: Provider::Codex,
+            generation: shared.generation,
+            seq,
+            session_id: state.snapshot.thread_id.clone(),
+            turn_id: turn_id.clone(),
+            item_id: None,
+            request_id: id.as_str().map(|id| RequestId::String(id.into())),
+        },
+        native_method: "turn/start".into(),
+        kind: EventKind::Other,
+    };
+    let bytes = bytes.saturating_add(portable.retained_bytes());
+    let event = CodexEvent {
+        generation: shared.generation,
+        seq,
+        portable,
+        native: (shared.native_events == NativeEvents::Retain).then(|| Arc::clone(value)),
+        approval: None,
+        turn_start: Some(TurnStartResponse {
+            rejected,
+            turn_id,
+            terminal,
+        }),
+    };
+    (event, bytes)
 }
 
 fn bind_thread(state: &mut State, id: &str) -> Result<(), Failure> {

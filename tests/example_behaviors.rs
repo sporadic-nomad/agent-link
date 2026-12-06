@@ -9,6 +9,10 @@ mod common;
 #[allow(dead_code)]
 #[path = "../examples/pty_recovery_observers.rs"]
 mod pty_recovery_observers;
+#[cfg(feature = "session")]
+#[allow(dead_code)]
+#[path = "../examples/session_prompt.rs"]
+mod session_prompt;
 #[cfg(feature = "tokio")]
 #[allow(dead_code)]
 #[path = "../examples/tokio_shell.rs"]
@@ -94,6 +98,11 @@ fn peer_spec(home: &std::path::Path, protocol: &str, scene: &str) -> RpcSpawnSpe
         common::fake_agent_path().to_str().unwrap(),
         &[protocol, scene],
     );
+    isolated_spec(launch, home)
+}
+
+/// `launch` in `home`, through `/bin/sh`, with only the variables that it needs.
+fn isolated_spec(launch: RpcLaunch, home: &std::path::Path) -> RpcSpawnSpec {
     let mut spec = RpcSpawnSpec::new(launch, home);
     spec.shell = Some("/bin/sh".into());
     spec.env.inherit = false;
@@ -242,6 +251,175 @@ fn claude_example_keeps_successful_result_before_late_eof() {
             .contains("Turn completed: Completed")
     );
     assert!(session.snapshot().last_result.is_some());
+}
+
+/// The built-in profile's own launch, with `extra` arguments, and the fake agent's session
+/// peer as its program, playing `scene` (`tests/support/fake_agent/session_peer.rs`).
+#[cfg(feature = "session")]
+fn session_spec(
+    home: &std::path::Path,
+    profile: &str,
+    scene: &str,
+    extra: &[&str],
+) -> agent_link::session::SessionSpec {
+    use agent_link::agent::{ProfileRegistry, RpcLaunchOptions};
+    use agent_link::session::{SessionSpec, profile_launch};
+
+    let profile = ProfileRegistry::builtin().get(profile).unwrap();
+    let options = RpcLaunchOptions::default()
+        .with_launcher_override(common::fake_agent_path().to_str().unwrap());
+    let (mut launch, protocol) = profile_launch(profile.as_ref(), &options).unwrap();
+    launch.args.extend(extra.iter().map(|arg| arg.to_string()));
+    let mut spec = isolated_spec(launch, home);
+    spec.env.set("AGENT_LINK_TEST_SESSION", scene);
+    SessionSpec::from_spawn(spec, protocol)
+}
+
+/// One built-in profile per native protocol, and the session that the peer reports.
+#[cfg(feature = "session")]
+const SESSION_PROFILES: [(&str, &str); 3] = [
+    ("codex", "t"),
+    ("opencode", "s"),
+    ("claude", "provider-session"),
+];
+
+/// Runs the session example's whole turn against the peer: its output, or its error.
+#[cfg(feature = "session")]
+fn session_example(profile: &str, prompt: &str) -> Result<(String, Option<String>), String> {
+    session_example_with(profile, prompt, &[])
+}
+
+/// [`session_example`] with `extra` arguments on the profile's launch.
+#[cfg(feature = "session")]
+fn session_example_with(
+    profile: &str,
+    prompt: &str,
+    extra: &[&str],
+) -> Result<(String, Option<String>), String> {
+    let home = tempfile::tempdir().unwrap();
+    let mut output = Vec::new();
+    let spec = session_spec(home.path(), profile, "session", extra);
+    let result = session_prompt::run(spec, prompt, &mut output);
+    let output = String::from_utf8(output).unwrap();
+    result
+        .map(|id| (output, id))
+        .map_err(|error| error.to_string())
+}
+
+/// Claude with partial messages, which the facade's own launch doesn't ask for.
+#[cfg(feature = "session")]
+const PARTIAL: &[&str] = &["--include-partial-messages"];
+
+#[cfg(feature = "session")]
+#[test]
+fn session_example_prints_each_protocols_reply_through_one_code_path() {
+    for (profile, known) in SESSION_PROFILES {
+        let (output, id) = session_example(profile, "hello").unwrap();
+        // Codex streams deltas then a snapshot, ACP deltas, Claude each message whole:
+        // each reply's text is printed once.
+        let reply = output.split_once('\n').unwrap().1;
+        assert_eq!(reply, "hi\nTurn completed\n", "{profile}: {output}");
+        // A new Claude session reports its ID with its first turn.
+        assert_eq!(id.as_deref(), Some(known), "{profile}");
+    }
+    let (output, _) = session_example_with("claude", "hello", PARTIAL).unwrap();
+    assert_eq!(output, "Ready: ClaudeStreamJson\nhi\nTurn completed\n");
+}
+
+#[cfg(feature = "session")]
+#[test]
+fn session_example_prints_each_reply_item_once_on_its_own_line() {
+    // Two items, streamed in pieces, with a tool call between them.
+    for (profile, _) in SESSION_PROFILES {
+        let (output, _) = session_example(profile, "story").unwrap();
+        let reply = output.split_once('\n').unwrap().1;
+        assert_eq!(
+            reply, "Hello\nWorld\nTurn completed\n",
+            "{profile}: {output}"
+        );
+    }
+    for prompt in ["story", "blocks"] {
+        let (output, _) = session_example_with("claude", prompt, PARTIAL).unwrap();
+        assert_eq!(
+            output, "Ready: ClaudeStreamJson\nHello\nWorld\nTurn completed\n",
+            "{prompt}"
+        );
+    }
+    // A snapshot that its deltas didn't lead up to starts the item again on a new line.
+    let (output, _) = session_example("codex", "rewrite").unwrap();
+    assert_eq!(
+        output,
+        "Ready: CodexAppServer\ndraft\nfinal\nTurn completed\n"
+    );
+}
+
+#[cfg(feature = "session")]
+#[test]
+fn session_example_denies_approval_requests_visibly() {
+    for (profile, _) in SESSION_PROFILES {
+        let (output, _) = session_example(profile, "approve").unwrap();
+        // The peer's text says which one-time decision it received.
+        assert!(
+            output.ends_with("[denied an approval request]\ndenied\nTurn completed\n"),
+            "{profile}: {output}"
+        );
+    }
+}
+
+#[cfg(feature = "session")]
+#[test]
+fn session_example_reports_unsuccessful_and_unfinished_turns() {
+    for (profile, _) in SESSION_PROFILES {
+        let error = session_example(profile, "reject").unwrap_err();
+        // Codex and ACP refuse the turn; Claude ends it with an error result.
+        let expected = match profile {
+            "claude" => "status: Failed, rejected: false",
+            _ => "status: Failed, rejected: true",
+        };
+        assert!(error.contains(expected), "{profile}: {error}");
+        assert!(error.contains("do not automatically resend"), "{error}");
+
+        // The agent exits mid-turn: no turn end, and the failure is reported.
+        let error = session_example(profile, "exit").unwrap_err();
+        assert!(
+            error.contains("session ended before the turn did: agent connection reached EOF"),
+            "{profile}: {error}"
+        );
+    }
+    // A profile without a native protocol is refused before anything starts.
+    let home = tempfile::tempdir().unwrap();
+    let profile = agent_link::agent::ProfileRegistry::builtin()
+        .get("pi")
+        .unwrap();
+    let spec = agent_link::session::SessionSpec::from_profile(profile, home.path());
+    let mut output = Vec::new();
+    let error = session_prompt::run(spec, "hello", &mut output).unwrap_err();
+    assert!(
+        matches!(
+            error.downcast_ref::<agent_link::session::SessionError>(),
+            Some(agent_link::session::SessionError::Unsupported)
+        ),
+        "{error}"
+    );
+    assert!(output.is_empty());
+    assert_eq!(std::fs::read_dir(home.path()).unwrap().count(), 0);
+}
+
+#[cfg(feature = "session")]
+#[test]
+fn session_example_prints_only_the_root_threads_reply() {
+    // The peer's Codex subagent says `child` on another thread, then the root says `root`.
+    let (output, _) = session_example("codex", "subagent").unwrap();
+    assert_eq!(output, "Ready: CodexAppServer\nroot\nTurn completed\n");
+}
+
+#[cfg(feature = "session")]
+#[test]
+fn session_example_prints_a_snapshot_only_where_its_deltas_left_off() {
+    // Codex repeats the streamed `hi` as its item's snapshot, then sends an item `whole`
+    // only as a snapshot. Each text is printed once, each item on its own line.
+    let (output, _) = session_example("codex", "snapshot").unwrap();
+    assert_eq!(output, "Ready: CodexAppServer\nhi\nwhole\nTurn completed\n");
 }
 
 #[cfg(unix)]

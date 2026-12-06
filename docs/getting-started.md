@@ -24,6 +24,10 @@ agent-link = "0.4"
 
 # Add headless stdio RPC, CLI probes, or Tokio adapters
 # agent-link = { version = "0.4", features = ["rpc", "probe", "tokio"] }
+
+# Drive Codex, Claude and ACP agents through one API, blocking or awaited
+# agent-link = { version = "0.4", features = ["session"] }
+# agent-link = { version = "0.4", features = ["session", "tokio"] }
 ```
 
 For development, use `{ path = "../agent-link" }` or
@@ -150,7 +154,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 ## Recipe 3: Run a Headless JSON-Lines Child (`rpc`)
 
-When you want structured stdio without a PTY, enable the `rpc` feature and use `RpcChild` (or a higher-level native adapter like `codex`, `acp`, or `claude`).
+When you want structured stdio without a PTY, enable the `rpc` feature and use `RpcChild`. To drive Codex, Claude or an ACP agent (OpenCode, Antigravity), use the `session` feature's [unified session](sessions.md) instead, or one of its native adapters (`codex`, `acp`, `claude`).
 
 The following transport-only example uses `cat` as a peer and needs no agent account. On Windows, put `cat` on `PATH` (for example, Git for Windows's `usr\bin`). Complete example: [`examples/rpc_child.rs`](../examples/rpc_child.rs) (`cargo run -p agent-link --example rpc_child --features rpc`).
 
@@ -202,4 +206,5 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 - Learn about PTY lifecycle, screen parsing, and environment isolation in [PTY & Screen](pty-and-screen.md).
 - Dive into startup steering, delivery tickets, and custom profiles in [Agents & Delivery](agents-and-delivery.md).
+- Drive Codex, Claude and ACP agents through one API in [Unified Sessions](sessions.md) (runnable: [`examples/session_prompt.rs`](../examples/session_prompt.rs)).
 - See native adapters (`codex`, `acp`, `claude`) in [RPC & Native Adapters](rpc-and-native-adapters.md).

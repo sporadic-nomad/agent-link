@@ -9,6 +9,11 @@
 //!   `AgentTerminal::send_async` is `send` plus that.
 //! - `recv` and `status_change` on `agent::turns::TurnReceiver` and `TranscriptReceiver`
 //!   (feature `turns`) await turn observations; they live with those receivers.
+//! - `wait_async` on `session::ReadyTicket` and `session::ReplyTicket`, and `recv` and
+//!   `poll_recv` on `session::SessionEvents` (feature `session`), await the session
+//!   facade's readiness, approval replies and events; they live with those types. They
+//!   add no thread or bridge buffer: the adapters wake the task, and the events come
+//!   straight from the adapter's own bounded queue.
 //! - `kill_async` on [`Terminal`], `AgentTerminal` and `RpcChild` (feature `rpc`) runs the
 //!   blocking teardown on Tokio's blocking pool.
 //!

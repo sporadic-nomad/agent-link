@@ -18,6 +18,12 @@ fn harness(limits: CodexLimits) -> (CodexAppServer, CodexEvents) {
     })
 }
 fn harness_with_options(options: CodexOptions) -> (CodexAppServer, CodexEvents) {
+    harness_publishing(options, false)
+}
+fn harness_publishing(
+    options: CodexOptions,
+    turn_start_responses: bool,
+) -> (CodexAppServer, CodexEvents) {
     let limits = options.limits;
     validate_limits(limits).unwrap();
     let (wake, _) = bounded(1);
@@ -30,6 +36,7 @@ fn harness_with_options(options: CodexOptions) -> (CodexAppServer, CodexEvents) 
         wake,
         cleanup: Mutex::new(None),
         dispatcher_finished: std::sync::atomic::AtomicBool::new(false),
+        turn_start_responses,
     });
     let events = CodexEvents(Arc::clone(&shared.events));
     (CodexAppServer { shared }, events)
@@ -1692,4 +1699,87 @@ fn input_closure_skips_initialized_notification_after_late_initialize_response()
     ));
     assert!(app.snapshot().initialized);
     assert_eq!(app.failure(), Some(Failure::Eof));
+}
+
+#[test]
+fn turn_start_responses_are_published_in_order_only_when_requested() {
+    let started = |app: &CodexAppServer, events: &CodexEvents| {
+        let ticket = app.turn_start("x", deadline()).unwrap();
+        publish(app, &ticket);
+        assert!(events.recv_until(Instant::now()).is_none());
+        ticket
+    };
+    // The public adapter never publishes a response.
+    let (app, events) = ready(CodexLimits::default());
+    let ticket = started(&app, &events);
+    response(
+        &app,
+        &ticket,
+        json!({"turn":{"id":"a","status":"inProgress"}}),
+    );
+    assert!(events.recv_until(Instant::now()).is_none());
+
+    let (app, events) = harness_publishing(CodexOptions::default(), true);
+    let ticket = app.initialize("test", "1", deadline()).unwrap();
+    response(&app, &ticket, json!({"userAgent":"fixture"}));
+    let ticket = app.thread_start(json!({}), deadline()).unwrap();
+    response(&app, &ticket, json!({"thread":{"id":"t","turns":[]}}));
+    assert!(
+        events.recv_until(Instant::now()).is_none(),
+        "only turn/start"
+    );
+    let next = |expected: Option<(&str, bool, Option<TurnStatus>)>| {
+        let event = events.recv_until(Instant::now()).unwrap();
+        match (expected, event.turn_start) {
+            (None, None) => assert_eq!(event.portable.native_method, "turn/completed"),
+            (Some((turn, rejected, terminal)), Some(seen)) => {
+                assert_eq!(event.portable.native_method, "turn/start");
+                assert!(event.portable.kind == crate::portable::EventKind::Other);
+                assert_eq!(event.portable.context.session_id.as_deref(), Some("t"));
+                assert_eq!(seen.turn_id.as_deref(), (!turn.is_empty()).then_some(turn));
+                assert_eq!((seen.rejected, seen.terminal), (rejected, terminal));
+            }
+            (expected, seen) => panic!("{expected:?} but {seen:?}"),
+        }
+    };
+    // A refusal settles its ticket first, and is the only trace of the turn.
+    let ticket = started(&app, &events);
+    ingress(
+        &app,
+        json!({"id":ticket.id(),"error":{"code":-1,"message":"private"}}),
+    );
+    assert!(matches!(
+        &*ticket.outcome().unwrap(),
+        RequestOutcome::RemoteError(_)
+    ));
+    next(Some(("", true, None)));
+    // A terminal notification before the response: the response says the turn is over.
+    let ticket = started(&app, &events);
+    turn(&app, "turn/completed", "b", "failed");
+    next(None);
+    response(
+        &app,
+        &ticket,
+        json!({"turn":{"id":"b","status":"inProgress"}}),
+    );
+    next(Some(("b", false, Some(TurnStatus::Failed))));
+    // A response that is terminal itself.
+    let ticket = started(&app, &events);
+    response(
+        &app,
+        &ticket,
+        json!({"turn":{"id":"c","status":"interrupted"}}),
+    );
+    next(Some(("c", false, Some(TurnStatus::Interrupted))));
+    // An active turn ends later, on its own notification.
+    let ticket = started(&app, &events);
+    response(
+        &app,
+        &ticket,
+        json!({"turn":{"id":"d","status":"inProgress"}}),
+    );
+    next(Some(("d", false, None)));
+    turn(&app, "turn/completed", "d", "completed");
+    next(None);
+    assert!(app.failure().is_none());
 }

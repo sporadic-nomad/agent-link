@@ -243,6 +243,12 @@ impl Ticket {
     pub fn wait_until(&self, deadline: Instant) -> Option<Arc<Outcome>> {
         self.0.wait_until(deadline)
     }
+
+    /// The completion, for the session facade's async reply tickets.
+    #[cfg(all(feature = "session", feature = "tokio"))]
+    pub(crate) fn completion(&self) -> &Completion<Outcome> {
+        &self.0
+    }
 }
 /// Latest provider observations; absence never means idle or quiescent.
 #[derive(Clone, Default)]
@@ -278,6 +284,20 @@ impl Events {
     pub fn recv_until(&self, deadline: Instant) -> Option<Event> {
         self.0.recv_until(deadline)
     }
+
+    /// Refuses further publication, so the next event fails the session with
+    /// [`Failure::Overload`], as a dropped Codex receiver does. Queued events stay readable.
+    /// For the session facade's dropped receiver.
+    #[cfg(feature = "session")]
+    pub(crate) fn close(&self) {
+        self.0.close();
+    }
+
+    /// The queue, for the session facade's async receive.
+    #[cfg(all(feature = "session", feature = "tokio"))]
+    pub(crate) fn queue(&self) -> &Queue<Event> {
+        &self.0
+    }
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Action {
@@ -306,8 +326,11 @@ struct Permission {
 #[derive(Default)]
 struct State {
     snapshot: Snapshot,
-    // `Failure::Transport` can't say why. Read by model lookups only.
-    #[cfg_attr(not(feature = "probe-models"), allow(dead_code))]
+    // `Failure::Transport` can't say why. Read by model lookups and the session facade.
+    #[cfg_attr(
+        not(any(feature = "probe-models", feature = "session")),
+        allow(dead_code)
+    )]
     transport_error: Option<RpcTransportError>,
     next: u64,
     initializing: bool,
@@ -640,7 +663,7 @@ impl ClaudeSession {
         self.shared.dispatcher_finished.load(Ordering::Acquire)
     }
     /// Why the transport failed, if it did.
-    #[cfg(feature = "probe-models")]
+    #[cfg(any(feature = "probe-models", feature = "session"))]
     pub(crate) fn transport_error(&self) -> Option<RpcTransportError> {
         lock(&self.shared.state).transport_error.clone()
     }

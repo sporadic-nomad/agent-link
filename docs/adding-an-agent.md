@@ -32,7 +32,7 @@ settings ones.
 | --- | --- | --- |
 | Name | `id`, `display_name`, `homepage`, `launchers` | The ID is also the driver's ID (up to 47 characters). `launchers` are the programs to look for, in order |
 | Terminal | `dialog`, `input_ready`, `launch`, `model_args`, `options_end`, `reset_command`, `signals` | Return `false` from `supports_managed_pty` if the CLI has no usable terminal |
-| Stdio | `rpc_launch_with_options`, `rpc_overrides` | Build the `RpcLaunch` directly. **Never call the default `rpc_launch` from it**: they would call each other until the stack overflows |
+| Stdio | `rpc_launch_with_options`, `rpc_overrides`, `rpc_protocol` | Build the `RpcLaunch` directly. **Never call the default `rpc_launch` from it**: they would call each other until the stack overflows. See [Native protocol](#native-protocol) |
 | Model | `model_args`, `efforts`, `default_model_alias` | See [Efforts](#efforts) |
 | Access | `launch`, `rpc_launch_with_options` | Map `Permissions::Unattended`, `AgentDefault` and `Custom` to the CLI's flags. See [Permission Defaults](permissions-and-probes.md#permission-defaults-permissions) |
 | Sign-in | `login_check`, `sign_in_markers`, `sign_in_command` | A check is signed in when it exits 0, signed out when it fails and prints the `signed_out_marker`, and unknown otherwise. Return `None` if the CLI has no such command |
@@ -49,6 +49,21 @@ settings ones.
   Override `options_end` if one of the CLI's options can take `--` as its value.
 - **A profile that wraps another must pass on `leaves_dialog_to_user`**, and every fact it
   wants to keep. Wrapping or replacing a built-in doesn't inherit its evidence.
+
+### Native protocol
+
+`rpc_protocol()` declares which native protocol the stdio launch speaks:
+`RpcProtocol::CodexAppServer`, `Acp` or `ClaudeStreamJson`. The
+[session facade](sessions.md) reads it to choose the adapter, and refuses a profile that
+returns `None` (the default) before starting anything, as it does `pi` and `cursor`.
+
+- **Declare one only if the launch speaks that protocol on stdio as soon as it starts.**
+  The facade checks nothing about the launch; one that doesn't speak it fails the
+  handshake.
+- **It's a declaration, not evidence** that an installed CLI speaks the protocol. Record
+  evidence in `compatibility()` ([step 2](#2-record-compatibility-evidence)).
+- For a profile whose ID is `claude`, the facade starts `claude::launch_with_options`, not
+  the profile's own launch. Any other ID gets its own `rpc_launch_with_options`.
 
 ### Efforts
 
@@ -242,6 +257,7 @@ fail. See [Testing Conventions](recipes-and-troubleshooting.md#testing-conventio
 | Driver and fields | `config/tests/drivers.rs`, `config/tests/contract.rs` | The descriptor, its transports, efforts and fields, and the settings JSON |
 | MCP | `tests/tool_attachments.rs`, `config/tests/mcp.rs` | What each backend gets and refuses, and which transports offer it |
 | Protocol | `tests/support/fake_agent/` | A scripted stand-in for the CLI (`test-support` feature) |
+| Native protocol | `src/session/tests.rs`, `tests/session_facade.rs` | Each built-in's `rpc_protocol` and `profile_launch`, and the session facade's scenarios through a profile's own launch with the fake agent's session peer |
 | Live checks | `tests/*_live.rs`, `#[ignore]` | The real CLI. **These use real accounts and can write the CLI's own files**, so run them only on purpose, in an isolated environment |
 
 Then run the routine checks from the repository's root:

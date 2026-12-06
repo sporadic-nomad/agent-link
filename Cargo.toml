@@ -22,7 +22,7 @@ resolver = "3"
 # docs.rs documents the default features only unless told otherwise; `codex`, `claude`, `rpc`, `probe`,
 # `probe-models` and `tokio` items must show too.
 [package.metadata.docs.rs]
-features = ["acp", "claude", "codex", "rpc", "probe", "probe-models", "serde", "tokio", "observers", "transcript", "approvals", "tools", "turns", "questions"]
+features = ["acp", "claude", "codex", "session", "rpc", "probe", "probe-models", "serde", "tokio", "observers", "transcript", "approvals", "tools", "turns", "questions"]
 
 [features]
 default = ["screen", "agent"]
@@ -49,6 +49,9 @@ codex = ["rpc", "dep:serde_json"]
 acp = ["rpc", "dep:serde_json"]
 # Persistent Claude stream-json sessions; independent custom control protocol.
 claude = ["rpc", "dep:serde_json"]
+# One facade over the three native adapters: the profile's declared protocol, the
+# handshake, one readiness ticket, turn ends and unified approvals. No new dependency.
+session = ["codex", "acp", "claude"]
 # Installed / signed-in checks for agent CLIs.
 probe = ["agent"]    # probe_agents takes AgentProfile values
 # Model lookups. Separate, so that `probe` needs neither adapter. `tempfile` makes each
@@ -255,6 +258,11 @@ required-features = ["acp"]
 name = "claude_session"
 required-features = ["claude"]
 
+# A real turn on any profile with a native protocol; tests only compile it.
+[[example]]
+name = "session_prompt"
+required-features = ["session"]
+
 [[example]]
 name = "probe_agents"
 required-features = ["probe"]
@@ -282,6 +290,16 @@ required-features = ["acp", "test-support"]
 [[test]]
 name = "claude_adapter"
 required-features = ["claude", "test-support"]
+
+# One generic body per scenario, run against all three native protocols.
+[[test]]
+name = "session_facade"
+required-features = ["session", "test-support"]
+
+# The session facade's async waits, with the same peer and one body per scenario.
+[[test]]
+name = "session_async"
+required-features = ["session", "tokio", "test-support"]
 
 # Opt-in checks of installed agent CLIs; its offline tests cover their privacy rules.
 [[test]]

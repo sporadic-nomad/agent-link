@@ -1,0 +1,1013 @@
+//! One code path for every profile with a native adapter (`session` feature).
+//!
+//! [`Session`] drives Codex app-server, ACP and Claude stream-json through the
+//! [`codex`], [`acp`] and [`claude`] adapters,
+//! chosen by the profile's [`AgentProfile::rpc_protocol`](crate::agent::AgentProfile::rpc_protocol)
+//! or given with a prepared spawn. It performs the handshake, reports readiness once,
+//! marks the event that ends each turn and turns approvals into one single-use token.
+//! The adapters keep their own semantics and limits; [`Session::native`] reaches them.
+//!
+//! ```no_run
+//! use std::time::{Duration, Instant};
+//! use agent_link::agent::ProfileRegistry;
+//! use agent_link::session::{Session, SessionSpec};
+//!
+//! let profile = ProfileRegistry::builtin().get("codex").expect("built-in");
+//! let (session, events) = Session::spawn(SessionSpec::from_profile(profile, "/path/to/project"))?;
+//! let soon = || Instant::now() + Duration::from_secs(120);
+//! // Without reading events meanwhile: see Lifecycle for an ACP resume that loads history.
+//! session.ready().wait_until(soon()).expect("handshake finished")?;
+//! session.send("Summarise the README", soon())?;
+//! while let Some(event) = events.recv_until(soon()) {
+//!     if let Some(reply) = event.reply() {
+//!         print!("{}", reply.text); // each reply item's text once, on every protocol
+//!     }
+//!     if let Some(approval) = &event.approval {
+//!         approval.deny()?;
+//!     }
+//!     if event.turn_end.is_some() {
+//!         break; // `send` is admitted again.
+//!     }
+//! }
+//! # Ok::<(), Box<dyn std::error::Error>>(())
+//! ```
+//!
+//! # Lifecycle
+//!
+//! [`Session::spawn`] checks the spec, starts the child and returns at once. A
+//! short-lived helper thread sends the handshake: Codex `initialize`, then
+//! `thread/start` or `thread/resume`; ACP `initialize`, then `session/new`,
+//! `session/resume` or `session/load`; Claude `initialize`. It waits only on request
+//! tickets, so it finishes whether or not events are read, and reading events never
+//! waits for it. [`Session::ready`] reports the result once: the session's protocol and
+//! native ID, or why it failed. The thread exits then, or as soon as the session closes.
+//!
+//! Events still queue during the handshake within the adapter's event budget, so read
+//! them: an ACP `session/load` that replays more history than that budget holds before
+//! its response ends the connection with [`SessionFailure::ConsumerLagged`].
+//!
+//! # Turns
+//!
+//! [`Session::send`] starts one turn and never queues: before readiness it returns
+//! [`SessionError::NotReady`], and until the turn's end is received it returns
+//! [`SessionError::Busy`]. Each admitted send ends in exactly one event with
+//! [`SessionEvent::turn_end`], or the event stream closes with [`Session::failure`] set.
+//! A turn that the agent refuses ends with [`TurnEnd::rejected`]. Nothing is resent.
+//!
+//! The deadline of `send` means the same on every protocol: it bounds the agent's
+//! acknowledgement of the turn, never the turn, and missing it ends the connection. That's
+//! Codex's `turn/start` response, and the write of Claude's message (Claude doesn't answer
+//! it) with, for a resumed session, Claude's report of its ID. ACP has no acknowledgement:
+//! its `session/prompt` response is the turn's end. So the spec's turn timeout
+//! ([`SessionSpec::with_turn_timeout`], 1 hour by default) bounds that request instead,
+//! and missing it ends the connection. Nothing bounds a Codex or Claude turn after its
+//! acknowledgement. [`Session::interrupt`] asks the agent to end a turn, and
+//! [`Session::close`] ends the session.
+//!
+//! # Reply text
+//!
+//! [`SessionEvent::reply`] gives the text that an event adds to its reply item, the same
+//! way on every protocol: appending it from every event gives each item's text exactly
+//! once, as it streams, and a new [`ReplyItem`] starts a new block. The facade reconciles
+//! Codex's deltas with its snapshots, and Claude's partial deltas, if its launch asks for
+//! them, with its whole messages; it keeps no text for that, only [`REPLY_ITEMS`] items'
+//! lengths and digests. [`SessionEvent::portable`] keeps the protocol's own updates.
+//!
+//! # Threads and locks
+//!
+//! Each adapter keeps its dispatcher thread; the facade adds the helper thread above and
+//! no other. Its own lock is taken before an adapter's and never during blocking I/O, a
+//! wait or a host callback; adapters never take it. Events are mapped as they are
+//! received, so their order and bounds are the adapter's. Mapping a text event digests at
+//! most that event's text under the lock.
+//!
+//! # Approvals
+//!
+//! Approvals on the root session carry a [`SessionApproval`]; see its table for the native
+//! decisions. [`ApprovalPolicy`] can answer them automatically instead, and the event
+//! still arrives. **An unanswered request expires and ends the connection.**
+//!
+//! # Async
+//!
+//! With the `tokio` feature too, an async host awaits the same objects without blocking a
+//! runtime thread: `ReadyTicket::wait_async`, `ReplyTicket::wait_async` and
+//! `SessionEvents::recv` (example there), or `SessionEvents::poll_recv` for a
+//! `futures::Stream` wrapper. None of them spawns a thread or a task: the adapters wake the
+//! waiting task when a ticket settles, an event arrives or the stream closes. They read
+//! the same tickets and the same adapter queue as the blocking calls, so order, event
+//! budgets, terminal overflow, turn ends, reply text and automatic approval answers don't
+//! change, and all of them are cancel-safe. [`Session::send`], [`Session::interrupt`] and approval
+//! answers only admit work, so they're fine on a runtime thread too. There's no async
+//! close: [`Session::close`] and Drop never block, because the adapters kill and reap the
+//! child on their own threads.
+
+mod approval;
+mod error;
+mod event;
+mod handshake;
+mod reply;
+mod spec;
+#[cfg(test)]
+mod tests;
+
+pub use crate::agent::RpcProtocol;
+pub use approval::{
+    ApprovalPolicy, AutoAnswer, Decision, NativeApproval, ReplyOutcome, ReplyTicket,
+    SessionApproval,
+};
+pub use error::{SessionError, SessionFailure};
+pub use event::{Scope, SessionEvent, TurnEnd};
+pub use reply::{REPLY_ITEMS, ReplyItem, ReplyText};
+pub use spec::{NativeEvents, SessionSpec, profile_launch};
+
+use std::fmt;
+use std::sync::{Arc, Mutex};
+#[cfg(feature = "tokio")]
+use std::task::{Context, Poll, ready};
+use std::time::{Duration, Instant};
+
+use crate::SessionId;
+use crate::acp::{self, AcpClient, AcpEvents};
+use crate::claude::{self, ClaudeSession};
+use crate::codex::{self, CodexAppServer, CodexEvents};
+use crate::portable::{CompletionStatus, EventKind, EventV1, RequestId};
+use crate::protocol::{Completion, lock};
+
+use approval::auto_answer;
+use reply::{Mode, Replies, Reply};
+
+pub(super) enum Adapter {
+    Codex(CodexAppServer),
+    Acp(AcpClient),
+    Claude(ClaudeSession),
+}
+
+impl Adapter {
+    fn failure(&self) -> Option<SessionFailure> {
+        match self {
+            Self::Codex(app) => app.failure().map(Into::into),
+            Self::Acp(client) => client.failure().map(Into::into),
+            Self::Claude(session) => claude_failure(session),
+        }
+    }
+
+    fn close(&self) {
+        match self {
+            Self::Codex(app) => app.close(),
+            Self::Acp(client) => client.close(),
+            Self::Claude(session) => session.close(),
+        }
+    }
+
+    /// The native session that the adapter has bound, if any.
+    fn root(&self) -> Option<String> {
+        match self {
+            Self::Codex(app) => app.snapshot().thread_id,
+            Self::Acp(client) => client.snapshot().session_id,
+            Self::Claude(session) => session.snapshot().session_id,
+        }
+    }
+
+    fn generation(&self) -> SessionId {
+        match self {
+            Self::Codex(app) => app.generation(),
+            Self::Acp(client) => client.generation(),
+            Self::Claude(session) => session.generation(),
+        }
+    }
+}
+
+/// Claude's failure with the transport detail that its adapter keeps.
+fn claude_failure(session: &ClaudeSession) -> Option<SessionFailure> {
+    session.failure().map(|failure| match failure {
+        claude::Failure::Transport => SessionFailure::Transport(session.transport_error()),
+        failure => failure.into(),
+    })
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Phase {
+    Starting,
+    Ready,
+    Closed,
+}
+
+/// The turn that `send` started, until the event that ends it is received.
+enum Turn {
+    /// The `turn/start` request, then the turn that its response named.
+    Codex {
+        request: String,
+        turn: Option<String>,
+    },
+    /// The `session/prompt` request, whose response ends the turn.
+    Acp { request: String },
+    /// The next `result`.
+    Claude,
+}
+
+struct State {
+    phase: Phase,
+    /// The first terminal reason that the facade saw. The adapter's own comes first.
+    failure: Option<SessionFailure>,
+    root: Option<String>,
+    turn: Option<Turn>,
+    /// `interrupt` was admitted during the current turn.
+    interrupted: bool,
+    /// An ACP `session/load` request until its response is received.
+    acp_load: Option<String>,
+    /// The root session's reply text, as lengths and digests.
+    replies: Replies,
+}
+
+impl State {
+    /// The current turn has ended: `send` is admitted again, and its text is settled.
+    fn end_turn(&mut self, status: CompletionStatus, rejected: bool) -> TurnEnd {
+        self.turn = None;
+        self.replies.clear();
+        TurnEnd {
+            status,
+            rejected,
+            interrupt_requested: std::mem::take(&mut self.interrupted),
+        }
+    }
+}
+
+pub(super) struct Core {
+    state: Mutex<State>,
+    ready: Arc<Completion<Result<SessionInfo, SessionFailure>>>,
+    protocol: RpcProtocol,
+    approvals: ApprovalPolicy,
+    resume: Option<String>,
+    turn_timeout: Duration,
+}
+
+impl Core {
+    fn closed(&self) -> bool {
+        lock(&self.state).phase == Phase::Closed
+    }
+
+    /// Records the first terminal reason, preferring the adapter's own, then closes the
+    /// adapter and settles readiness. Idempotent.
+    fn fail(&self, adapter: &Adapter, failure: SessionFailure) {
+        let failure = {
+            let mut state = lock(&self.state);
+            state.phase = Phase::Closed;
+            state
+                .failure
+                .get_or_insert_with(|| adapter.failure().unwrap_or(failure))
+                .clone()
+        };
+        adapter.close();
+        self.ready.finish(Err(failure));
+    }
+}
+
+/// What a finished handshake established.
+#[derive(Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct SessionInfo {
+    /// The native protocol.
+    pub protocol: RpcProtocol,
+    /// The native session ID (Codex thread, ACP session or Claude session), for a later
+    /// [`SessionSpec::with_resume`]. A new Claude session reports its ID with its first
+    /// turn, so it's `None` here: read [`Session::session_id`] later.
+    pub session_id: Option<String>,
+}
+
+impl fmt::Debug for SessionInfo {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SessionInfo")
+            .field("protocol", &self.protocol)
+            .field("has_session_id", &self.session_id.is_some())
+            .finish()
+    }
+}
+
+/// The handshake's single outcome. Clones observe the same result.
+#[derive(Clone)]
+pub struct ReadyTicket(Arc<Completion<Result<SessionInfo, SessionFailure>>>);
+
+impl fmt::Debug for ReadyTicket {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("ReadyTicket").field(&self.outcome()).finish()
+    }
+}
+
+impl ReadyTicket {
+    /// The sticky outcome, if the handshake has finished.
+    pub fn outcome(&self) -> Option<Result<SessionInfo, SessionFailure>> {
+        self.0.get().map(|outcome| (*outcome).clone())
+    }
+
+    /// Blocks until the outcome or `deadline`. `None` is a timeout, which cancels nothing:
+    /// the startup timeout still applies. Use a blocking worker in async code, or
+    /// [`wait_async`](Self::wait_async).
+    pub fn wait_until(&self, deadline: Instant) -> Option<Result<SessionInfo, SessionFailure>> {
+        self.0
+            .wait_until(deadline)
+            .map(|outcome| (*outcome).clone())
+    }
+
+    /// The outcome, without blocking a thread (feature `tokio`): the handshake wakes the
+    /// task when it settles. It always settles: by the handshake, the startup timeout
+    /// ([`SessionSpec::with_startup_timeout`]), [`Session::close`] or Drop, so the future
+    /// resolves by the end of the startup timeout at the latest. Once settled, every call
+    /// returns the same outcome at once, and any number of tasks may wait, as on clones.
+    ///
+    /// Cancel-safe: dropping the future cancels nothing and loses nothing. It spawns
+    /// nothing and keeps nothing alive but the ticket.
+    #[cfg(feature = "tokio")]
+    pub async fn wait_async(&self) -> Result<SessionInfo, SessionFailure> {
+        (*self.0.settled().await).clone()
+    }
+}
+
+/// A borrowed native adapter, from [`Session::native`].
+#[non_exhaustive]
+pub enum NativeSession<'a> {
+    /// The Codex app-server connection.
+    Codex(&'a CodexAppServer),
+    /// The ACP connection.
+    Acp(&'a AcpClient),
+    /// The Claude stream-json session.
+    Claude(&'a ClaudeSession),
+}
+
+/// One native agent session over stdio. `Send + Sync`; no async runtime.
+///
+/// Drop and [`close`](Self::close) settle readiness and tear the child down
+/// asynchronously, through the adapter. Event receivers never keep it alive.
+pub struct Session {
+    core: Arc<Core>,
+    adapter: Arc<Adapter>,
+}
+
+impl fmt::Debug for Session {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Session")
+            .field("protocol", &self.core.protocol)
+            .field("generation", &self.generation())
+            .field("failure", &self.failure())
+            .finish_non_exhaustive()
+    }
+}
+
+impl Session {
+    /// Checks `spec`, starts the child and its adapter, and starts the handshake on a
+    /// helper thread. Returns without waiting for the agent: see [`ready`](Self::ready).
+    ///
+    /// # Errors
+    ///
+    /// Nothing has started for any of these:
+    /// - [`SessionError::Unsupported`] for a profile that declares no protocol, such as
+    ///   `pi` or `cursor`.
+    /// - [`SessionError::Transport`] for launch options that the profile refuses, launch
+    ///   options with a prepared spawn, an empty resume ID, a zero startup or turn
+    ///   timeout, an empty client name or version, an ACP folder that isn't absolute
+    ///   UTF-8, invalid adapter limits, and spawn failures.
+    pub fn spawn(spec: SessionSpec) -> Result<(Self, SessionEvents), SessionError> {
+        let now = Instant::now();
+        let deadline = now
+            .checked_add(spec.startup_timeout)
+            .ok_or_else(|| invalid("session startup timeout is too long"))?;
+        now.checked_add(spec.turn_timeout)
+            .ok_or_else(|| invalid("session turn timeout is too long"))?;
+        if spec.client_name.is_empty() || spec.client_version.is_empty() {
+            return Err(invalid("session client name and version must not be empty"));
+        }
+        let approvals = spec.approvals;
+        let turn_timeout = spec.turn_timeout;
+        let resume = spec.resume.clone();
+        let plan = handshake::Plan {
+            client_name: spec.client_name.clone(),
+            client_version: spec.client_version.clone(),
+            resume: resume.clone(),
+            cwd: None,
+            deadline,
+        };
+        let native_events = spec.native_events;
+        let (codex_limits, acp_limits, claude_limits) =
+            (spec.codex_limits, spec.acp_limits, spec.claude_limits);
+        let prepared = spec.prepare()?;
+        let plan = handshake::Plan {
+            cwd: prepared.cwd,
+            ..plan
+        };
+        let retain = native_events == NativeEvents::Retain;
+        let (adapter, receiver) = match prepared.protocol {
+            RpcProtocol::CodexAppServer => {
+                let options = codex::CodexOptions {
+                    limits: codex_limits,
+                    native_events: if retain {
+                        codex::NativeEvents::Retain
+                    } else {
+                        codex::NativeEvents::Omit
+                    },
+                };
+                let (app, events) = CodexAppServer::spawn_for_session(prepared.spawn, options)?;
+                (Adapter::Codex(app), Receiver::Codex(events))
+            }
+            RpcProtocol::Acp => {
+                let options = acp::AcpOptions {
+                    limits: acp_limits,
+                    native_events: if retain {
+                        acp::NativeEvents::Retain
+                    } else {
+                        acp::NativeEvents::Omit
+                    },
+                };
+                let (client, events) = AcpClient::spawn_with_options(prepared.spawn, options)?;
+                (Adapter::Acp(client), Receiver::Acp(events))
+            }
+            RpcProtocol::ClaudeStreamJson => {
+                let options = claude::Options {
+                    limits: claude_limits,
+                    native_events: if retain {
+                        claude::NativeEvents::Retain
+                    } else {
+                        claude::NativeEvents::Omit
+                    },
+                };
+                // Some sessions report their ID only with the first turn.
+                let (session, events) = match &resume {
+                    Some(id) => ClaudeSession::spawn_resumed(
+                        prepared.spawn,
+                        options,
+                        id.clone(),
+                        claude::ResumeCheck::AfterFirstInput,
+                    )?,
+                    None => ClaudeSession::spawn_with_options(prepared.spawn, options, None)?,
+                };
+                (Adapter::Claude(session), Receiver::Claude(events))
+            }
+        };
+        let core = Arc::new(Core {
+            state: Mutex::new(State {
+                phase: Phase::Starting,
+                failure: None,
+                root: None,
+                turn: None,
+                interrupted: false,
+                acp_load: None,
+                replies: Replies::new(match prepared.protocol {
+                    RpcProtocol::ClaudeStreamJson => Mode::Blocks,
+                    _ => Mode::Items,
+                }),
+            }),
+            ready: Completion::new(),
+            protocol: prepared.protocol,
+            approvals,
+            resume,
+            turn_timeout,
+        });
+        let adapter = Arc::new(adapter);
+        let worker = (Arc::clone(&core), Arc::clone(&adapter));
+        std::thread::Builder::new()
+            .name(format!("agent-link-session-{}", adapter.generation()))
+            .spawn(move || handshake::run(worker.0, worker.1, plan))
+            .map_err(|e| {
+                adapter.close();
+                crate::Error::Spawn(format!("spawn session handshake: {e}"))
+            })?;
+        let events = SessionEvents {
+            core: Arc::clone(&core),
+            adapter: Arc::clone(&adapter),
+            receiver,
+        };
+        Ok((Self { core, adapter }, events))
+    }
+
+    /// The native protocol.
+    pub fn protocol(&self) -> RpcProtocol {
+        self.core.protocol
+    }
+
+    /// The adapter's local transport generation; never a native session ID.
+    pub fn generation(&self) -> SessionId {
+        self.adapter.generation()
+    }
+
+    /// The handshake's outcome, once.
+    pub fn ready(&self) -> ReadyTicket {
+        ReadyTicket(Arc::clone(&self.core.ready))
+    }
+
+    /// The native session ID for a later resume, once the handshake has succeeded: the
+    /// resumed ID, or the one that the agent reported. A new Claude session has one once
+    /// Claude reports it, usually with its first turn. Still readable after a failure.
+    pub fn session_id(&self) -> Option<String> {
+        let state = lock(&self.core.state);
+        if state.phase == Phase::Starting
+            || matches!(self.core.ready.get().as_deref(), None | Some(Err(_)))
+        {
+            return None;
+        }
+        state
+            .root
+            .clone()
+            .or_else(|| self.adapter.root())
+            .or_else(|| self.core.resume.clone())
+    }
+
+    /// The sticky reason that the session ended, whether or not events were read: a
+    /// handshake failure, the host's close, or the adapter's own failure.
+    pub fn failure(&self) -> Option<SessionFailure> {
+        let state = lock(&self.core.state);
+        state.failure.clone().or_else(|| self.adapter.failure())
+    }
+
+    /// Starts one turn with `text`. Returns once the adapter has admitted it; the turn
+    /// ends with an event that has [`SessionEvent::turn_end`].
+    ///
+    /// `deadline` bounds the agent's acknowledgement of the turn, never the turn itself,
+    /// and missing it ends the connection with [`SessionFailure::DeadlineExceeded`]:
+    ///
+    /// - Codex: the `turn/start` response.
+    /// - Claude: the write of the message, which Claude doesn't answer, and for a resumed
+    ///   session also Claude's report of its ID
+    ///   ([`with_resume`](SessionSpec::with_resume)).
+    /// - ACP: nothing, because its `session/prompt` response ends the turn. The spec's
+    ///   [turn timeout](SessionSpec::with_turn_timeout) bounds that request instead.
+    ///
+    /// So a short deadline suits every protocol. See the module's [turns](self#turns).
+    ///
+    /// # Errors
+    ///
+    /// Nothing is sent for any of these: [`SessionError::NotReady`] before the handshake
+    /// has succeeded, [`SessionError::Busy`] until the previous turn's end has been received
+    /// (or while a resumed Codex thread is still active), [`SessionError::Closed`] after
+    /// the session has ended, and [`SessionError::Transport`] for empty or oversized text,
+    /// an expired deadline (on every protocol) or a full queue.
+    pub fn send(&self, text: &str, deadline: Instant) -> Result<(), SessionError> {
+        if text.is_empty() {
+            return Err(invalid("session message must not be empty"));
+        }
+        if deadline <= Instant::now() {
+            return Err(invalid("session deadline already expired"));
+        }
+        let mut state = lock(&self.core.state);
+        self.check_open(&state)?;
+        if state.turn.is_some() {
+            return Err(SessionError::Busy);
+        }
+        let turn = match &*self.adapter {
+            Adapter::Codex(app) => Turn::Codex {
+                request: app.turn_start(text, deadline)?.id().to_owned(),
+                turn: None,
+            },
+            Adapter::Acp(client) => {
+                // The response is the turn's end, so it gets the turn's bound.
+                let turn_deadline = Instant::now()
+                    .checked_add(self.core.turn_timeout)
+                    .ok_or_else(|| invalid("session turn timeout is too long"))?;
+                Turn::Acp {
+                    request: client.prompt(text, turn_deadline)?.id().to_owned(),
+                }
+            }
+            Adapter::Claude(session) => {
+                session
+                    .send(text, None, deadline)
+                    .map_err(|e| self.claude_error(e))?;
+                Turn::Claude
+            }
+        };
+        state.turn = Some(turn);
+        state.interrupted = false;
+        Ok(())
+    }
+
+    /// Asks the agent to stop the current turn: Codex `turn/interrupt` for the observed
+    /// active turn, ACP `session/cancel` (which also cancels its pending permissions) and
+    /// Claude's `interrupt` control request. The turn still ends with its own event, whose
+    /// [`TurnEnd::interrupt_requested`] is then set on every protocol. Its status is the
+    /// agent's: [`CompletionStatus::Interrupted`] for Codex (its `interrupted` status) and
+    /// ACP (its `cancelled` stop reason), but an error result for Claude, which has no
+    /// interrupted status: `Failed`, or `Unknown` for a result subtype that its adapter
+    /// doesn't know. A turn can also complete or fail before the interrupt takes effect.
+    ///
+    /// `deadline` bounds the agent's acknowledgement, and missing it ends the connection:
+    /// Codex's `turn/interrupt` response and Claude's control response. ACP's
+    /// `session/cancel` is a notification, so it bounds the write.
+    ///
+    /// # Errors
+    ///
+    /// [`SessionError::NoActiveTurn`] if there's no turn to interrupt, or not yet: Codex
+    /// needs the turn's ID from its `turn/start` response or a notification, and a resumed
+    /// Claude session needs Claude to have reported its ID. [`SessionError::Busy`] while a
+    /// Codex interrupt is pending. Otherwise as for [`send`](Self::send).
+    pub fn interrupt(&self, deadline: Instant) -> Result<(), SessionError> {
+        if deadline <= Instant::now() {
+            return Err(invalid("session deadline already expired"));
+        }
+        let mut state = lock(&self.core.state);
+        self.check_open(&state)?;
+        match &*self.adapter {
+            Adapter::Codex(app) => {
+                let active = app.snapshot().active_turn;
+                let active = active.ok_or(SessionError::NoActiveTurn)?;
+                app.turn_interrupt(&active, deadline)?;
+            }
+            Adapter::Acp(client) => {
+                client.cancel(deadline).map_err(|e| match e {
+                    acp::AcpError::InvalidState => SessionError::NoActiveTurn,
+                    e => e.into(),
+                })?;
+            }
+            Adapter::Claude(session) => {
+                if state.turn.is_none() {
+                    return Err(SessionError::NoActiveTurn);
+                }
+                session.interrupt(deadline).map_err(|e| match e {
+                    // The resumed ID hasn't been checked yet. The deadline was.
+                    crate::Error::InvalidInput(_) => SessionError::NoActiveTurn,
+                    e => self.claude_error(e),
+                })?;
+            }
+        }
+        // Only for a turn that `send` started; a resumed Codex thread's isn't one.
+        state.interrupted |= state.turn.is_some();
+        Ok(())
+    }
+
+    /// Ends the session: settles readiness with [`SessionFailure::Closed`] if the
+    /// handshake hasn't finished, settles the adapter's tickets, and tears the child down
+    /// asynchronously. The event stream closes after its queued events. Idempotent; Drop
+    /// does the same. It cancels no remote work explicitly.
+    pub fn close(&self) {
+        self.core.fail(&self.adapter, SessionFailure::Closed);
+    }
+
+    /// The native adapter, for what the facade doesn't cover: snapshots, native outcomes,
+    /// model or mode settings, steering. **Using it bypasses the facade's state:** a turn
+    /// started or ended there isn't tracked here, so `send` can be refused or a turn end
+    /// can be missed. Closing it ends the session.
+    pub fn native(&self) -> NativeSession<'_> {
+        match &*self.adapter {
+            Adapter::Codex(app) => NativeSession::Codex(app),
+            Adapter::Acp(client) => NativeSession::Acp(client),
+            Adapter::Claude(session) => NativeSession::Claude(session),
+        }
+    }
+
+    fn check_open(&self, state: &State) -> Result<(), SessionError> {
+        if let Some(failure) = state.failure.clone().or_else(|| self.adapter.failure()) {
+            return Err(SessionError::Closed(failure));
+        }
+        if state.phase != Phase::Ready {
+            return Err(SessionError::NotReady);
+        }
+        Ok(())
+    }
+
+    /// Claude's adapter says `Closed` both for a failed session and for closed input.
+    fn claude_error(&self, error: crate::Error) -> SessionError {
+        match (error, self.adapter.failure()) {
+            (crate::Error::Closed, Some(failure)) => SessionError::Closed(failure),
+            (error, _) => SessionError::Transport(error),
+        }
+    }
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        self.close();
+    }
+}
+
+enum Receiver {
+    Codex(CodexEvents),
+    Acp(AcpEvents),
+    Claude(claude::Events),
+}
+
+/// The session's single event consumer, in arrival order.
+///
+/// Read it promptly: the adapter's event budget bounds what waits here, and a full queue
+/// ends the connection ([`SessionFailure::ConsumerLagged`], or
+/// [`SessionFailure::Overloaded`] for Claude). A turn ends only when its turn-end event
+/// is received. Dropping the receiver makes the next event end the connection the same
+/// way; it never keeps the session alive or delays its teardown.
+pub struct SessionEvents {
+    core: Arc<Core>,
+    adapter: Arc<Adapter>,
+    receiver: Receiver,
+}
+
+impl fmt::Debug for SessionEvents {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SessionEvents")
+            .field("protocol", &self.core.protocol)
+            .finish_non_exhaustive()
+    }
+}
+
+impl SessionEvents {
+    /// Waits until an event, the end of the stream or `deadline`. `None` is a timeout or
+    /// the end of the stream: read [`Session::failure`] to tell them apart. Under an
+    /// automatic [`ApprovalPolicy`] the approval is answered before the event is returned.
+    pub fn recv_until(&self, deadline: Instant) -> Option<SessionEvent> {
+        loop {
+            let event = match &self.receiver {
+                Receiver::Codex(events) => self.codex(events.recv_until(deadline)?),
+                Receiver::Acp(events) => self.acp(events.recv_until(deadline)?),
+                Receiver::Claude(events) => self.claude(events.recv_until(deadline)?),
+            };
+            // Hidden: a Codex `turn/start` response that ends nothing.
+            if let Some(event) = event {
+                return Some(self.answered(event));
+            }
+        }
+    }
+
+    /// The next event, without blocking a thread (feature `tokio`). `None` is the end of
+    /// the stream: the session ended (read [`Session::failure`] for why) and every event
+    /// queued before that was read. There's no timeout; wrap it in one of your own.
+    ///
+    /// The same receive as [`recv_until`](Self::recv_until): the same adapter queue, so
+    /// the same order, event budget and terminal overflow, the same turn ends, and an
+    /// automatic [`ApprovalPolicy`] answers before the event is returned. It spawns
+    /// nothing and occupies no thread while it waits: the adapter wakes the task when an
+    /// event arrives or the stream closes. Mapping an event takes only the facade's and
+    /// the adapter's short locks, and an automatic answer is only admitted, not waited
+    /// for, so the polling thread never waits on the agent.
+    ///
+    /// **Cancel-safe:** an event is taken from the queue only in the poll that returns
+    /// it, so dropping the future (a `select!` branch that lost, a timeout) loses no
+    /// event; the next receive gets it. The future borrows the receiver and nothing else,
+    /// so it never keeps the session or its child alive: [`Session::close`] or Drop ends
+    /// a pending receive with the queued events, then `None`.
+    ///
+    /// `&mut self` keeps one consumer: a host that shares the receiver uses
+    /// [`recv_until`](Self::recv_until) on a blocking worker instead.
+    ///
+    /// ```no_run
+    /// # async fn example() -> Result<(), Box<dyn std::error::Error>> {
+    /// use std::time::{Duration, Instant};
+    /// use agent_link::agent::ProfileRegistry;
+    /// use agent_link::session::{Session, SessionSpec};
+    ///
+    /// let profile = ProfileRegistry::builtin().get("codex").expect("built-in");
+    /// let (session, mut events) =
+    ///     Session::spawn(SessionSpec::from_profile(profile, "/path/to/project"))?;
+    /// session.ready().wait_async().await?;
+    /// // `send` waits only for the turn's acknowledgement, never for the turn.
+    /// session.send("Summarise the README", Instant::now() + Duration::from_secs(30))?;
+    /// while let Some(event) = events.recv().await {
+    ///     if let Some(reply) = event.reply() {
+    ///         print!("{}", reply.text);
+    ///     }
+    ///     if let Some(approval) = &event.approval {
+    ///         approval.deny()?.wait_async().await;
+    ///     }
+    ///     if event.turn_end.is_some() {
+    ///         break; // `send` is admitted again.
+    ///     }
+    /// }
+    /// # Ok(())
+    /// # }
+    /// ```
+    #[cfg(feature = "tokio")]
+    pub async fn recv(&mut self) -> Option<SessionEvent> {
+        std::future::poll_fn(|cx| self.poll_recv(cx)).await
+    }
+
+    /// The polling form of [`recv`](Self::recv) (feature `tokio`), for a host that
+    /// implements `futures::Stream` on a wrapper of its own: `Ready(Some(event))` in
+    /// arrival order, `Ready(None)` at the end of the stream, and `Pending` after
+    /// registering `cx`'s waker, which the next event or the end of the stream wakes.
+    /// Only the latest poll's waker is kept. Every `Ready(None)` after the end is final.
+    ///
+    /// It never blocks and takes an event only when it returns it, as `recv` does.
+    #[cfg(feature = "tokio")]
+    pub fn poll_recv(&mut self, cx: &mut Context<'_>) -> Poll<Option<SessionEvent>> {
+        loop {
+            let event = match &self.receiver {
+                Receiver::Codex(events) => {
+                    ready!(events.queue().poll_recv(cx)).map(|event| self.codex(event))
+                }
+                Receiver::Acp(events) => {
+                    ready!(events.queue().poll_recv(cx)).map(|event| self.acp(event))
+                }
+                Receiver::Claude(events) => {
+                    ready!(events.queue().poll_recv(cx)).map(|event| self.claude(event))
+                }
+            };
+            match event {
+                None => return Poll::Ready(None),
+                // Hidden: a Codex `turn/start` response that ends nothing.
+                Some(None) => {}
+                Some(Some(event)) => return Poll::Ready(Some(self.answered(event))),
+            }
+        }
+    }
+
+    /// Answers the event's approval under an automatic policy.
+    fn answered(&self, mut event: SessionEvent) -> SessionEvent {
+        if let Some(approval) = &event.approval {
+            event.auto_answer = auto_answer(approval, self.core.approvals);
+        }
+        event
+    }
+
+    fn codex(&self, event: codex::CodexEvent) -> Option<SessionEvent> {
+        let mut state = lock(&self.core.state);
+        let scope = self.scope(&mut state, &event.portable);
+        let mut end = None;
+        if let Some(response) = &event.turn_start {
+            if let Some(Turn::Codex { request, turn }) = &mut state.turn {
+                if is_request(&event.portable, request) {
+                    if response.rejected {
+                        end = Some(REJECTED);
+                    } else if let Some(status) = response.terminal {
+                        end = Some((status, false));
+                    } else {
+                        turn.clone_from(&response.turn_id);
+                    }
+                }
+            }
+            // Not an end: hidden, as the plain adapter hides every response.
+            end?;
+        } else if let (EventKind::TurnCompleted { status }, Scope::Root) =
+            (&event.portable.kind, scope)
+        {
+            if let Some(Turn::Codex { turn: Some(id), .. }) = &state.turn {
+                if event.portable.context.turn_id.as_ref() == Some(id) {
+                    end = Some((*status, false));
+                }
+            }
+        }
+        let reply = match scope {
+            Scope::Root => reply(&mut state.replies, &event.portable),
+            Scope::Other => None,
+        };
+        let turn_end = end.map(|(status, rejected)| state.end_turn(status, rejected));
+        drop(state);
+        let approval = event.approval.map(NativeApproval::Codex);
+        Some(session_event(
+            event.portable,
+            event.native,
+            approval,
+            Facts {
+                scope,
+                replayed: false,
+                turn_end,
+                reply,
+            },
+        ))
+    }
+
+    fn acp(&self, event: acp::AcpEvent) -> Option<SessionEvent> {
+        let mut state = lock(&self.core.state);
+        let scope = self.scope(&mut state, &event.portable);
+        let method = event.portable.native_method.as_str();
+        let replayed = state.acp_load.is_some() && method == "session/update";
+        if method == "session/load"
+            && state
+                .acp_load
+                .as_ref()
+                .is_some_and(|load| is_request(&event.portable, load))
+        {
+            state.acp_load = None;
+        }
+        let mut end = None;
+        if let Some(Turn::Acp { request }) = &state.turn {
+            if method == "session/prompt" && is_request(&event.portable, request) {
+                end = Some(match &event.portable.kind {
+                    EventKind::TurnCompleted { status } => (*status, false),
+                    // Only a native error response has no stop reason.
+                    _ => REJECTED,
+                });
+            }
+        }
+        let reply = match (scope, replayed, &event.portable.kind) {
+            (Scope::Root, false, EventKind::Text { .. }) => {
+                reply(&mut state.replies, &event.portable)
+            }
+            // A tool call, or a permission request for one, between message chunks.
+            (Scope::Root, false, _) if event.portable.context.item_id.is_some() => {
+                state.replies.boundary();
+                None
+            }
+            _ => None,
+        };
+        let turn_end = end.map(|(status, rejected)| state.end_turn(status, rejected));
+        drop(state);
+        let approval = event.permission.map(NativeApproval::Acp);
+        Some(session_event(
+            event.portable,
+            event.native,
+            approval,
+            Facts {
+                scope,
+                replayed,
+                turn_end,
+                reply,
+            },
+        ))
+    }
+
+    fn claude(&self, event: claude::Event) -> Option<SessionEvent> {
+        let mut state = lock(&self.core.state);
+        let scope = self.scope(&mut state, &event.portable);
+        let reply = match scope {
+            Scope::Root => reply(&mut state.replies, &event.portable),
+            Scope::Other => None,
+        };
+        let mut turn_end = None;
+        if let (EventKind::TurnCompleted { status }, Some(Turn::Claude)) =
+            (&event.portable.kind, &state.turn)
+        {
+            let status = *status;
+            turn_end = Some(state.end_turn(status, false));
+        }
+        drop(state);
+        let approval = event.approval.map(NativeApproval::Claude);
+        Some(session_event(
+            event.portable,
+            event.native.map(Arc::new),
+            approval,
+            Facts {
+                scope,
+                replayed: false,
+                turn_end,
+                reply,
+            },
+        ))
+    }
+
+    /// Another thread only if the event names a session and the root is known to differ.
+    fn scope(&self, state: &mut State, portable: &EventV1) -> Scope {
+        let Some(id) = &portable.context.session_id else {
+            return Scope::Root;
+        };
+        // A bound root never changes: each adapter refuses a second session.
+        if state.root.is_none() {
+            state.root = self.adapter.root();
+        }
+        match &state.root {
+            Some(root) if root != id => Scope::Other,
+            _ => Scope::Root,
+        }
+    }
+}
+
+impl Drop for SessionEvents {
+    fn drop(&mut self) {
+        // Codex's receiver closes its queue itself when dropped.
+        match &self.receiver {
+            Receiver::Codex(_) => {}
+            Receiver::Acp(events) => events.close(),
+            Receiver::Claude(events) => events.close(),
+        }
+    }
+}
+
+fn is_request(portable: &EventV1, id: &str) -> bool {
+    matches!(&portable.context.request_id, Some(RequestId::String(seen)) if seen == id)
+}
+
+/// A turn that the agent refused: it never started.
+const REJECTED: (CompletionStatus, bool) = (CompletionStatus::Failed, true);
+
+/// What a root, live text event adds to its reply item.
+fn reply(replies: &mut Replies, portable: &EventV1) -> Option<Reply> {
+    let EventKind::Text {
+        text,
+        update,
+        phase,
+    } = &portable.kind
+    else {
+        return None;
+    };
+    replies.text(portable.context.item_id.as_deref(), text, *update, *phase)
+}
+
+/// The facade's facts about one event.
+struct Facts {
+    scope: Scope,
+    replayed: bool,
+    turn_end: Option<TurnEnd>,
+    reply: Option<Reply>,
+}
+
+fn session_event(
+    portable: EventV1,
+    native: Option<Arc<serde_json::Value>>,
+    approval: Option<NativeApproval>,
+    facts: Facts,
+) -> SessionEvent {
+    SessionEvent {
+        portable,
+        native,
+        approval: approval.map(SessionApproval::new),
+        auto_answer: None,
+        scope: facts.scope,
+        replayed: facts.replayed,
+        turn_end: facts.turn_end,
+        reply: facts.reply,
+    }
+}
+
+fn invalid(message: &str) -> SessionError {
+    SessionError::Transport(crate::Error::InvalidInput(message.into()))
+}

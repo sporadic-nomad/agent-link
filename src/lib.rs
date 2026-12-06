@@ -4,7 +4,11 @@
 //! headless sessions provide bounded line transport or an optional native Codex adapter.
 //! No UI or host-framework dependency: applications own rendering.
 //!
-//! Version 0.1.1. Before 1.0, minor releases may introduce breaking API changes.
+#![doc = concat!(
+    "Version ",
+    env!("CARGO_PKG_VERSION"),
+    ". Before 1.0, minor releases may introduce breaking API changes."
+)]
 //!
 //! # Start here
 //!
@@ -14,6 +18,7 @@
 //! | run an agent CLI with startup handling and verified delivery | `agent::AgentTerminal` (module `agent`) | `agent` |
 //! | run an agent CLI headless over stdio (JSON lines) | `rpc::RpcChild` (module `rpc`) | `rpc` |
 //! | use native Codex threads, turns and approvals over owned stdio | `codex::CodexAppServer` | `codex` |
+//! | drive Codex, ACP agents and Claude through one session API | `session::Session` | `session` |
 //! | find an agent's program and the `PATH` for its process | `program::find_program` | `agent` |
 //! | keep an RPC launch's environment after shell startup files run | `final_env::FinalEnv` | `agent` |
 //! | tell whether an agent CLI is installed and signed in | `probe::probe_agents` | `probe` |
@@ -23,8 +28,9 @@
 //! Each module documents its purpose and contracts, most with an example. Runnable
 //! programs live in `examples/`: `bare_shell` (a login-shell round trip), `agent_send`
 //! (a real turn on an installed agent CLI), `rpc_child` (`cat` as a JSON-lines agent;
-//! feature `rpc`), `codex_app_server` (a real native turn; feature `codex`) and
-//! `capture` (records a PTY session as a test fixture).
+//! feature `rpc`), `codex_app_server` (a real native turn; feature `codex`),
+//! `session_prompt` (a real turn on Codex, Claude or an ACP agent through one code path;
+//! feature `session`) and `capture` (records a PTY session as a test fixture).
 //!
 //! ```text
 //! cargo run -p agent-link --example bare_shell
@@ -49,9 +55,10 @@
 //! | `acp` | no | bounded ACP stable-v1 adapter (implies `rpc`; optional `serde_json`) |
 //! | `claude` | no | persistent bounded Claude stream-json adapter (implies `rpc`; optional `serde_json`) |
 //! | `codex` | no | bounded Codex app-server pilot (implies `rpc`; optional `serde_json`) |
+//! | `session` | no | one session facade over the Codex, ACP and Claude adapters (implies `codex`, `acp` and `claude`; no new dependency) |
 //! | `probe` | no | CLI installed / signed-in checks, `probe_agents` (implies `agent`) |
 //! | `serde` | no | `Serialize` and `Deserialize` for `SignInMethod` (with `agent`), and `ProbeResult` and `RuntimeReadiness` (with `probe`) only: fixed values with no text from a CLI (optional `serde`) |
-//! | `tokio` | no | async adapters: event streams, awaitable tickets, `send_async`, teardown on Tokio's blocking pool (`sync` and `rt` only) |
+//! | `tokio` | no | async adapters: event streams, awaitable tickets, `send_async`, teardown on Tokio's blocking pool; with `session`, awaitable session readiness, replies and events (`sync` and `rt` only) |
 //!
 //! PTY sessions, environment and login-shell helpers, launcher resolution and process-tree
 //! helpers are always enabled.
@@ -116,6 +123,21 @@
 //! terminate observation explicitly, with failure readable independently of events.
 //! Profile launches preserve unattended defaults. See `codex` for limits and scope.
 //!
+//! # Unified sessions
+//!
+//! With `session`, `session::Session` gives one code path for every profile that declares
+//! a native protocol (`agent::AgentProfile::rpc_protocol`): `codex`, `opencode`,
+//! `antigravity` and `claude` among the built-ins; `pi` and `cursor` are refused before
+//! anything starts. It spawns the profile's launch (or a prepared one), performs the
+//! handshake on a short-lived helper thread and reports readiness once with the native
+//! session ID. `send` starts one turn and never queues; exactly one event marks that
+//! turn's end, or the event stream closes with a sticky `session::SessionFailure`.
+//! Events keep the adapter's `portable::EventV1` and native envelope, and add their scope
+//! (root or another thread), ACP replay and a single-use approval token whose
+//! `allow`/`deny` never widen permission. Resume uses an exact native ID and never falls
+//! back to a new session. The adapters stay reachable through `Session::native`. See
+//! `session`.
+//!
 //! # Install and sign-in probes
 //!
 //! With `probe`, `probe::probe_agents` checks per profile whether the CLI is installed
@@ -136,7 +158,10 @@
 //! `EventStream` wraps a receiver with `async fn next` (no `futures` dependency),
 //! `Terminal::events_stream` subscribes a stream, `Ticket::outcome` and
 //! `AgentTerminal::send_async` await delivery, and `kill_async` runs teardown on Tokio's
-//! blocking pool. See `async_api`.
+//! blocking pool. See `async_api`. With `session` too, `session::ReadyTicket::wait_async`,
+//! `session::ReplyTicket::wait_async` and `session::SessionEvents::recv` (or `poll_recv`)
+//! await the session facade's readiness, approval replies and events, woken by the
+//! adapters without a thread and cancel-safe; see `session`.
 //!
 //! # Threading model
 //!
@@ -146,7 +171,8 @@
 //!   threads; RPC children spawn stderr, reader and writer threads. `probe_agents` spawns
 //!   and joins one thread per profile. With `tokio`, each `EventStream` adds a forwarding
 //!   thread (exiting on drop or after draining a disconnected receiver; a full unread
-//!   stream keeps it waiting); `Ticket::outcome` adds none.
+//!   stream keeps it waiting); `Ticket::outcome` and the session facade's async waits add
+//!   none.
 //! - Events use bounded channels: drain or drop every receiver, or a full channel will
 //!   stall the session.
 //! - Teardown closes publication and resolves agent tickets independently of event
@@ -226,6 +252,8 @@ extern crate self as agent_link;
 //   codex/models.rs          reads one `model/list` page, for the adapter and model lookups
 //   portable.rs    [codex]   versioned host event projections, origin and usage types
 //   protocol/      [codex]   shared completion, pending-admission and event-queue primitives
+//   session/       [session] Session facade: spec, handshake thread, turn ends, approvals;
+//                            with `tokio`, awaitable tickets and events (no thread)
 //   probe/mod.rs   [probe]   ProbeResult, probe_agents, probe_profile_detailed
 //   probe/report.rs          ProbeOptions, ProbeReport and its parts
 //   probe/target.rs          ProbeTarget: one lookup result and one environment
@@ -293,3 +321,5 @@ pub use pty::{
 pub mod acp;
 #[cfg(feature = "claude")]
 pub mod claude;
+#[cfg(feature = "session")]
+pub mod session;

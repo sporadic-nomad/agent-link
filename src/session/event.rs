@@ -1,0 +1,132 @@
+//! One event type over the three adapters, with the facade's facts about it.
+use std::fmt;
+use std::sync::Arc;
+
+use serde_json::Value;
+
+use super::reply::{Reply, ReplyText};
+use super::{AutoAnswer, SessionApproval};
+use crate::portable::{CompletionStatus, EventKind, EventV1};
+
+/// Whether an event belongs to the session's own native conversation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Scope {
+    /// The root session or thread, or an event that names none.
+    Root,
+    /// Another native thread that the agent reports, such as a Codex subagent. It never
+    /// ends the root turn and never carries a usable approval token.
+    Other,
+}
+
+/// The end of the turn that [`Session::send`](super::Session::send) started.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct TurnEnd {
+    /// The native terminal classification. A refused turn is
+    /// [`CompletionStatus::Failed`]. An interrupted turn is `Interrupted` for Codex and
+    /// ACP, but an error result for Claude: `Failed`, or `Unknown` for a result subtype
+    /// that the adapter doesn't know. See [`interrupt_requested`](Self::interrupt_requested).
+    pub status: CompletionStatus,
+    /// The agent refused the turn with a native error, so it never started: Codex's error
+    /// response to `turn/start`, or ACP's to `session/prompt`. Claude has no such answer;
+    /// its refusals arrive as an error result.
+    pub rejected: bool,
+    /// [`Session::interrupt`](super::Session::interrupt) was admitted during this turn, on
+    /// every protocol alike. The status stays the agent's own: the turn can still have
+    /// completed or failed on its own before the interrupt took effect, and Claude's result
+    /// doesn't say which, so the facade never reports Claude's turn as `Interrupted`.
+    pub interrupt_requested: bool,
+}
+
+/// One native event, in arrival order, with what the facade knows about it.
+///
+/// Sensitive: the projection, envelope and approval can hold prompts, output, commands
+/// and paths, so `Debug` shows only the facts.
+#[non_exhaustive]
+pub struct SessionEvent {
+    /// The adapter's version 1 projection, unchanged. Its context has the native session,
+    /// turn, item and request identities.
+    pub portable: EventV1,
+    /// The complete native envelope, unless omitted by
+    /// [`SessionSpec::with_native_events`](super::SessionSpec::with_native_events).
+    pub native: Option<Arc<Value>>,
+    /// A single-use answer for an approval request on the root session. Under an
+    /// automatic [`ApprovalPolicy`](super::ApprovalPolicy) it's already been used, and
+    /// [`auto_answer`](Self::auto_answer) says how.
+    pub approval: Option<SessionApproval>,
+    /// What an automatic approval policy answered, if one did.
+    pub auto_answer: Option<AutoAnswer>,
+    /// Root session or another native thread.
+    pub scope: Scope,
+    /// Replayed history, not new activity: ACP `session/load` sends the old conversation
+    /// as updates before its response. Never set for Codex or Claude.
+    pub replayed: bool,
+    /// Set on exactly the event that ends the turn started by
+    /// [`Session::send`](super::Session::send): Codex's root `turn/completed` for that
+    /// turn, or its `turn/start` response when that response already shows the turn as
+    /// refused or ended (`native_method` is `"turn/start"`); ACP's `session/prompt`
+    /// response; Claude's `result`. After it, `send` is admitted again.
+    pub turn_end: Option<TurnEnd>,
+    pub(super) reply: Option<Reply>,
+}
+
+impl SessionEvent {
+    /// The reply text that this event adds, the same way on every protocol: **append
+    /// `text` from every event that has one, and each reply item's text arrives exactly
+    /// once**, as it streams. Start a new line or block when
+    /// [`item`](ReplyText::item) changes, and replace the item's text when
+    /// [`rewrite`](ReplyText::rewrite) is set.
+    ///
+    /// The facade reconciles each protocol's text updates, which
+    /// [`portable`](Self::portable) keeps unchanged:
+    ///
+    /// | Protocol | Native text | What `reply` gives |
+    /// |---|---|---|
+    /// | Codex | Deltas, then snapshots of the same item (`item/started`, `item/completed`) | Each delta, and only the part of a snapshot that its item hasn't delivered |
+    /// | ACP | Deltas without an item ID | Each delta. A new item starts after a root event that names a tool call |
+    /// | Claude | Each content block whole, one `assistant` message each; partial deltas before it only if the launch has `--include-partial-messages` | Each delta, then only the part of the whole block that its deltas didn't deliver; each whole block without deltas whole. Each block is its own item |
+    ///
+    /// A snapshot that doesn't extend what its item has delivered, such as a Codex
+    /// `item/completed` that differs from its deltas, or a whole Claude block that its
+    /// partial deltas contradict, is a rewrite: `text` is then the whole new text. The
+    /// facade's own Claude launch doesn't ask for partial messages, so Claude's text
+    /// arrives a block at a time; see [`profile_launch`](super::profile_launch).
+    ///
+    /// `None` for an event without new reply text, for another thread's text
+    /// ([`Scope::Other`]) and for replayed history: read those from `portable`. Root text
+    /// that arrives outside a turn is given the same way, and its items are forgotten at
+    /// the next turn end.
+    ///
+    /// The facade keeps no reply text: at most [`REPLY_ITEMS`](super::REPLY_ITEMS) items'
+    /// lengths and digests, cleared at each turn end (see there for what happens past
+    /// that). The result borrows the event's own text; after a change to `portable`, it's
+    /// `None` if it no longer fits.
+    pub fn reply(&self) -> Option<ReplyText<'_>> {
+        let reply = self.reply?;
+        let EventKind::Text { text, .. } = &self.portable.kind else {
+            return None;
+        };
+        Some(ReplyText {
+            text: text.get(reply.start..)?,
+            item: reply.item,
+            phase: reply.phase,
+            rewrite: reply.rewrite,
+        })
+    }
+}
+
+impl fmt::Debug for SessionEvent {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SessionEvent")
+            .field("seq", &self.portable.context.seq)
+            .field("has_native", &self.native.is_some())
+            .field("has_approval", &self.approval.is_some())
+            .field("auto_answer", &self.auto_answer)
+            .field("scope", &self.scope)
+            .field("replayed", &self.replayed)
+            .field("turn_end", &self.turn_end)
+            .field("reply", &self.reply())
+            .finish_non_exhaustive()
+    }
+}

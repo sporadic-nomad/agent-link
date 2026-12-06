@@ -2,7 +2,7 @@
 
 This chapter covers permission postures (`Permissions`), folder-trust steering (`TrustPolicy`), foreground trust (`ForegroundPolicy`), static profile compatibility metadata, profile facts and checks of operator input, program lookup, and runtime CLI probes (`probe` feature).
 
-**Prev:** [Agents & Delivery](agents-and-delivery.md) · **Next:** [RPC & Native Adapters](rpc-and-native-adapters.md)
+**Prev:** [Agents & Delivery](agents-and-delivery.md) · **Next:** [Unified Sessions](sessions.md)
 
 ---
 

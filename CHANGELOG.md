@@ -6,6 +6,49 @@ format. Versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
+### Added
+
+- `session` feature: `session::Session` drives Codex app-server, ACP and Claude
+  stream-json through one API, on top of the existing adapters. It reads the protocol from
+  the profile, sends the handshake on a short-lived helper thread and reports readiness
+  once, with the native session ID. `send` starts one turn and never queues (`NotReady`,
+  `Busy`); exactly one event marks that turn's end, including a turn that the agent
+  refuses, or the stream closes with a sticky `SessionFailure`. `send`'s deadline bounds
+  only the agent's acknowledgement on every protocol, never the turn; an ACP turn is
+  bounded by `SessionSpec::with_turn_timeout` (one hour by default, zero refused), and
+  Codex and Claude turns end only by themselves, `interrupt` or `close`.
+  `TurnEnd::interrupt_requested` says on every protocol that the host interrupted the
+  turn, whose status stays the agent's own (Claude's is an error result). Events keep the
+  adapters' `portable::EventV1` and native envelope, and say whether they belong to
+  another thread (such as a Codex subagent) or replay ACP history. `SessionEvent::reply()`
+  gives each root reply item's text exactly once on every protocol, as it streams:
+  Codex's deltas reconciled with its snapshots, ACP's deltas, and Claude's whole content
+  blocks (with partial deltas, if a prepared launch asks for them), with a `ReplyItem`, the
+  native phase and a `rewrite` flag for a snapshot that replaces the item's text. It keeps
+  no text, only `session::REPLY_ITEMS` (64) items' lengths and digests per turn.
+  Approvals become one single-use token whose `allow` and `deny` choose only one-time
+  native decisions, and a spawn-time `ApprovalPolicy` can answer them automatically. They
+  expire after 5 minutes by default on every protocol, Claude's too (the facade raises
+  the Claude adapter's 60 seconds; `claude::Limits::default()` is unchanged). Resume uses
+  an exact native ID: ACP prefers `session/resume`, then `session/load`, and never starts
+  a new session. `session::profile_launch` builds the launch without starting anything;
+  for a profile with the ID `claude` it's the adapter's own launch, with approvals routed
+  over stdio and without partial messages. With `tokio` too,
+  `ReadyTicket::wait_async`, `ReplyTicket::wait_async` and `SessionEvents::recv` (and
+  `poll_recv`, for a `futures::Stream` wrapper) await readiness, approval replies and
+  events without blocking a runtime thread. They add no thread and no buffer: the
+  adapters wake the task, so order, event budgets, terminal overflow, turn ends, reply
+  text and automatic approval answers stay as they are, and dropping a pending wait loses
+  no event. There's no async close, because `close` and Drop never block.
+  The `session_prompt` example
+  runs one real turn on `codex`, `claude`, `opencode` or `antigravity` through the same
+  code, and the new [Unified Sessions](docs/sessions.md) manual page covers each
+  protocol's turn end, reply text, approval decisions, resume, async use and limits. The
+  facade has been tested only against an offline fake agent on macOS.
+- `agent::RpcProtocol` and `AgentProfile::rpc_protocol` (default `None`) declare which
+  native protocol a profile's stdio launch speaks: `codex`, `opencode`, `antigravity` and
+  `claude` do; `pi` and `cursor` don't. Host profiles can declare one too.
+
 ## [0.4.1] — 2026-12-05
 
 This release also publishes `agent-link-config` 0.1.1, which requires core 0.4.1. Neither

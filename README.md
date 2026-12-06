@@ -5,10 +5,13 @@ in progress) into Rust applications through PTY or structured stdio transports.
 
 For interactive sessions, spawn an agent in the user's login shell or directly, watch
 its screen through a headless terminal model, steer startup dialogs, paste messages and
-verify submission. For headless sessions, use the bounded JSON-lines stdio transport
-and implement the agent's protocol on top, or enable an optional ACP, Claude stream-json or
-Codex app-server adapter for native requests, turns and approvals. The library manages process lifecycles,
-streams events, and checks whether supported agents are installed and signed in.
+verify submission. For headless sessions, the `session` facade drives Codex, Claude and
+ACP agents (OpenCode, Antigravity) through one API: start one from its profile, wait for
+readiness, send a message, read one event stream that marks the turn's end, and answer
+approvals with one token. Beneath it are the individual ACP, Claude stream-json and Codex
+app-server adapters, and a bounded JSON-lines stdio transport for any other protocol.
+The library manages process lifecycles, streams events, and checks whether supported
+agents are installed and signed in.
 
 The crate has no UI and no host-framework dependency: a desktop app, a TUI or a test
 harness renders the byte stream itself and drives the agent through a synchronous,
@@ -36,10 +39,11 @@ sandbox. Configure `Permissions::AgentDefault` to use the CLI's policy, or
 | `agent::turns` | `turns` | Controlled direct PTYs on macOS arm64. Claude and Codex can yield explicit final replies, Pi yields inferred replies, and Cursor reports completion with separately opted-in mixed text. Each reader requires host-enforced writer isolation. Receivers can wait with a timeout or, with `tokio`, be awaited. [Claude setup](docs/agents-and-delivery.md#claude-pty-final-replies) · [Codex, Pi and Cursor setup](docs/pty-transcript-sources.md). The separate `ambient` tier reads a CLI's own transcript for any PTY on Unix and Windows, with evidence labels but no writer exclusion or attribution guarantee; the Claude, Codex, Pi and Cursor profiles bring best-effort sources for the user's own configuration directory (Cursor's text only by opt-in). OpenCode, which writes no transcript, is read from its TUI's own loopback server after an opt-in launch (`AgentTerminal::spawn_with_ambient_feed`). Connection refusal or timeout reports `NotListening`. An OpenCode launch that enables `--mini` returns `InvalidInput` before spawn. OpenCode uses assistant parent IDs and tool state to exclude narration from queued prompts, keeps auto-compaction within the original prompt and retries a trailing reply when its idle notification arrives before the server clears its busy status. An ambient transcript lookup that runs out of bytes reports `ReadBudgetExceeded`. Quiet and departure inference require a complete final transcript line. A transcript truncated during the initial scan resumes from the observed shorter EOF. New transcripts skip shared conversation prefixes. A repeated reply after the files diverge is delivered. A suspended shell launch resumes observation when its identified process group regains the foreground. Terminal closure reconciles the latest launch before the final lookup. On departure, the worker drains the known transcript and checks for a session switch using the departing launch’s context when lookup is allowed. Each drain pass checks the captured file identity and EOF. A replacement or a changed file revision at the same length closes the receiver with `IncompleteDrain`. Final feed pages share a two-second deadline. OpenCode uses only its existing verified connections during that drain. A previously observed transcript disappearing or an OpenCode fetch exhausting its final retries closes the receiver with `IncompleteDrain`. Queued turns remain available. Ambient receivers can wait and be awaited the same way. [Ambient turns](docs/pty-ambient-turns.md). |
 | `agent::questions` | `questions` | Observe a complete interactive question, then answer its terminal-local ID with a bounded ticket. Supported sources include verified Claude and Codex transcripts, a Cursor command approval and session-bound OpenCode feeds. Best effort on any PTY: Claude and Codex questions from an ambient attachment, relayed only while the screen shows the same question, and OpenCode questions from the TUI's own server after `spawn_with_ambient_feed`. Pass the displayed root session ID to `OpenCodeAmbientQuestions::new` and stop observation before switching sessions. Windows question observation requires opting into `ForegroundPolicy::AcceptHeuristic`. [Setup and limits](docs/agents-and-delivery.md#pty-questions) · [Ambient questions](docs/agents-and-delivery.md#best-effort-ambient-questions). |
 | `tools` (`AgentTools`) | `tools` | Attaches consumer-owned CLI commands and MCP connections to one run, with child PATH/environment, provider configuration and temporary-file ownership. [Guide](docs/application-tools.md). |
-| `rpc` (`RpcChild`) | `rpc` | An agent CLI headless over stdio: one event per stdout line, a stderr tail, process-group teardown. |
-| `acp` (`AcpClient`) | `acp` | Optional bounded stable-v1 ACP adapter: strict session restore, session modes and config options (such as the model), text prompts, cooperative cancel and origin-bound permissions. [Guide](docs/rpc-and-native-adapters.md#agent-client-protocol-acp). |
-| `claude` (`ClaudeSession`) | `claude` | Optional persistent Claude stream-json sessions: initialize, bounded user/control writes, results, explicit resume binding and single-use approval tokens. [Guide](docs/rpc-and-native-adapters.md#claude-stream-json-claude). |
-| `codex` (`CodexAppServer`) | `codex` | Optional owned-stdio Codex pilot: one managed root thread per connection, correlated requests, native turn events, bounded approvals and explicit overload. [Guide](docs/rpc-and-native-adapters.md#codex-app-server-codex). |
+| `session` (`Session`) | `session` | One code path for every profile with a native protocol (`codex`, `claude`, `opencode`, `antigravity`). The profile names its protocol; the handshake reports readiness once; `send` starts one turn, and one event marks its end; events say whether they come from another thread or replay history; approvals become one single-use `allow`/`deny` token. Built on the three adapters below. [Guide](docs/sessions.md). |
+| `rpc` (`RpcChild`) | `rpc` | The stdio transport beneath the native adapters, for any other protocol: an agent CLI headless over stdio, one event per stdout line, a stderr tail, process-group teardown. |
+| `acp` (`AcpClient`) | `acp` | The ACP adapter beneath `session`, for what the facade doesn't cover: bounded stable-v1 ACP with strict session restore, session modes and config options (such as the model), text prompts, cooperative cancel and origin-bound permissions. [Guide](docs/rpc-and-native-adapters.md#agent-client-protocol-acp). |
+| `claude` (`ClaudeSession`) | `claude` | The Claude adapter beneath `session`: persistent stream-json sessions with initialize, bounded user/control writes, results, explicit resume binding and single-use approval tokens. [Guide](docs/rpc-and-native-adapters.md#claude-stream-json-claude). |
+| `codex` (`CodexAppServer`) | `codex` | The Codex adapter beneath `session`: owned-stdio app-server pilot with one managed root thread per connection, correlated requests, native turn events, steering, bounded approvals and explicit overload. [Guide](docs/rpc-and-native-adapters.md#codex-app-server-codex). |
 | `program` (`find_program`) | `agent` | Finds an agent's program and the final `PATH` for its process, using the same login shell as an RPC launch on Unix. Launches and checks use the result only if the host passes it on. [Guide](docs/permissions-and-probes.md#finding-a-program-program). |
 | `final_env` (`FinalEnv`) | `agent` | Sets an RPC launch's final environment after Unix startup files run, including the `PATH` from `find_program`, so they can't change it. Other platforms set the same values directly. Optional: pass it with `rpc::RpcSpawn`. [Guide](docs/permissions-and-probes.md#keeping-the-final-environment-final_env). |
 | `probe` (`probe_agents`, `probe_agents_detailed`, `probe_profile_detailed`) | `probe` | Installed and three-way sign-in checks; detailed reports retain bounded version output, launcher identity, outcomes, a fixed sign-in type and context caveats. `probe_profile_detailed` checks one instance, with a `find_program` result and its final environment. [Guide](docs/permissions-and-probes.md#cli-installation--sign-in-probes-probe-feature). |
@@ -78,8 +82,11 @@ Add the crate from crates.io:
 [dependencies]
 agent-link = "0.4" # screen + agent
 # agent-link = { version = "0.4", default-features = false }
+# agent-link = { version = "0.4", features = ["session"] } # Codex, Claude and ACP agents through one API
+# agent-link = { version = "0.4", features = ["session", "tokio"] } # the same, awaited
 # agent-link = { version = "0.4", features = ["rpc", "probe", "tokio"] }
-# Optional native/presentation features: "acp", "claude", "codex", "approvals", "observers", "transcript"
+# Single native adapters ("session" enables all three): "acp", "claude", "codex"
+# Optional native/presentation features: "approvals", "observers", "transcript"
 # Add "tools" for application CLI/MCP attachments.
 ```
 
@@ -88,7 +95,7 @@ For development, use `{ path = "../agent-link" }` or
 
 ## Examples
 
-The three examples quoted below live in [`examples/`](examples/);
+The four examples quoted below live in [`examples/`](examples/);
 `tests/readme.rs` checks their excerpts. Additional examples in [`examples/`](examples/)
 include:
 - Offline/local: [`custom_profile`](examples/custom_profile.rs) (default features),
@@ -97,7 +104,9 @@ include:
   [`tokio_shell`](examples/tokio_shell.rs) (`--no-default-features --features tokio`),
   [`pty_recovery_observers`](examples/pty_recovery_observers.rs) (`--features "screen,observers,transcript"`),
   and [`capture`](examples/capture.rs) (fixture recorder; `--features screen`).
-- Real CLI turns: [`codex_app_server`](examples/codex_app_server.rs) (`--features codex`),
+- Real CLI turns on one native adapter each, the layer beneath
+  [`session_prompt`](examples/session_prompt.rs) (quoted below):
+  [`codex_app_server`](examples/codex_app_server.rs) (`--features codex`),
   [`acp_prompt`](examples/acp_prompt.rs) (`--features acp`), and
   [`claude_session`](examples/claude_session.rs) (`--features claude`).
 
@@ -245,6 +254,108 @@ program owns the terminal), `TrustPromptBlocking`, `DialogBlocking`, `SubmitUnve
 0 only on `Delivered`. `UnverifiedEnter` occurs only with the
 `UnreadableComposer::EnterOnce` opt-in: one Enter was written without composer evidence. A redraw restarts the
 paste quiet interval before that Enter on both sends and resets.
+
+### One session API for native agents
+
+```text
+cargo run -p agent-link --example session_prompt --features session -- claude
+```
+
+This is a **real turn on your account**, in the current directory, with the profile's
+default **YOLO/unattended permissions**. The example takes `codex` (the default),
+`claude`, `opencode` or `antigravity`, and has no code for any one of them: each built-in
+profile declares the native protocol that its stdio launch speaks
+(`AgentProfile::rpc_protocol`), and the session picks the adapter from it:
+
+| Profile | Protocol (`RpcProtocol`) | Adapter beneath the session |
+| --- | --- | --- |
+| `codex` | `CodexAppServer` (`codex app-server`) | `codex::CodexAppServer` |
+| `claude` | `ClaudeStreamJson` (the adapter's own launch, approvals over stdio) | `claude::ClaudeSession` |
+| `opencode` | `Acp` (`opencode acp`) | `acp::AcpClient` |
+| `antigravity` | `Acp` (`agy acp`) | `acp::AcpClient` |
+| `pi`, `cursor` | None | No adapter: `Session::spawn` refuses them with `SessionError::Unsupported` before starting anything |
+
+The example builds its spec from the profile that it's given
+([`examples/session_prompt.rs`](examples/session_prompt.rs)):
+
+```rust
+let id = std::env::args().nth(1).unwrap_or_else(|| "codex".into());
+let profile = ProfileRegistry::builtin()
+    .get(&id)
+    .ok_or("usage: session_prompt [codex|claude|opencode|antigravity]")?;
+// The profile declares its protocol. `pi` and `cursor` declare none, so
+// `Session::spawn` refuses them before starting anything.
+let spec = SessionSpec::from_profile(profile, std::env::current_dir()?);
+```
+
+`Session::spawn` returns at once. A helper thread performs the handshake, and `ready()`
+reports its outcome once. `send` starts one turn and never queues. Its deadline bounds
+only the agent's acknowledgement, never the turn: an ACP turn is bounded by
+`SessionSpec::with_turn_timeout` (one hour by default) instead, and a Codex or Claude
+turn by nothing, so `interrupt` or `close` ends a stuck one:
+
+```rust
+let (session, events) = Session::spawn(spec)?;
+let info = match session.ready().wait_until(Instant::now() + READY_WAIT) {
+    Some(outcome) => outcome?, // why the handshake failed, if it did
+    None => return Err("the handshake did not finish in time".into()),
+};
+writeln!(output, "Ready: {:?}", info.protocol)?;
+// The same short deadline on every protocol: it bounds the agent's acknowledgement,
+// never the turn. Missing it ends the session, and nothing is resent.
+session.send(prompt, Instant::now() + SEND_WAIT)?;
+```
+
+Then read the events until the one that ends the turn. `event.reply()` gives each reply
+item's text exactly once on every protocol, streamed wherever the protocol streams it:
+the new part of each delta or snapshot, the item that it belongs to, its phase, and a
+`rewrite` flag for the rare snapshot that replaces what was shown. An approval request
+carries one single-use token whose `allow` and `deny` choose only one-time native
+decisions:
+
+```rust
+let end = Instant::now() + TURN_WAIT;
+let mut last_item = None;
+while let Some(event) = events.recv_until(end) {
+    if let Some(approval) = &event.approval {
+        // Deny this one request: an unanswered one would expire and end the session.
+        // Under an automatic `ApprovalPolicy`, the token is already used: read
+        // `event.auto_answer` instead.
+        let _reply = approval.deny()?;
+        writeln!(output, "\n[denied an approval request]")?;
+    }
+    // Each reply item's text once, as it streams, on every protocol. Other threads
+    // (such as Codex subagents) and replayed history have none.
+    if let Some(reply) = event.reply() {
+        // A new item, or one that the agent rewrote, starts on a new line.
+        if reply.rewrite || last_item.is_some_and(|item| item != reply.item) {
+            writeln!(output)?;
+        }
+        last_item = Some(reply.item);
+        write!(output, "{}", reply.text)?;
+        output.flush()?;
+    }
+    if let Some(turn) = event.turn_end {
+        // Only a native success counts: not a refused, interrupted, failed or
+        // unknown turn.
+        if turn.rejected || turn.status != CompletionStatus::Completed {
+            let error = format!("turn did not succeed: {turn:?}; do not automatically resend");
+            return Err(error.into());
+        }
+        writeln!(output, "\nTurn completed")?;
+        return Ok(session.session_id());
+    }
+}
+```
+
+If the stream ends first, `session.failure()` says why; nothing is resent. The example
+then prints the native session ID, which `SessionSpec::with_resume` takes to continue the
+conversation. With feature `tokio`, `ReadyTicket::wait_async`, `ReplyTicket::wait_async`
+and `SessionEvents::recv` (or `poll_recv`, for a `Stream` wrapper) await the same
+outcomes and events; a dropped receive loses no event. `close` stays synchronous and
+never blocks. The facade has been tested only against an offline fake agent on macOS, not
+against the real CLIs. See [Unified Sessions](docs/sessions.md) for each protocol's
+turn-end rule, reply text, approval decisions, resume, async use and limits.
 
 ### A JSON-lines child
 
@@ -439,6 +550,19 @@ result??;
   other vendor-prefixed ones such as `KITTY_*` pass through unless your policy removes
   them), unless the host asks for another identity; the host's environment policy always
   wins.
+- **Unified sessions (`session`)** ([guide](docs/sessions.md)). `send` never queues:
+  `NotReady` before the handshake succeeds, `Busy` until the previous turn's end has been
+  received. Each admitted send ends in exactly one event with `turn_end`, or the stream
+  closes with a sticky `Session::failure()`. `send`'s deadline bounds only the agent's
+  acknowledgement; an ACP turn ends after `SessionSpec::with_turn_timeout` (one hour by
+  default) and a Codex or Claude turn only by itself, `interrupt` or `close`.
+  `SessionEvent::reply()` gives each reply item's text once, with at most
+  `session::REPLY_ITEMS` (64) items tracked per turn. Approval tokens are single-use, and
+  their `allow` and `deny` never choose a session-wide or persistent grant. **An
+  unanswered approval expires and ends the connection** after 5 minutes by default, on
+  every protocol. Resume restores exactly the given ID and never starts a new session
+  instead, though a resumed Claude session can write its first message before Claude
+  confirms the ID.
 - **Native protocol adapters (`codex`, `acp`, `claude`) and `approvals`.**
   - `codex` ([guide](docs/rpc-and-native-adapters.md#codex-app-server-codex)): manages one root thread per connection over owned
     strict-UTF-8 stdio. Resume requires turn history (`excludeTurns` omitted or `false`)
@@ -472,7 +596,8 @@ result??;
 - **Threads.** Calls never wait on the child. Each PTY session spawns reader and writer
   threads (an agent session two more); `RpcChild` spawns stderr, reader and writer threads
   (plus a lazy deadline worker on `send_line_tracked`), and native adapters add one
-  dispatcher thread. `observers::ObserverHub` runs one worker thread, `approvals::Executor`
+  dispatcher thread. A `session::Session` adds one helper thread that ends with its
+  handshake. `observers::ObserverHub` runs one worker thread, `approvals::Executor`
   runs a fixed worker pool and deadline monitor, and each `EventStream` (`tokio`) adds one
   forwarding thread. Teardown detaches session and adapter threads, never joins them.
 
@@ -487,7 +612,8 @@ result??;
 | cursor (**WIP**) | 2026.09.23 (trust); 2026.11.13 (`--force` login and isolated approval renderer) | pre-trust flag (saves a trust record); workspace-trust dialog; authenticated startup/composer unverified |
 
 The built-in `antigravity` profile discovers `agy`. For structured turns, launch
-`agy acp` with the `acp` feature. For a user-operated TUI, use a direct raw
+`agy acp` with the `acp` feature, or start the profile with the `session` feature. For a
+user-operated TUI, use a direct raw
 `Terminal`. Startup and verified PTY delivery through `AgentTerminal` are
 unsupported. [Antigravity setup and restore](docs/rpc-and-native-adapters.md#google-antigravity-cli)
 · [Recorded checks](docs/antigravity-validation.md)
@@ -557,6 +683,7 @@ Minimum Rust version: 1.85.
 - **User Manual Wiki:** [docs/README.md](docs/README.md) — [Getting Started](docs/getting-started.md),
   [PTY & Screen](docs/pty-and-screen.md), [Agents & Delivery](docs/agents-and-delivery.md),
   [Permissions & Probes](docs/permissions-and-probes.md),
+  [Unified Sessions](docs/sessions.md),
   [RPC & Native Adapters](docs/rpc-and-native-adapters.md),
   [Async & Presentation](docs/async-and-presentation.md),
   [Workspace Crates](docs/workspace-crates.md), and

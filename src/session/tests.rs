@@ -1,0 +1,468 @@
+use std::sync::Arc;
+use std::time::Duration;
+
+use serde_json::{Value, json};
+
+use super::approval::{
+    Choice, acp_choice, acp_reply, claude_choice, claude_reply, codex_choice, codex_reply,
+};
+use super::handshake::acp_restore;
+use super::*;
+use crate::agent::{AgentProfile, ProfileRegistry, RpcLaunch, RpcLaunchOptions};
+use crate::rpc::{RpcSpawnSpec, RpcTransportError};
+
+fn profile(id: &str) -> Arc<dyn AgentProfile> {
+    ProfileRegistry::builtin().get(id).unwrap()
+}
+
+#[test]
+fn handles_can_move_between_threads() {
+    fn check<T: Send + Sync>() {}
+    check::<Session>();
+    check::<SessionEvents>();
+    check::<SessionEvent>();
+    check::<SessionApproval>();
+    check::<ReadyTicket>();
+    check::<ReplyTicket>();
+    check::<SessionSpec>();
+}
+
+/// A multi-threaded runtime can spawn a task that awaits them.
+#[cfg(feature = "tokio")]
+#[test]
+fn async_waits_can_move_between_threads() {
+    fn check<T: Send>(_: &T) {}
+    let _ = |events: &mut SessionEvents, ready: &ReadyTicket, reply: &ReplyTicket| {
+        check(&ready.wait_async());
+        check(&reply.wait_async());
+        check(&events.recv());
+    };
+}
+
+#[test]
+fn adapter_failures_map_one_for_one() {
+    let transport = RpcTransportError::WriteDeadlineExceeded;
+    let codex = [
+        (codex::Failure::Closed, SessionFailure::Closed),
+        (codex::Failure::Eof, SessionFailure::Eof),
+        (
+            codex::Failure::Transport(transport.clone()),
+            SessionFailure::Transport(Some(transport.clone())),
+        ),
+        (codex::Failure::WriteFailed, SessionFailure::WriteFailed),
+        (
+            codex::Failure::DeadlineExceeded,
+            SessionFailure::DeadlineExceeded,
+        ),
+        (
+            codex::Failure::ApprovalExpired,
+            SessionFailure::ApprovalExpired,
+        ),
+        (
+            codex::Failure::ConsumerLagged,
+            SessionFailure::ConsumerLagged,
+        ),
+        (codex::Failure::Overloaded, SessionFailure::Overloaded),
+        (codex::Failure::Protocol, SessionFailure::Protocol),
+    ];
+    for (native, expected) in codex {
+        assert_eq!(SessionFailure::from(native), expected);
+    }
+    let acp = [
+        (acp::Failure::Closed, SessionFailure::Closed),
+        (acp::Failure::Eof, SessionFailure::Eof),
+        (
+            acp::Failure::Transport(transport.clone()),
+            SessionFailure::Transport(Some(transport)),
+        ),
+        (acp::Failure::WriteFailed, SessionFailure::WriteFailed),
+        (
+            acp::Failure::DeadlineExceeded,
+            SessionFailure::DeadlineExceeded,
+        ),
+        (
+            acp::Failure::ApprovalExpired,
+            SessionFailure::ApprovalExpired,
+        ),
+        (acp::Failure::ConsumerLagged, SessionFailure::ConsumerLagged),
+        (acp::Failure::Overloaded, SessionFailure::Overloaded),
+        (acp::Failure::Protocol, SessionFailure::Protocol),
+    ];
+    for (native, expected) in acp {
+        assert_eq!(SessionFailure::from(native), expected);
+    }
+    let claude = [
+        (claude::Failure::Closed, SessionFailure::Closed),
+        (claude::Failure::Eof, SessionFailure::Eof),
+        (claude::Failure::Protocol, SessionFailure::Protocol),
+        (claude::Failure::Deadline, SessionFailure::DeadlineExceeded),
+        (claude::Failure::Overload, SessionFailure::Overloaded),
+        (claude::Failure::Transport, SessionFailure::Transport(None)),
+    ];
+    for (native, expected) in claude {
+        assert_eq!(SessionFailure::from(native), expected);
+    }
+}
+
+type Check = fn(&SessionError) -> bool;
+
+#[test]
+fn adapter_refusals_map_to_session_errors() {
+    use codex::CodexError as C;
+    let codex: [(C, Check); 7] = [
+        (C::Transport(crate::Error::QueueFull), |e| {
+            matches!(e, SessionError::Transport(crate::Error::QueueFull))
+        }),
+        (C::Closed(codex::Failure::Eof), |e| {
+            matches!(e, SessionError::Closed(SessionFailure::Eof))
+        }),
+        (C::InvalidState, |e| matches!(e, SessionError::NotReady)),
+        (C::Busy, |e| matches!(e, SessionError::Busy)),
+        (C::TurnMismatch, |e| matches!(e, SessionError::NoActiveTurn)),
+        (C::StaleApproval, |e| {
+            matches!(e, SessionError::StaleApproval)
+        }),
+        (C::InvalidDecision, |e| {
+            matches!(e, SessionError::DecisionNotOffered)
+        }),
+    ];
+    for (native, check) in codex {
+        assert!(check(&native.into()));
+    }
+    use acp::AcpError as A;
+    let acp: [(A, Check); 7] = [
+        (A::Transport(crate::Error::Closed), |e| {
+            matches!(e, SessionError::Transport(crate::Error::Closed))
+        }),
+        (A::Closed(acp::Failure::Protocol), |e| {
+            matches!(e, SessionError::Closed(SessionFailure::Protocol))
+        }),
+        (A::InvalidState, |e| matches!(e, SessionError::NotReady)),
+        (A::Busy, |e| matches!(e, SessionError::Busy)),
+        (A::StaleApproval, |e| {
+            matches!(e, SessionError::StaleApproval)
+        }),
+        (A::InvalidDecision, |e| {
+            matches!(e, SessionError::DecisionNotOffered)
+        }),
+        (A::NotOffered, |e| matches!(e, SessionError::Unsupported)),
+    ];
+    for (native, check) in acp {
+        assert!(check(&native.into()));
+    }
+}
+
+#[test]
+fn messages_hold_no_native_text() {
+    let failure = SessionFailure::Transport(Some(RpcTransportError::WriteDeadlineExceeded));
+    assert!(failure.to_string().starts_with("agent transport failed: "));
+    assert_eq!(
+        SessionFailure::Transport(None).to_string(),
+        "agent transport failed"
+    );
+    assert_eq!(
+        SessionError::Closed(SessionFailure::Rejected).to_string(),
+        "session is closed: agent refused the session handshake"
+    );
+}
+
+#[test]
+fn codex_decisions_never_widen() {
+    let all = ["accept", "acceptForSession", "decline", "cancel"].map(Value::from);
+    assert_eq!(codex_choice(&all, Decision::Allow), Some(json!("accept")));
+    assert_eq!(codex_choice(&all, Decision::Deny), Some(json!("decline")));
+    // Cancel is a deny when decline isn't offered.
+    let some = [json!("acceptForSession"), json!("cancel")];
+    assert_eq!(codex_choice(&some, Decision::Allow), None);
+    assert_eq!(codex_choice(&some, Decision::Deny), Some(json!("cancel")));
+    let amendment = [json!({"acceptWithExecpolicyAmendment": {}})];
+    assert_eq!(codex_choice(&amendment, Decision::Allow), None);
+    assert_eq!(codex_choice(&amendment, Decision::Deny), None);
+}
+
+#[test]
+fn acp_decisions_follow_option_kinds_only() {
+    let params = json!({"options": [
+        {"optionId": "always", "name": "Allow once", "kind": "allow_always"},
+        {"optionId": "once", "name": "Yes", "kind": "allow_once"},
+        {"optionId": "never", "name": "Reject once", "kind": "reject_always"},
+        {"optionId": "no", "name": "No", "kind": "reject_once"},
+    ]});
+    let id = |choice| match choice {
+        Some(Choice::AcpSelect(id)) => Some(id),
+        _ => None,
+    };
+    assert_eq!(
+        id(acp_choice(&params, Decision::Allow)).as_deref(),
+        Some("once")
+    );
+    assert_eq!(
+        id(acp_choice(&params, Decision::Deny)).as_deref(),
+        Some("no")
+    );
+    // Only always-options: allow isn't offered; deny falls back to the native cancel.
+    let always = json!({"options": [
+        {"optionId": "a", "name": "Allow", "kind": "allow_always"},
+        {"optionId": "r", "name": "Reject", "kind": "reject_always"},
+    ]});
+    assert!(acp_choice(&always, Decision::Allow).is_none());
+    assert!(matches!(
+        acp_choice(&always, Decision::Deny),
+        Some(Choice::AcpCancel)
+    ));
+    assert!(matches!(
+        acp_choice(&json!({}), Decision::Deny),
+        Some(Choice::AcpCancel)
+    ));
+}
+
+#[test]
+fn claude_allow_replays_the_requests_own_input() {
+    let request = json!({"type": "control_request", "request_id": "r",
+        "request": {"subtype": "can_use_tool", "tool_name": "Write", "input": {"file_path": "x"}}});
+    assert!(matches!(
+        claude_choice(&request, Decision::Allow),
+        Some(Choice::ClaudeAllow(input)) if input == json!({"file_path": "x"})
+    ));
+    assert!(matches!(
+        claude_choice(&request, Decision::Deny),
+        Some(Choice::ClaudeDeny)
+    ));
+    let without = json!({"request": {"subtype": "can_use_tool", "input": "text"}});
+    assert!(claude_choice(&without, Decision::Allow).is_none());
+}
+
+#[test]
+fn reply_outcomes_keep_uncertainty() {
+    assert_eq!(
+        codex_reply(&codex::ReplyOutcome::Written),
+        ReplyOutcome::Written
+    );
+    assert_eq!(
+        codex_reply(&codex::ReplyOutcome::Unknown(codex::Failure::Eof)),
+        ReplyOutcome::Unknown(SessionFailure::Eof)
+    );
+    assert_eq!(
+        acp_reply(&acp::RequestOutcome::Written),
+        ReplyOutcome::Written
+    );
+    assert_eq!(
+        acp_reply(&acp::RequestOutcome::NotSent(acp::Failure::Closed)),
+        ReplyOutcome::NotWritten(SessionFailure::Closed)
+    );
+    assert_eq!(
+        acp_reply(&acp::RequestOutcome::OutcomeUnknown {
+            failure: acp::Failure::Eof,
+            write: None
+        }),
+        ReplyOutcome::Unknown(SessionFailure::Eof)
+    );
+    assert_eq!(
+        claude_reply(&claude::Outcome::Written),
+        ReplyOutcome::Written
+    );
+    assert_eq!(
+        claude_reply(&claude::Outcome::Failed {
+            failure: claude::Failure::Closed,
+            may_have_been_written: false
+        }),
+        ReplyOutcome::NotWritten(SessionFailure::Closed)
+    );
+    assert_eq!(
+        claude_reply(&claude::Outcome::Failed {
+            failure: claude::Failure::Transport,
+            may_have_been_written: true
+        }),
+        ReplyOutcome::Unknown(SessionFailure::Transport(None))
+    );
+}
+
+#[test]
+fn approval_policies_choose_one_time_decisions() {
+    assert_eq!(ApprovalPolicy::default(), ApprovalPolicy::Surface);
+    assert_eq!(ApprovalPolicy::Surface.decision(), None);
+    assert_eq!(ApprovalPolicy::AutoDeny.decision(), Some(Decision::Deny));
+    assert_eq!(ApprovalPolicy::AutoAllow.decision(), Some(Decision::Allow));
+}
+
+#[test]
+fn acp_restore_prefers_resume_and_never_falls_back_to_new() {
+    let caps = |caps: Value| json!({"protocolVersion": 1, "agentCapabilities": caps});
+    let both = caps(json!({"loadSession": true, "sessionCapabilities": {"resume": {}}}));
+    assert_eq!(acp_restore(&both), Some("session/resume"));
+    let load = caps(json!({"loadSession": true, "sessionCapabilities": {}}));
+    assert_eq!(acp_restore(&load), Some("session/load"));
+    // A non-object resume capability isn't advertised.
+    let neither = caps(json!({"loadSession": false, "sessionCapabilities": {"resume": true}}));
+    assert_eq!(acp_restore(&neither), None);
+    assert_eq!(acp_restore(&caps(json!({}))), None);
+}
+
+#[test]
+fn builtin_profiles_declare_their_protocols() {
+    let expected = [
+        ("claude", Some(RpcProtocol::ClaudeStreamJson)),
+        ("opencode", Some(RpcProtocol::Acp)),
+        ("pi", None),
+        ("codex", Some(RpcProtocol::CodexAppServer)),
+        ("cursor", None),
+        ("antigravity", Some(RpcProtocol::Acp)),
+    ];
+    for (id, protocol) in expected {
+        assert_eq!(profile(id).rpc_protocol(), protocol, "{id}");
+    }
+}
+
+#[test]
+fn profile_launch_uses_adapter_launches_and_refuses_before_spawn() {
+    let options = RpcLaunchOptions::default();
+    for id in ["pi", "cursor"] {
+        assert!(matches!(
+            profile_launch(profile(id).as_ref(), &options),
+            Err(SessionError::Unsupported)
+        ));
+    }
+    for options in [
+        RpcLaunchOptions::default().with_resume(true),
+        RpcLaunchOptions::default().with_probe(true),
+    ] {
+        assert!(matches!(
+            profile_launch(profile("codex").as_ref(), &options),
+            Err(SessionError::Transport(crate::Error::InvalidInput(_)))
+        ));
+    }
+    let (launch, protocol) = profile_launch(profile("claude").as_ref(), &options).unwrap();
+    assert_eq!(protocol, RpcProtocol::ClaudeStreamJson);
+    assert_eq!(launch, claude::launch_with_options(&options, true).unwrap());
+    assert!(!launch.args.iter().any(|a| a == "--print" || a == "-p"));
+    assert!(
+        launch
+            .args
+            .windows(2)
+            .any(|w| w == ["--permission-prompt-tool", "stdio"])
+    );
+    let (launch, protocol) = profile_launch(profile("codex").as_ref(), &options).unwrap();
+    assert_eq!(protocol, RpcProtocol::CodexAppServer);
+    assert_eq!(
+        launch,
+        RpcLaunch::for_profile(profile("codex").as_ref(), &options).unwrap()
+    );
+    for id in ["opencode", "antigravity"] {
+        let (_, protocol) = profile_launch(profile(id).as_ref(), &options).unwrap();
+        assert_eq!(protocol, RpcProtocol::Acp);
+    }
+    // Options that the launch builder refuses are its errors, for every protocol.
+    let refused = RpcLaunchOptions::default().with_extra_args(["--"]);
+    for id in ["claude", "codex", "opencode", "antigravity"] {
+        assert!(matches!(
+            profile_launch(profile(id).as_ref(), &refused),
+            Err(SessionError::Transport(_))
+        ));
+    }
+}
+
+fn refused(spec: SessionSpec) -> SessionError {
+    match Session::spawn(spec) {
+        Ok(_) => panic!("spawned"),
+        Err(error) => error,
+    }
+}
+
+fn invalid_input(error: &SessionError) -> bool {
+    matches!(
+        error,
+        SessionError::Transport(crate::Error::InvalidInput(_))
+    )
+}
+
+#[test]
+fn spawn_refuses_invalid_specs_before_starting_anything() {
+    // A launcher that would fail to start if anything were spawned.
+    let missing = RpcLaunch::new("/nonexistent/agent-link-session-test", &[]);
+    let spawn = || RpcSpawnSpec::new(missing.clone(), std::env::temp_dir());
+    for id in ["pi", "cursor"] {
+        let spec = SessionSpec::from_profile(profile(id), std::env::temp_dir());
+        assert_eq!(spec.protocol(), None);
+        assert!(matches!(refused(spec), SessionError::Unsupported));
+    }
+    let with_options = SessionSpec::from_spawn(spawn(), RpcProtocol::CodexAppServer)
+        .with_launch_options(RpcLaunchOptions::default());
+    assert!(invalid_input(&refused(with_options)));
+    let relative = RpcSpawnSpec::new(missing.clone(), "relative");
+    assert!(invalid_input(&refused(SessionSpec::from_spawn(
+        relative,
+        RpcProtocol::Acp
+    ))));
+    let zero = SessionSpec::from_spawn(spawn(), RpcProtocol::ClaudeStreamJson)
+        .with_startup_timeout(Duration::ZERO);
+    assert!(invalid_input(&refused(zero)));
+    // The turn timeout bounds only ACP, but a zero or unrepresentable one is refused for
+    // every protocol.
+    for protocol in [
+        RpcProtocol::CodexAppServer,
+        RpcProtocol::Acp,
+        RpcProtocol::ClaudeStreamJson,
+    ] {
+        for timeout in [Duration::ZERO, Duration::MAX] {
+            let spec = SessionSpec::from_spawn(spawn(), protocol).with_turn_timeout(timeout);
+            assert!(invalid_input(&refused(spec)), "{protocol:?} {timeout:?}");
+        }
+    }
+    let empty = SessionSpec::from_spawn(spawn(), RpcProtocol::ClaudeStreamJson).with_resume("");
+    assert!(invalid_input(&refused(empty)));
+    let client = SessionSpec::from_spawn(spawn(), RpcProtocol::Acp).with_client("", "1");
+    assert!(invalid_input(&refused(client)));
+    let resume = SessionSpec::from_profile(profile("claude"), std::env::temp_dir())
+        .with_launch_options(RpcLaunchOptions::default().with_resume(true));
+    assert!(invalid_input(&refused(resume)));
+}
+
+#[test]
+fn the_facade_gives_claude_approvals_five_minutes_and_turns_an_hour() {
+    let spec = SessionSpec::from_profile(profile("claude"), std::env::temp_dir());
+    assert_eq!(spec.turn_timeout, Duration::from_secs(60 * 60));
+    let five_minutes = Duration::from_secs(5 * 60);
+    assert_eq!(spec.claude_limits.approval_timeout, five_minutes);
+    // As Codex's and ACP's defaults, and only the facade's: the adapter's stays its own.
+    assert_eq!(spec.codex_limits.approval_timeout, five_minutes);
+    assert_eq!(spec.acp_limits.approval_timeout, five_minutes);
+    assert_eq!(
+        crate::claude::Limits::default().approval_timeout,
+        Duration::from_secs(60)
+    );
+    let limits = crate::claude::Limits {
+        events: 7,
+        ..Default::default()
+    };
+    let spec = spec.with_claude_limits(limits);
+    // A host's limits replace the default whole.
+    assert_eq!(spec.claude_limits.events, 7);
+    assert_eq!(spec.claude_limits.approval_timeout, Duration::from_secs(60));
+}
+
+#[test]
+fn debug_output_hides_arguments_and_identities() {
+    let launch = RpcLaunch::new("agent", &["--token=private-argument"]);
+    let spec = SessionSpec::from_spawn(
+        RpcSpawnSpec::new(launch, std::env::temp_dir()),
+        RpcProtocol::Acp,
+    )
+    .with_resume("private-session")
+    .with_client("private-client", "1")
+    .with_launch_options(RpcLaunchOptions::default().with_extra_args(["--private-extra"]));
+    let text = format!("{spec:?}");
+    assert!(text.contains("has_resume: true"), "{text}");
+    for private in [
+        "private-argument",
+        "private-session",
+        "private-client",
+        "private-extra",
+    ] {
+        assert!(!text.contains(private), "{text}");
+    }
+    let info = SessionInfo {
+        protocol: RpcProtocol::Acp,
+        session_id: Some("private-session".into()),
+    };
+    assert!(!format!("{info:?}").contains("private-session"));
+}

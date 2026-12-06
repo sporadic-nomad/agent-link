@@ -1,13 +1,20 @@
 # Headless Stdio (`rpc`) & Native Protocol Adapters
 
-This chapter covers structured stdio integrations: the generic line transport (`rpc`), versioned portable events (`portable`), the three bounded native adapters (`codex`, `acp`, `claude`), and opt-in approval callbacks (`approvals`).
+This chapter covers the layer beneath the [unified session facade](sessions.md): the generic line transport (`rpc`), versioned portable events (`portable`), the three bounded native adapters (`codex`, `acp`, `claude`), and opt-in approval callbacks (`approvals`).
+
+**To drive Codex, Claude or an ACP agent, start with [Unified Sessions](sessions.md).** Its
+`session::Session` gives every profile with a native protocol one code path: the handshake,
+readiness, turn ends, approvals and resume. It runs on the adapters described here, whose
+semantics, limits and evidence it keeps. Use an adapter directly for what the facade
+doesn't cover, or reach it from a running session with `Session::native`. Use `rpc` for a
+CLI without a native adapter, such as `pi`.
 
 To attach your application's own CLI commands or MCP servers without global installation
 or configuration, enable the optional [application tools facade](application-tools.md).
 It prepares the `RpcLaunch` passed to these transports; the application still implements
 its tools and server lifecycle.
 
-**Prev:** [Permissions & Probes](permissions-and-probes.md) · **Next:** [Async & Presentation](async-and-presentation.md)
+**Prev:** [Unified Sessions](sessions.md) · **Next:** [Async & Presentation](async-and-presentation.md)
 
 ---
 
@@ -416,7 +423,7 @@ observed successful result.
 
 ## Validation Evidence
 
-The native adapters have pinned synthetic protocol and offline pipe coverage. These fixtures establish the implemented subset; they do not establish authenticated model execution, universal provider interoperability, or Windows native runtime behavior.
+The native adapters have pinned synthetic protocol and offline pipe coverage. These fixtures establish the implemented subset; they do not establish authenticated model execution, universal provider interoperability, or Windows native runtime behavior. The session facade's own evidence is in [Unified Sessions](sessions.md#validation-evidence).
 
 | Adapter | Pinned evidence | Scope |
 | --- | --- | --- |

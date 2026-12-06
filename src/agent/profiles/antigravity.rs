@@ -6,7 +6,7 @@ use std::path::Path;
 use super::user_input::{ArgRules, NextWord, Syntax, check_env};
 use crate::agent::{
     AgentProfile, Dialog, LaunchPlan, Permissions, RpcLaunch, RpcLaunchOptions, RpcOverrides,
-    ShellKind, SignInCommand, TrustPolicy,
+    RpcProtocol, ShellKind, SignInCommand, TrustPolicy,
     compatibility::{Compatibility, Evidence, EvidenceKind, Support},
 };
 
@@ -285,6 +285,11 @@ impl AgentProfile for AntigravityProfile {
             model: false,
             extra_args: true,
         }
+    }
+
+    /// `agy acp` speaks ACP stable v1.
+    fn rpc_protocol(&self) -> Option<RpcProtocol> {
+        Some(RpcProtocol::Acp)
     }
 
     /// Builds `agy acp` with the selected permission policy. Like [`launch`](Self::launch),

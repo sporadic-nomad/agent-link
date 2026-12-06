@@ -383,6 +383,12 @@ impl ReplyTicket {
     pub fn wait_until(&self, deadline: Instant) -> Option<Arc<ReplyOutcome>> {
         self.0.wait_until(deadline)
     }
+
+    /// The completion, for the session facade's async reply tickets.
+    #[cfg(all(feature = "session", feature = "tokio"))]
+    pub(crate) fn completion(&self) -> &Completion<ReplyOutcome> {
+        &self.0
+    }
 }
 
 /// Outcome of an admitted control response.
@@ -413,6 +419,24 @@ pub struct CodexEvent {
     /// Present for supported command/file approval requests on the root thread only.
     /// Other threads' requests receive -32601 and are forwarded without a token.
     pub approval: Option<Approval>,
+    /// Set only on the `turn/start` responses that the session facade asks for: Codex
+    /// doesn't publish responses, so neither a refused turn nor one that its response
+    /// reports terminal would otherwise appear in stream order.
+    #[cfg_attr(not(feature = "session"), allow(dead_code))]
+    pub(crate) turn_start: Option<TurnStartResponse>,
+}
+
+/// What one `turn/start` response showed, committed with it under the controller lock.
+#[derive(Clone, Debug)]
+#[cfg_attr(not(feature = "session"), allow(dead_code))]
+pub(crate) struct TurnStartResponse {
+    /// Codex answered with a native error, so no turn started.
+    pub(crate) rejected: bool,
+    /// The turn that the response names.
+    pub(crate) turn_id: Option<String>,
+    /// That turn was already terminal when the response arrived: the response said so, or
+    /// a notification before it did.
+    pub(crate) terminal: Option<TurnStatus>,
 }
 
 /// A single bounded host event consumer. Dropping it causes terminal ConsumerLagged
@@ -423,6 +447,12 @@ impl CodexEvents {
     /// inspect the adapter's failure() to distinguish terminal state.
     pub fn recv_until(&self, deadline: Instant) -> Option<CodexEvent> {
         self.0.recv_until(deadline)
+    }
+
+    /// The queue, for the session facade's async receive.
+    #[cfg(all(feature = "session", feature = "tokio"))]
+    pub(crate) fn queue(&self) -> &Queue<CodexEvent> {
+        &self.0
     }
 }
 impl Drop for CodexEvents {

@@ -25,7 +25,7 @@ use super::user_input::{ArgRules, NextWord, Syntax, check_env, with_aws_keys, wi
 use crate::agent::detect::{dialog_at_bottom, has_any};
 use crate::agent::{
     AgentProfile, Dialog, LaunchPlan, ModelChoice, Permissions, RpcLaunch, RpcLaunchOptions,
-    RpcOverrides, ShellKind, SignInCommand, SignalHints, TrustPolicy, Unlock,
+    RpcOverrides, RpcProtocol, ShellKind, SignInCommand, SignalHints, TrustPolicy, Unlock,
 };
 use crate::screen::normalize;
 
@@ -515,6 +515,11 @@ impl AgentProfile for OpencodeProfile {
             model: false,
             extra_args: true,
         }
+    }
+
+    /// `opencode acp` speaks ACP stable v1.
+    fn rpc_protocol(&self) -> Option<RpcProtocol> {
+        Some(RpcProtocol::Acp)
     }
 
     /// No resume flag: `acp` takes no `--continue`. Restore the exact session after

@@ -23,8 +23,8 @@ use crate::agent::detect::{
 };
 use crate::agent::{
     AgentProfile, Dialog, DialogKind, LaunchPlan, LoginCheck, ModelChoice, Permissions, RpcLaunch,
-    RpcLaunchOptions, RpcOverrides, SeparationEvidence, ShellKind, SignInCommand, SignInMarker,
-    SignInMethod, SignalHints, TrustPolicy, Unlock,
+    RpcLaunchOptions, RpcOverrides, RpcProtocol, SeparationEvidence, ShellKind, SignInCommand,
+    SignInMarker, SignInMethod, SignalHints, TrustPolicy, Unlock,
 };
 use crate::screen::{cached, normalize};
 
@@ -997,6 +997,12 @@ impl AgentProfile for ClaudeProfile {
             model: true,
             extra_args: true,
         }
+    }
+
+    /// Claude's persistent stream-json control protocol. The session facade starts it
+    /// with `claude::launch_with_options`, not with this profile's `--print` launch.
+    fn rpc_protocol(&self) -> Option<RpcProtocol> {
+        Some(RpcProtocol::ClaudeStreamJson)
     }
 
     /// `probe` changes nothing: claude has no "no session" flag here.

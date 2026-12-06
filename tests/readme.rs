@@ -58,8 +58,13 @@ fn every_readme_code_block_is_quoted_from_compiled_code() {
             "examples/rpc_child.rs",
             code_lines(&read("examples/rpc_child.rs")),
         ),
+        (
+            "examples/session_prompt.rs",
+            code_lines(&read("examples/session_prompt.rs")),
+        ),
         ("src/async_api.rs", doc_lines(&read("src/async_api.rs"))),
     ];
+    let examples = sources.len() - 1;
     let blocks = rust_blocks(&read("README.md"));
     assert!(!blocks.is_empty(), "README.md has no ```rust block");
     for block in &blocks {
@@ -75,7 +80,7 @@ fn every_readme_code_block_is_quoted_from_compiled_code() {
         );
     }
     // Each example is quoted at least once.
-    for (name, lines) in &sources[..3] {
+    for (name, lines) in &sources[..examples] {
         assert!(
             blocks
                 .iter()

@@ -111,6 +111,9 @@ mod opencode_stub;
 mod process_peer;
 #[path = "fake_agent/scenes.rs"]
 mod scenes;
+#[cfg(feature = "session")]
+#[path = "fake_agent/session_peer.rs"]
+mod session_peer;
 #[cfg(feature = "tools")]
 #[path = "fake_agent/tools_peer.rs"]
 mod tools_peer;
@@ -151,6 +154,11 @@ fn main() {
     #[cfg(all(feature = "claude", feature = "codex"))]
     if let Ok(scene) = std::env::var(models_peer::SCENE) {
         models_peer::run(&scene);
+        return;
+    }
+    #[cfg(feature = "session")]
+    if let Ok(scene) = std::env::var(session_peer::SCENE) {
+        session_peer::run(&scene);
         return;
     }
     if process_peer::answer_check() {

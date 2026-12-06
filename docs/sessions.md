@@ -1,0 +1,688 @@
+# Unified Sessions (`session`)
+
+Enable `session` to drive Codex app-server, ACP agents (OpenCode, Antigravity) and Claude
+stream-json through one API. `session::Session` starts an agent from its profile, performs
+the handshake, reports readiness once, starts one turn per `send`, marks the event that ends
+it, and turns every approval request into one single-use token. It adds no dependency: it
+implies `codex`, `acp` and `claude`, and only composes those three
+[native adapters](rpc-and-native-adapters.md). **Their semantics, limits and evidence stay
+theirs.** Runnable example: [`examples/session_prompt.rs`](../examples/session_prompt.rs).
+
+```toml
+agent-link = { version = "0.4", features = ["session"] }
+# agent-link = { version = "0.4", features = ["session", "tokio"] } # to await it
+```
+
+**Prev:** [Permissions & Probes](permissions-and-probes.md) · **Next:** [RPC & Native Adapters](rpc-and-native-adapters.md)
+
+---
+
+## Choosing a Layer
+
+| Need | Use |
+| --- | --- |
+| One code path for Codex, Claude and ACP agents: start, readiness, turns, interrupts, approvals and resume | `session::Session` (this chapter) |
+| Something the facade doesn't cover, such as model and mode settings, Codex steering or model lists, or Claude's strict resume check | The adapter: [`Session::native`](#the-escape-hatch-sessionnative) for a running session, or the adapter on its own ([RPC & Native Adapters](rpc-and-native-adapters.md)) |
+| A CLI without a native adapter (`pi`'s JSON lines, or another protocol) | [`rpc::RpcChild`](rpc-and-native-adapters.md#generic-json-lines-rpc-rpc), with the protocol implemented by the host |
+| The CLI's own interactive TUI, with startup dialogs and on-screen delivery checks | [`agent::AgentTerminal`](agents-and-delivery.md) on a PTY |
+
+A session is structured stdio: there's no screen, and every message and event is the
+protocol's own. A PTY runs the CLI's TUI, which a person can also use. The two are separate
+processes and share nothing.
+
+---
+
+## Starting a Session
+
+### From a profile
+
+```rust
+use std::time::{Duration, Instant};
+use agent_link::agent::ProfileRegistry;
+use agent_link::session::{Session, SessionSpec};
+
+let profile = ProfileRegistry::builtin().get("opencode").expect("built-in");
+let spec = SessionSpec::from_profile(profile, "/absolute/path/to/project")
+    .with_client("my-app", "1.0.0");
+let (session, events) = Session::spawn(spec)?;
+let info = session.ready().wait_until(Instant::now() + Duration::from_secs(90));
+```
+
+The profile declares the protocol that its stdio launch speaks
+(`AgentProfile::rpc_protocol`), and the session picks the adapter from it:
+
+| Built-in profile | Protocol (`RpcProtocol`) | What starts | Adapter |
+| --- | --- | --- | --- |
+| `codex` | `CodexAppServer` | The profile's `codex app-server` launch | `codex::CodexAppServer` |
+| `claude` | `ClaudeStreamJson` | The adapter's own launch, `claude::launch_with_options`, with `--permission-prompt-tool stdio`; not the profile's `--print` launch | `claude::ClaudeSession` |
+| `opencode` | `Acp` | The profile's `opencode acp` launch | `acp::AcpClient` |
+| `antigravity` | `Acp` | The profile's `agy acp` launch | `acp::AcpClient` |
+| `pi`, `cursor` | None | Nothing: `Session::spawn` returns `SessionError::Unsupported` | None |
+
+- **Defaults:** `RpcLaunchOptions::default()`, so [unattended (YOLO) permissions](permissions-and-probes.md#permission-defaults-permissions).
+  The child inherits the host's environment and runs through the user's login shell on
+  Unix, as `RpcSpawnSpec::new` does. To change that, use a [prepared spawn](#from-a-prepared-spawn).
+- **`with_launch_options`** takes the permissions, program, model and extra arguments, with
+  the [same rules as other RPC launches](rpc-and-native-adapters.md#choosing-the-program-model-and-extra-arguments).
+  Their `resume` and `probe` must stay `false`: use [`with_resume`](#resume) instead.
+- **The folder:** ACP sends it to the agent as the session's folder, so for ACP it must be
+  absolute and valid UTF-8. Otherwise `spawn` refuses it before anything starts.
+- **The Claude launch is chosen by ID.** `profile_launch` uses the adapter's launch for
+  any profile whose ID is `claude`, including one that a host registers in place of the
+  built-in. A host profile with another ID that declares `ClaudeStreamJson` gets its own
+  `rpc_launch_with_options`, which must start a persistent stream-json session.
+- **Host profiles** declare a protocol by implementing `rpc_protocol`. Declare one only if
+  the launch speaks that protocol on stdio as soon as it starts. See
+  [Adding an Agent](adding-an-agent.md#native-protocol).
+
+`spec.protocol()` returns the protocol, or `None` for a profile that declares none.
+`SessionSpec`'s `Debug` shows no argument, environment value, resume ID or client identity.
+
+### From a prepared spawn
+
+Use a prepared spawn for a custom environment, shell,
+[final environment step](permissions-and-probes.md#keeping-the-final-environment-final_env),
+trace setting or [tool attachment](application-tools.md). `profile_launch` builds exactly
+the launch that `from_profile` would start, and its protocol, without starting anything:
+
+```rust
+use agent_link::agent::RpcLaunchOptions;
+use agent_link::rpc::RpcSpawnSpec;
+use agent_link::session::{SessionSpec, profile_launch};
+
+let (launch, protocol) = profile_launch(profile.as_ref(), &RpcLaunchOptions::default())?;
+let mut spawn = RpcSpawnSpec::new(launch, project_dir);
+spawn.env.inherit = false; // then set what the agent needs
+let spec = SessionSpec::from_spawn(spawn, protocol);
+```
+
+- `from_spawn` takes an `RpcSpawnSpec` or an `RpcSpawn` (for a `FinalEnv`).
+- **Nothing about the launch is checked against the protocol.** A launch that doesn't speak
+  it fails the handshake.
+- **Launch options are refused** with a prepared spawn: build them into the launch.
+- **Claude:** the launch must not resume or continue a session itself; use `with_resume`.
+  Without `--permission-prompt-tool stdio`, Claude sends no approval requests.
+- **Tools:** attach them to the launch that `profile_launch` returns. For `claude`,
+  `AgentTools::rpc_launch` would build the profile's `--print` launch instead. Tool
+  attachments haven't been run through the facade.
+
+### Options
+
+| Method | Default | Effect |
+| --- | --- | --- |
+| `with_launch_options(options)` | `RpcLaunchOptions::default()` | The profile's launch options. Only with `from_profile` |
+| `with_resume(id)` | A new session | Restores exactly this native session. See [Resume](#resume) |
+| `with_client(name, version)` | `agent-link` and this crate's version | The identity in Codex's and ACP's `initialize`. Claude has no such field. Neither may be empty |
+| `with_startup_timeout(timeout)` | 60 seconds | How long the whole handshake may take, from spawn. Zero is refused |
+| `with_turn_timeout(timeout)` | One hour | How long an ACP turn may take, from `send`. Zero is refused. Codex and Claude turns aren't bounded by it: see [What `send`'s deadline bounds](#what-sends-deadline-bounds) |
+| `with_approvals(policy)` | `ApprovalPolicy::Surface` | See [Approvals](#approvals) |
+| `with_native_events(native_events)` | `NativeEvents::Retain` | Whether events keep the native envelope. Approval tokens keep their request either way |
+| `with_codex_limits`, `with_acp_limits`, `with_claude_limits` | Each adapter's defaults | See [Limits](#limits) |
+
+### What `spawn` refuses
+
+`Session::spawn(spec)` returns `(Session, SessionEvents)` without waiting for the agent.
+**Nothing has started** when it returns one of these:
+
+- `SessionError::Unsupported` for a profile that declares no protocol, such as `pi` or
+  `cursor`.
+- `SessionError::Transport` for launch options that the profile refuses, launch options
+  with a prepared spawn, `resume` or `probe` in the launch options, an empty resume ID, a
+  zero startup or turn timeout, an empty client name or version, an ACP folder that isn't
+  absolute UTF-8, invalid adapter limits, and spawn failures.
+
+On Unix, a program that doesn't exist usually still passes `spawn`, because the login shell
+starts. Readiness then fails.
+
+---
+
+## Lifecycle and Readiness
+
+A short-lived helper thread sends the handshake. It waits only on request tickets, so it
+finishes whether or not events are read, and reading events never waits for it. It exits
+once readiness is settled, or as soon as the session closes.
+
+| Protocol | New session | `with_resume(id)` |
+| --- | --- | --- |
+| Codex | `initialize`, then `thread/start` | `initialize`, then `thread/resume` |
+| ACP | `initialize`, then `session/new` | `initialize`, then `session/resume` or `session/load` ([which](#acp-resume-or-load)) |
+| Claude | `initialize` | `--resume=<id>` on the launch, then `initialize` |
+
+`session.ready()` returns a `ReadyTicket`, and clones observe the same outcome.
+`outcome()` returns it without waiting, if the handshake has finished. `wait_until(deadline)`
+blocks; `None` there is a timeout, which cancels nothing, because the startup timeout still
+applies. The outcome is:
+
+- `Ok(SessionInfo { protocol, session_id })`. `session_id` is the native ID for a later
+  resume: the Codex thread, the ACP session or the Claude session. **A new Claude session
+  reports its ID with its first turn, so it's `None` here.** Read `session.session_id()`
+  after that turn.
+- `Err(SessionFailure)`: why the handshake failed, such as `Rejected` when the agent
+  answered a handshake request with an error, `DeadlineExceeded` after the startup timeout,
+  or `Closed` after `close()`. The session has ended, and its event stream closes.
+
+**Events queue during the handshake, within the adapter's event budget.** ACP publishes
+the handshake's responses as events, and an ACP `session/load` replays history before its
+response. If that history holds more events than the budget, the connection ends with
+`SessionFailure::ConsumerLagged`. If a resume may load, read events while you wait for
+readiness, for example by checking `ready().outcome()` between short `recv_until` calls.
+
+`session.session_id()` returns the native ID once the handshake has succeeded: the resumed
+ID, or the one that the agent reported. It's still readable after a later failure, and
+`None` if the handshake failed. `session.generation()` is the adapter's local transport
+generation, never a native ID.
+
+### Closing
+
+`session.close()` settles readiness with `SessionFailure::Closed` if the handshake hasn't
+finished, settles the adapter's tickets and tears the child down asynchronously. The event
+stream closes after its queued events. It's idempotent, and dropping the `Session` does the
+same. **It cancels no remote work explicitly:** call `interrupt` first if the agent should
+stop a turn. Event receivers never keep the session alive.
+
+### Threads and locks
+
+`Session` and `SessionEvents` are `Send + Sync` and need no async runtime. Each adapter
+keeps its dispatcher thread, and the facade adds only the helper thread above. The facade's
+own lock is taken before an adapter's, never during blocking I/O, a wait or a host
+callback, and adapters never take it. Events are mapped as they are received, so their
+order and bounds are the adapter's.
+
+---
+
+## Turns
+
+`session.send(text, deadline)` starts one turn. **It never queues.** Nothing is sent when it
+returns one of these:
+
+| Error | When |
+| --- | --- |
+| `SessionError::NotReady` | Before the handshake has succeeded |
+| `SessionError::Busy` | Until the previous turn's end has been received, or while a resumed Codex thread is still active |
+| `SessionError::Closed(failure)` | After the session has ended |
+| `SessionError::Transport(..)` | Empty or oversized text, an expired deadline, or a full queue |
+
+Each admitted send ends in **exactly one event with `turn_end` set**, or the event stream
+closes with `session.failure()` set. Nothing is resent. **A turn ends only when your reader
+receives that event**, so `send` stays `Busy` until then.
+
+### When a turn ends
+
+| Protocol | The event with `turn_end` | `status` | `rejected` |
+| --- | --- | --- | --- |
+| Codex | The root `turn/completed` for the turn that the `turn/start` response named. If that response is a native error, or the turn had already ended when it arrived, the `turn/start` response itself (`native_method` `"turn/start"`, kind `Other`) | Codex's turn status: `completed`, `interrupted` and `failed` map to `Completed`, `Interrupted` and `Failed`, anything else to `Unknown`. A response that ends a turn whose status the adapter didn't record gives `Unknown` | `true` for an error response to `turn/start` |
+| ACP | The `session/prompt` response | `end_turn` is `Completed`, `cancelled` is `Interrupted`, any other stop reason is `Unknown` | `true` for an error response, with status `Failed` |
+| Claude | The next `result` after the send | `success` with `is_error: false` is `Completed`; `error_during_execution`, `error_max_turns`, `error_max_budget_usd` and `error_max_structured_output_retries` are `Failed`; anything else is `Unknown` | Never: Claude's refusals arrive as an error result |
+
+**Use `turn_end`, not `EventKind::TurnCompleted`:**
+
+- The Codex `turn/start` response that ends a turn has kind `Other`, and so does an ACP
+  error response.
+- When Codex ends a turn before answering `turn/start`, its root `turn/completed` arrives
+  first, without `turn_end`. The response carries it.
+- A Codex subagent's `turn/completed` has [`Scope::Other`](#scope) and never ends the root
+  turn, even when it reuses the root turn's ID.
+- Claude's results carry no turn identity, so the facade takes the next `result` after a
+  send as that turn's end.
+
+Codex `turn/start` responses that end nothing are hidden, as the Codex adapter hides every
+response.
+
+### What `send`'s deadline bounds
+
+`send`'s deadline bounds **only the agent's acknowledgement of the turn, never the turn
+itself**, so the same short deadline suits every protocol. A deadline that has already
+passed is refused with `SessionError::Transport`, and nothing is sent. **Missing it
+afterwards ends the connection** with `SessionFailure::DeadlineExceeded`, and whether the
+agent acted on the message is unknown.
+
+| Protocol | The deadline bounds | What bounds the turn |
+| --- | --- | --- |
+| Codex | The `turn/start` response | Nothing. Use `interrupt` or `close` |
+| ACP | Nothing once admitted: ACP has no acknowledgement before the `session/prompt` response, which ends the turn | The turn timeout: `SessionSpec::with_turn_timeout`, **one hour** by default, from `send`, for the request's write and its response. Missing it ends the connection with `DeadlineExceeded` |
+| Claude | Writing the message, and for a resumed session Claude's report of its ID | Nothing. Use `interrupt` or `close` |
+
+The turn timeout must not be zero, or `spawn` refuses the spec. It applies only to ACP,
+because the adapter needs the `session/prompt` response's deadline when the request is
+sent; Codex and Claude turns aren't bounded, because the facade has no timer thread to end
+them. Keep your own deadline for reading events, as the example does, and call
+`interrupt` or `close` when a turn takes too long.
+
+### Interrupting
+
+`session.interrupt(deadline)` asks the agent to stop the current turn: Codex
+`turn/interrupt` for the observed active turn, ACP `session/cancel` (which also cancels its
+pending permissions), and Claude's `interrupt` control request. The turn still ends with
+its own event, and **its `TurnEnd::interrupt_requested` is set on every protocol** once an
+interrupt was admitted during the turn. The status stays the agent's own: usually
+`Interrupted` for Codex (its `interrupted` status) and ACP (its `cancelled` stop reason).
+**Claude has no interrupted status:** its interrupted turn ends with an error result,
+`Failed` for a known error subtype such as `error_during_execution`, or `Unknown` for a
+result subtype that the adapter doesn't know. A turn can also complete or genuinely fail
+before the interrupt takes effect, and Claude's result doesn't say which, so the facade
+never relabels it as `Interrupted`.
+
+The deadline bounds Codex's `turn/interrupt` response, Claude's control response and the
+ACP write (`session/cancel` is a notification), and missing it ends the connection.
+
+- `SessionError::NoActiveTurn` if there's no turn to interrupt, or not yet: Codex needs the
+  turn's ID from its `turn/start` response or a notification, and a resumed Claude session
+  needs Claude to have reported its ID.
+- `SessionError::Busy` while a Codex interrupt is pending. Otherwise, as for `send`.
+
+---
+
+## Events
+
+`SessionEvents` is the session's single event consumer, in arrival order.
+`events.recv_until(deadline)` returns the next event, or `None` for a timeout or the end of
+the stream. `session.failure()` tells those apart.
+
+| Field | Meaning |
+| --- | --- |
+| `portable` | The adapter's [`portable::EventV1`](rpc-and-native-adapters.md#portable-event-projection-portable), unchanged. Its context has the native session, turn, item and request IDs |
+| `native` | The complete native envelope, unless `NativeEvents::Omit` |
+| `approval` | A single-use [`SessionApproval`](#approvals) for an approval request on the root session |
+| `auto_answer` | What an automatic [`ApprovalPolicy`](#policies) answered, if one did |
+| `scope` | [`Root` or `Other`](#scope) |
+| `replayed` | [Replayed ACP history](#replayed-history), not new activity |
+| `turn_end` | Set on exactly the event that [ends the turn](#when-a-turn-ends) |
+
+Events can hold prompts, output, commands and paths, so their `Debug` shows only the
+facade's facts: the sequence number, which fields are present, the scope, replay and turn
+end.
+
+**Read events promptly.** The adapter's event budget bounds what waits here, and a full
+queue ends the connection with `SessionFailure::ConsumerLagged`, or
+`SessionFailure::Overloaded` for Claude. Dropping the receiver makes the next event end the
+connection the same way. It never keeps the session alive or delays its teardown.
+
+### Reply text
+
+`event.reply()` gives the reply text that an event adds, the same way on every protocol:
+**append `reply.text` from every event that has one, and each reply item's text arrives
+exactly once**, streamed wherever the protocol streams it. It works the same through
+`recv_until`, `recv` and `poll_recv`.
+
+```rust
+if let Some(reply) = event.reply() {
+    if reply.rewrite || last_item.is_some_and(|item| item != reply.item) {
+        println!(); // a new item, or a rewritten one, on its own line
+    }
+    last_item = Some(reply.item);
+    print!("{}", reply.text);
+}
+```
+
+| `ReplyText` field | Meaning |
+| --- | --- |
+| `text` | The new part: a borrowed slice of the event's own text. Never empty, unless a rewrite empties the item |
+| `item` | A `ReplyItem`, the facade's identity for one reply item, unique within the session. Start a new line or block when it changes. It names no native item: those stay in `portable.context` |
+| `phase` | The item's native `TextPhase`: Codex's `commentary` or `final_answer`, from this event or an earlier snapshot of the item. `Unknown` for ACP and Claude |
+| `rewrite` | A snapshot that doesn't extend what the item has delivered. `text` is then the item's whole new text, to show in place of the old. A host that appends it anyway loses nothing |
+
+`portable` keeps each protocol's own updates unchanged; the facade reconciles them:
+
+| Protocol | Native text (`portable`) | What `reply()` gives |
+| --- | --- | --- |
+| Codex | `Delta` for each `item/agentMessage/delta`, and `Replace` snapshots of the same item on `item/started` and `item/completed` | Each delta, and only the part of a snapshot that its item hasn't delivered |
+| ACP | `Delta` for each `agent_message_chunk`, without an item ID | Each delta. A new item starts after a root event that names a tool call (an item ID) |
+| Claude | `Replace` for each whole `assistant` message, one per content block, with the message ID as its item. Partial `Delta`s before it only if the launch has `--include-partial-messages` | Each block whole, as its own item. With partial messages: each delta, then only the part of the whole block that its deltas didn't deliver |
+
+`reply()` is `None` for an event without new reply text, for another thread's text
+([`Scope::Other`](#scope)) and for [replayed history](#replayed-history): read those from
+`portable`. Text with only an approval, a tool call or a turn end has none either.
+
+**Claude's partial messages.** `profile_launch`'s Claude launch doesn't ask for them, so
+Claude's text arrives a content block at a time. The adapter maps partial `text_delta`
+events, but that is covered only by a synthetic unit test; no recorded fixture or live
+check shows how Claude orders them against its whole messages. A [prepared
+spawn](#from-a-prepared-spawn) can add `--include-partial-messages`, and `reply()` handles
+it: the deltas that come before a whole text block are matched against that block. If
+Claude sent the deltas of several text blocks before the first whole block, that block
+would be a rewrite, so a host that replaces on `rewrite` still shows the right text.
+
+**Memory.** The facade keeps no reply text. It tracks at most `session::REPLY_ITEMS` (64)
+items, each a fixed 48-byte record (on 64-bit targets) of digests and lengths, and clears
+them at each turn end. Past the cap, the item updated least recently is dropped; if the
+agent changes it again in the same turn, that text arrives as a new item's, and a
+snapshot whole again. Each event's text is digested once, in the receive that returns it.
+
+### Scope
+
+An event has `Scope::Other` only when it names a native session that differs from the
+session's own. It never ends the root turn and never carries a usable approval token. An
+event that names no session is `Root`.
+
+- **Codex:** subagent threads share the connection, and their events are `Other`. The
+  adapter refuses their approval requests with `-32601`.
+- **Claude:** never `Other`. Its adapter ends the session with `SessionFailure::Protocol`
+  for any other session ID.
+- **ACP:** a `session/update` for another session ends the connection with
+  `SessionFailure::Protocol`, and the adapter refuses a permission request for another
+  session without a token. **OpenCode's subagent updates and requests carry the main
+  session's ID, so they're `Root`.** Tell them apart by their
+  [`_meta["opencode/child-session"]` mark](rpc-and-native-adapters.md#opencode) in the
+  native envelope.
+
+### Replayed history
+
+`replayed` is set on ACP `session/update` events that arrive while a `session/load` is
+waiting for its response: the old conversation, not new activity. It's never set for Codex
+or Claude. A Codex resume's turn history is in the `thread/resume` response, which the
+facade doesn't publish; read it from the adapter's `snapshot().thread` through
+[`Session::native`](#the-escape-hatch-sessionnative). Approval requests that Codex repeats
+for a resumed thread's active turn aren't marked as replayed either.
+
+---
+
+## Approvals
+
+An approval request on the root session carries a `SessionApproval` in `event.approval`.
+Its `allow()` and `deny()` choose the matching one-time native decision:
+
+| Protocol | `allow()` | `deny()` |
+| --- | --- | --- |
+| Codex | `"accept"` | `"decline"`, else `"cancel"` |
+| ACP | The option of kind `allow_once` | The option of kind `reject_once`, else the native `cancelled` outcome |
+| Claude | Allow, with the request's own tool input | Deny, with the adapter's denial message |
+
+- **No session-wide or persistent choice is ever made:** never Codex's `acceptForSession`
+  or an amendment, and never an ACP `*_always` option. ACP options are chosen by their
+  `kind`, never by ID, name or position.
+- **A decision that isn't offered** returns `SessionError::DecisionNotOffered` without
+  using the token, which stays valid. That happens for a Codex request without `"accept"`
+  (allow) or without both `"decline"` and `"cancel"` (deny), an ACP request without an
+  `allow_once` option (allow), and a Claude request without a tool input object (allow).
+  `offers(decision)` checks first. It reads only the request, so a stale token can still say
+  yes.
+- **Single use:** clones share one native claim, so once a reply is admitted, every clone
+  returns `SessionError::StaleApproval`. So do tokens for an ended session, for a request
+  whose turn has ended, for one that the agent cancelled, and for an expired one. An
+  expired Codex token also ends its connection, as the Codex adapter does.
+- **Dropping a token sends nothing.** The request stays pending until it expires.
+- A full reply queue returns `Transport(Error::QueueFull)` and leaves the token usable.
+- `request()` returns the native request's parameters: Codex's `params`, ACP's `params`
+  and Claude's `request` object (`subtype`, `tool_name`, `input`, …). **They can hold
+  commands, paths and file contents, so treat them as sensitive.** `deadline()` is when the
+  request expires, measured from its arrival, not from when you read it.
+
+`allow`, `deny` and `answer(decision)` return a `ReplyTicket` without waiting for the pipe.
+It observes only the write of the reply, not the tool's execution:
+
+| `ReplyOutcome` | Meaning |
+| --- | --- |
+| `Written` | Written and flushed to the agent |
+| `NotWritten(failure)` | Proven not written, because the session ended or the agent withdrew the request |
+| `Unknown(failure)` | Not confirmed: it may have reached the agent. **Never resend it** |
+
+`approval.native()` returns the native token for a provider-specific answer. It bypasses
+the decision rules above, though not the adapter's own checks.
+
+### Policies
+
+`SessionSpec::with_approvals` chooses what happens to every approval request:
+
+| `ApprovalPolicy` | What happens |
+| --- | --- |
+| `Surface` (default) | The event carries a usable token for the host to answer |
+| `AutoDeny` | The facade denies each request as it delivers its event, and records the reply in `event.auto_answer` |
+| `AutoAllow` | The facade allows each request once, and only that request. A request that doesn't offer a one-time allow is denied instead |
+
+- **Every policy delivers the request's event**, so the host can audit it. None of them
+  widens permission.
+- **An automatic policy answers when `recv_until` returns the event**, so it needs a reader
+  too: an unread request still expires.
+- `auto_answer` holds the decision sent (`Deny` when `AutoAllow` found no one-time allow)
+  and the reply's ticket, or why it couldn't be sent. After an error, the request is still
+  pending: the event's token can answer it, or it expires. For example, `AutoDeny` can't
+  deny a Codex request that offers neither `"decline"` nor `"cancel"`.
+- Under an automatic policy, `event.approval` is already used, so answering it again
+  returns `StaleApproval`.
+
+### When approval requests arrive
+
+Profile launches default to unattended permissions, so many requests never arrive. To have
+the agent ask, set `Permissions::AgentDefault` or `Permissions::Custom` in
+`with_launch_options`; see [permission defaults](permissions-and-probes.md#permission-defaults-permissions).
+The built-in `claude` launch routes approvals over stdio, but bypass mode or Claude's own
+rules can still answer a request before it's sent. OpenCode 2.4.2
+[ignores the profile's `OPENCODE_PERMISSION`](rpc-and-native-adapters.md#opencode), so it
+can ask even with the default launch.
+
+### Expiry ends the connection
+
+**An unanswered request expires and ends the connection** after the adapter's approval
+timeout. Nothing is granted by expiry.
+
+| Protocol | Default timeout | Failure |
+| --- | --- | --- |
+| Codex | 300 seconds (`CodexLimits::approval_timeout`) | `SessionFailure::ApprovalExpired` |
+| ACP | 300 seconds (`AcpLimits::approval_timeout`) | `SessionFailure::ApprovalExpired` |
+| Claude | 300 seconds, the facade's default: `claude::Limits::default()` with `approval_timeout` raised from the adapter's 60 seconds | `SessionFailure::DeadlineExceeded`, because its adapter doesn't tell expired approvals apart |
+
+`approval.deadline()` reports the expiry on every protocol. **`with_claude_limits` replaces
+the facade's Claude limits whole**, so limits built from `claude::Limits::default()` bring
+back the adapter's 60 seconds unless you set `approval_timeout` too:
+
+```rust
+let mut limits = agent_link::claude::Limits::default();
+limits.events = 256;
+limits.approval_timeout = Duration::from_secs(300); // or the adapter's 60 seconds
+let spec = spec.with_claude_limits(limits);
+```
+
+---
+
+## Async (`tokio`)
+
+```toml
+agent-link = { version = "0.4", features = ["session", "tokio"] }
+```
+
+With `tokio` too, an async host awaits the same objects without blocking a runtime thread:
+
+| Blocking | Async |
+| --- | --- |
+| `ReadyTicket::wait_until(deadline)` | `ReadyTicket::wait_async().await` |
+| `ReplyTicket::wait_until(deadline)` | `ReplyTicket::wait_async().await` |
+| `SessionEvents::recv_until(deadline)` | `SessionEvents::recv().await`, or `poll_recv(cx)` for a `futures::Stream` wrapper of your own |
+
+```rust
+session.ready().wait_async().await?;
+session.send("Summarise the README", Instant::now() + Duration::from_secs(30))?;
+while let Some(event) = events.recv().await {
+    if let Some(reply) = event.reply() {
+        print!("{}", reply.text);
+    }
+    if let Some(approval) = &event.approval {
+        approval.deny()?.wait_async().await;
+    }
+    if event.turn_end.is_some() {
+        break;
+    }
+}
+```
+
+- **No thread or task is spawned.** The adapters wake the waiting task when a ticket
+  settles, an event arrives or the stream closes. Async waits have no deadline of their
+  own: wrap them in `tokio::time::timeout` (which needs Tokio's `time` feature in your
+  application) and keep the startup timeout for readiness.
+- **The same queue and the same rules.** Async receives read the adapter queue that
+  `recv_until` reads, so order, event budgets, overflow, turn ends, `reply()` and
+  automatic approval answers are the same.
+- **Cancel-safe.** A receive takes an event only in the poll that returns it, and the
+  facade's reply and turn state change only then. Dropping a pending `recv()`, such as a
+  `select!` branch that lost or a timeout, loses no event: the next receive gets it.
+  Dropping a `wait_async()` cancels nothing.
+- `recv` and `poll_recv` take `&mut self`, so there is one consumer. A host that shares the
+  receiver uses `recv_until` on a blocking worker instead. Only the latest poll's waker is
+  kept, and every `Ready(None)` after the end is final.
+- `send`, `interrupt` and approval answers only admit work, so they're fine on a runtime
+  thread. **There's no async close:** `close()` and Drop never block, because the adapters
+  kill and reap the child on their own threads.
+
+---
+
+## Errors and Failures
+
+A `SessionError` is a local refusal from a call: nothing was sent, unless noted, and
+nothing is retried. A `SessionFailure` is why the session ended. It's sticky:
+`session.failure()` keeps returning it, whether or not events were read. The first
+terminal reason wins, and the adapter's own comes first. Messages and `Debug` of both hold
+no prompt, argument, stderr or provider text; the native reason stays readable through
+`Session::native`.
+
+| `SessionError` | Meaning |
+| --- | --- |
+| `NotReady` | The handshake hasn't succeeded. Wait for `ready()` |
+| `Busy` | A turn is active: its end hasn't been received, or a Codex interrupt is pending. Messages are never queued |
+| `NoActiveTurn` | There's no turn to interrupt, or not yet |
+| `Unsupported` | The profile declares no native protocol, or the session can't do this |
+| `Closed(failure)` | The session has ended, for this reason |
+| `Transport(error)` | Spawn, launch or input validation failed, or the transport refused the write. `Error::Closed` means that the agent's input closed while its output is still being read; the session fails soon after |
+| `StaleApproval` | The approval was answered, cancelled or expired, or belongs to an ended session |
+| `DecisionNotOffered` | The request doesn't offer that decision. The token wasn't used |
+
+| `SessionFailure` | Meaning |
+| --- | --- |
+| `Closed` | The host closed or dropped the session |
+| `Eof` | The agent ended its output or exited |
+| `Transport(detail)` | The transport failed. The detail is `None` when the adapter didn't keep it: Claude keeps it for read failures, but not for a write that its pipe refused |
+| `WriteFailed` | A write couldn't be admitted to the transport, including a handshake request that the adapter refused |
+| `DeadlineExceeded` | A request's deadline passed, or the handshake didn't finish within the startup timeout. Whether the agent acted on the request is unknown. Claude's expired approvals end with this too |
+| `ApprovalExpired` | An approval request wasn't answered in time (Codex and ACP). Nothing was granted |
+| `ConsumerLagged` | Events weren't read in time, or their receiver was dropped (Codex and ACP) |
+| `Overloaded` | A finite queue or registry filled. For Claude, this also means unread events |
+| `Protocol` | The agent sent an invalid message or a conflicting identity, such as another session's ID |
+| `Rejected` | The agent answered a handshake request with an error: it refused to start or restore the session. No other session was started in its place |
+| `ResumeUnsupported` | A resume was asked for, but the ACP agent advertises neither `session/resume` nor `session/load`. Nothing was sent after `initialize` |
+
+After a failure, start a new `Session`, with `with_resume` to continue the conversation.
+**Don't resend a message whose turn didn't end:** it may have reached the agent.
+
+---
+
+## Resume
+
+`with_resume(id)` restores exactly the native session `id` instead of starting one.
+**Nothing falls back to a new session:** an ID that the agent refuses fails readiness, and
+nothing else starts.
+
+| Protocol | How | Notes |
+| --- | --- | --- |
+| Codex | `thread/resume` | `send` is `Busy` while the resumed thread is still active. A resumed thread keeps its saved model and effort, and Codex 0.172.0 refused to resume a thread that had no turn ([evidence](agent-launch-validation.md#codex-threads)) |
+| ACP | `session/resume` if the agent advertises it, else `session/load` if it advertises that | See [below](#acp-resume-or-load). Use the session's own folder: OpenCode's docs require it |
+| Claude | `--resume=<id>` on the launch | The ID is checked after the first message can be written. See [below](#claude-the-id-check) |
+
+### ACP: resume or load
+
+The facade prefers `session/resume`, because it doesn't replay history. If the agent
+advertises only `loadSession`, it uses `session/load`, which replays the old conversation
+as `session/update` events with `replayed: true` before its response, so
+[read events while you wait](#lifecycle-and-readiness). If the agent advertises neither,
+readiness fails with `SessionFailure::ResumeUnsupported` after `initialize`, and nothing
+else is sent. A restore that the agent refuses fails with `Rejected`, without trying the
+other method.
+
+OpenCode 2.4.2 and Antigravity 1.5.20 advertised both methods in live checks of the
+adapter ([OpenCode](agent-launch-validation.md#opencode-sessions),
+[Antigravity](agent-launch-validation.md#antigravity-sessions)), so the facade would use
+`session/resume` for them. Neither was resumed through the facade.
+
+### Claude: the ID check
+
+The facade checks a resumed Claude session's ID with
+[`ResumeCheck::AfterFirstInput`](rpc-and-native-adapters.md#checking-a-resumed-sessions-id-resumecheck),
+because some sessions report their ID only with the first turn: Claude 2.1.332 did so in
+safe mode ([evidence](agent-launch-validation.md#claude-sessions)). The trade-off:
+
+- **The first message can be written before the ID is confirmed.** If Claude then reports
+  another ID, the session fails with `SessionFailure::Protocol`, and the message may
+  already have been sent, possibly to the wrong session. **Never resend it.**
+- Readiness reports the requested ID as `session_id` before Claude has confirmed it. Only
+  `initialize` has succeeded at that point.
+- `send`'s deadline also covers the ID check, so allow time for Claude to report its ID,
+  not just for the write.
+- Until the ID arrives, `interrupt` returns `NoActiveTurn`.
+
+For the strict check, which sends nothing until the expected ID arrives, drive
+`claude::ClaudeSession` directly with `ResumeCheck::BeforeInput`.
+
+---
+
+## The Escape Hatch: `Session::native`
+
+`session.native()` borrows the adapter, for what the facade doesn't cover: snapshots,
+native outcomes, model or mode settings, steering.
+
+```rust
+use agent_link::session::NativeSession;
+
+if let NativeSession::Acp(client) = session.native() {
+    // The agent's session options, in ACP's own format.
+    let model = client.snapshot().config_option("model").cloned();
+}
+```
+
+**Using it bypasses the facade's state.** A turn started or ended there isn't tracked, so
+`send` can be refused or a turn end can be missed. For example, a turn started with
+`CodexAppServer::turn_start` never gets a `turn_end`. Closing the adapter ends the session.
+See [RPC & Native Adapters](rpc-and-native-adapters.md) for each adapter's own rules, such
+as [ACP models and modes](rpc-and-native-adapters.md#acp-models-and-modes).
+
+---
+
+## Limits
+
+The facade adds a startup timeout (60 seconds by default), an ACP turn timeout (one hour
+by default), one turn at a time, no message queue and at most `REPLY_ITEMS` (64) tracked
+[reply items](#reply-text) of 48 bytes each. Everything else is the adapter's budget, set
+with `with_codex_limits`, `with_acp_limits` and `with_claude_limits`:
+
+| Default | Codex (`CodexLimits`) | ACP (`AcpLimits`) | Claude (`claude::Limits`) |
+| --- | --- | --- | --- |
+| Queued events | 64, 32 MiB | 64, 4 MiB | 64, 32 MiB |
+| Largest frame | 8 MiB | 1 MiB | 8 MiB |
+| Pending approvals | 16, 16 MiB | 16, 2 MiB | 8, 16 MiB |
+| Approval timeout | 300 seconds | 300 seconds | 300 seconds (the facade's; the adapter's own default is 60) |
+| A full event queue ends the connection with | `ConsumerLagged` | `ConsumerLagged` | `Overloaded` |
+
+See each adapter's section in [RPC & Native Adapters](rpc-and-native-adapters.md) for the
+rest of its limits.
+
+---
+
+## Known Limitations
+
+- **Only tested against an offline fake agent on macOS.** No real CLI has been run
+  through the facade. See [Validation evidence](#validation-evidence).
+- One native session per connection and one turn at a time, with no queue. Text prompts
+  only.
+- `reply()` is reconciled from each protocol's own text, not from one stream: Claude's
+  text arrives a content block at a time with the facade's launch, and how Claude orders
+  partial deltas against its whole messages hasn't been recorded. See
+  [Reply text](#reply-text).
+- `Scope::Other` separates only Codex's other threads. OpenCode's subagent output and
+  Claude's subagent messages (`parent_tool_use_id`) are `Root`, so their text is part of
+  `reply()`.
+- Claude's turns end at the next `result`, which carries no turn identity. Claude never
+  reports `Interrupted` (check `interrupt_requested`) and never sets `rejected`.
+- A resumed Claude session can send its first message before its ID is confirmed.
+- After a Codex or Claude acknowledgement, nothing bounds a turn; use `interrupt` or
+  `close`. An ACP turn ends the connection after the turn timeout.
+- An unanswered approval ends the whole connection, after 5 minutes by default.
+- `close` and Drop cancel no remote work explicitly.
+- The facade sets no model, effort or mode. Use launch options for Codex (new threads only)
+  and Claude, and the adapter through `Session::native` for ACP's session options.
+
+---
+
+## Validation Evidence
+
+| What | Evidence | Scope |
+| --- | --- | --- |
+| The facade | [`tests/session_facade.rs`](../tests/session_facade.rs) runs one test body per scenario against all three protocols, through the built-in `codex`, `opencode` and `claude` profiles' own launches, with the fake agent's [session peer](../tests/support/fake_agent/session_peer.rs) as the program. Its reply text tests run Claude with and without `--include-partial-messages` too, with the peer sending each protocol's text shape: several items, a rewrite and more items than the cap. [`tests/session_async.rs`](../tests/session_async.rs) runs the async receives against the same peer. Unit tests in `src/session/tests.rs` and `src/session/reply.rs` cover the decision and failure mappings, the ACP restore choice, the built-ins' protocols, `profile_launch` (including `antigravity`), refused specs, `Debug` redaction and the reply reconciliation | Synthetic messages, offline, on macOS only. The peer's Claude partial messages follow the stream-event shape that the adapter maps, not a recording. No real CLI, model or account; Linux and Windows results unverified |
+| The example | [`tests/example_behaviors.rs`](../tests/example_behaviors.rs) runs [`examples/session_prompt.rs`](../examples/session_prompt.rs)'s turn against the same peer: each protocol's reply, items on their own lines, a rewrite, a denied approval, refused, failed and unfinished turns, Codex's other threads and snapshots | The same. The example itself makes real API calls, so tests only compile it |
+| The built-ins' protocols | `AgentProfile::rpc_protocol` | A declaration, not evidence that an installed CLI speaks the protocol. See [compatibility metadata](permissions-and-probes.md#profile-compatibility-metadata-compatibility) |
+| The adapters beneath | [Their own evidence](rpc-and-native-adapters.md#validation-evidence) and the [live adapter checks](agent-launch-validation.md) of Claude's resume order, Codex threads and ACP restore capabilities | These ran on the adapters, not through the facade |

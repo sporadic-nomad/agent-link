@@ -147,6 +147,8 @@ struct Shared {
     wake: Sender<()>,
     cleanup: Mutex<Option<crate::rpc::RpcReapObservation>>,
     dispatcher_finished: std::sync::atomic::AtomicBool,
+    // Publishes each `turn/start` response as an event, for the session facade only.
+    turn_start_responses: bool,
 }
 
 /// Owned Codex app-server connection. Send + Sync; no async runtime required.
@@ -187,10 +189,25 @@ impl CodexAppServer {
         spawn: impl Into<RpcSpawn>,
         options: CodexOptions,
     ) -> crate::Result<(Self, CodexEvents)> {
-        Self::start(spawn.into(), options)
+        Self::start(spawn.into(), options, false)
     }
 
-    fn start(mut spawn: RpcSpawn, options: CodexOptions) -> crate::Result<(Self, CodexEvents)> {
+    /// [`Self::spawn_with_options`] that also publishes each `turn/start` response as an
+    /// event, in stream order, with `CodexEvent::turn_start` set. Only the session
+    /// facade uses it: it needs a refused or immediately terminal turn on the stream.
+    #[cfg(feature = "session")]
+    pub(crate) fn spawn_for_session(
+        spawn: RpcSpawn,
+        options: CodexOptions,
+    ) -> crate::Result<(Self, CodexEvents)> {
+        Self::start(spawn, options, true)
+    }
+
+    fn start(
+        mut spawn: RpcSpawn,
+        options: CodexOptions,
+        turn_start_responses: bool,
+    ) -> crate::Result<(Self, CodexEvents)> {
         let spec = &mut spawn.spec;
         let limits = options.limits;
         #[cfg(feature = "tools")]
@@ -217,6 +234,7 @@ impl CodexAppServer {
             wake,
             cleanup: Mutex::new(Some(child.reap_observation())),
             dispatcher_finished: std::sync::atomic::AtomicBool::new(false),
+            turn_start_responses,
         });
         let worker = Arc::clone(&shared);
         std::thread::Builder::new()

@@ -24,8 +24,8 @@ use crate::agent::detect::{dialog_at_bottom, has_all, has_any, selected_option};
 use crate::agent::launch::toml_basic_string;
 use crate::agent::{
     AgentProfile, Dialog, DialogKind, LaunchPlan, LoginCheck, ModelChoice, Permissions, RpcLaunch,
-    RpcLaunchOptions, RpcOverrides, SeparationEvidence, ShellKind, SignInCommand, SignInMarker,
-    SignInMethod, SignalHints, TrustKey, TrustPolicy, Unlock,
+    RpcLaunchOptions, RpcOverrides, RpcProtocol, SeparationEvidence, ShellKind, SignInCommand,
+    SignInMarker, SignInMethod, SignalHints, TrustKey, TrustPolicy, Unlock,
 };
 use crate::screen::{cached, normalize};
 
@@ -799,6 +799,11 @@ impl AgentProfile for CodexProfile {
             model: true,
             extra_args: true,
         }
+    }
+
+    /// `codex app-server` speaks the app-server v2 protocol.
+    fn rpc_protocol(&self) -> Option<RpcProtocol> {
+        Some(RpcProtocol::CodexAppServer)
     }
 
     /// No resume flag: codex resumes through its protocol (`thread/resume`), and an

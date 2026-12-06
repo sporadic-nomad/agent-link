@@ -8,6 +8,18 @@ lines; applications implement vendor protocols on top. Optional `codex`, `acp` a
 completion, request-admission and event-queue machinery without sharing wire semantics.
 The public `portable` module exposes versioned native-event projections (currently with
 `codex`, `acp` and `claude`); provider mappings and approval capabilities remain adapter-specific.
+The optional `session` facade (`session::Session`) gives one code path over those three
+adapters, chosen by `AgentProfile::rpc_protocol`: a handshake helper thread, one
+readiness ticket, one turn-end event per send, scope and replay facts, and single-use
+approval tokens that never widen. It only composes the adapters; their semantics stay
+theirs, and Codex's `turn/start` responses reach it through a crate-private hook.
+With `tokio`, its tickets and its receiver are awaitable without a thread or a second
+buffer: `protocol`'s completions and event queue wake the task, reached through
+crate-private hooks on the adapters' tickets and receivers.
+`SessionEvent::reply` reconciles each protocol's text updates into new reply text per
+item (`session/reply.rs`), keeping only `REPLY_ITEMS` digests and lengths, never text; its
+state changes only in the receive that returns the event. `send`'s deadline bounds the
+acknowledgement only; ACP turns use the spec's turn timeout.
 Profiles expose operation-scoped compatibility evidence; optional probe reports keep
 runtime readiness and launch-context limitations separate from those declarations.
 Antigravity (`agy`) exposes a raw PTY command and `agy acp` through the existing
@@ -65,7 +77,7 @@ does not share the daemon mutation IPC. Supervisor builds require a C compiler f
 - Rust 2024, minimum Rust version 1.85, MIT license. Check `Cargo.toml` for the current
   version and feature definitions.
 - Default features: `screen` and `agent`. Optional integrations: `rpc`, `codex`, `acp`,
-  `claude`, `probe`, `probe-models`, `serde`, `tools`, `tokio`, `turns`, `questions`, `transcript`, `observers` and `approvals`. `test-support`
+  `claude`, `session`, `probe`, `probe-models`, `serde`, `tools`, `tokio`, `turns`, `questions`, `transcript`, `observers` and `approvals`. `test-support`
   is development-only and enables `agent-link-fake-agent`.
 - `serde` covers only fixed check results (`SignInMethod`, `ProbeResult` and
   `RuntimeReadiness`) and model lookup results (`ModelList`, `ModelInfo`, `ModelSource` and
@@ -198,6 +210,8 @@ that merely reproduce an implementation expression or unnecessarily expose priva
 | Best-effort ambient questions (transcript hook, screen agreement, OpenCode TUI question feed) | `agent::turns::ambient::question`, `agent::profiles::ambient` (question hooks, `tests/fixtures/transcripts/ambient/*/question-*.jsonl`), `agent::questions::opencode::ambient`, `tests/ambient_questions.rs`, `tests/pty_questions.rs` |
 | RPC framing, errors or privacy | `src/rpc/tests.rs`, framing/input unit tests, `tests/rpc_roundtrip.rs` |
 | Native adapter lifecycle or protocol | `src/codex/tests.rs`, `tests/codex_adapter.rs`, `src/claude/tests.rs`; synthetic pinned wire projections in `tests/fixtures/codex-app-server/` |
+| Session facade (handshake, readiness, turn ends, deadlines, reply text, scope/replay, unified approvals, `rpc_protocol`) | `session::tests` and `session::reply::tests` (`--features session --lib session::`); `tests/session_facade.rs` (one body per scenario for all three protocols, and per text shape with Claude's partial messages; fake agent's `session_peer.rs`); the `session_prompt` example's turn in `tests/example_behaviors.rs`; `docs/sessions.md`; affected adapter targets |
+| Session facade's async waits (`wait_async`, `SessionEvents::recv`/`poll_recv`) or the thread-free wake-ups in `protocol` | `protocol::async_tests` and `session::tests` (`--features session,tokio --lib`); `tests/session_async.rs` (`--features session,tokio,test-support`; same peer, one body for all three protocols) |
 | Final environment step | `final_env::` unit tests (run the script in every installed shell that could be `/bin/sh`); `tests/rpc_roundtrip/final_env.rs` (in `rpc_roundtrip`); `tests/claude_adapter.rs`, `tests/codex_adapter.rs`, `tests/acp_adapter.rs` |
 | Program lookup or output capture | `program::`, `proc::capture` and `resolve::` unit tests; `tests/program_resolution.rs`, `tests/probe_agents.rs` |
 | Install, version and sign-in checks | `probe::` unit tests; `tests/probe_agents.rs` (`tests/probe_agents/target.rs` checks one instance, `serialised.rs` the `serde` feature); samples in `tests/fixtures/sign-in/` |

@@ -205,6 +205,12 @@ impl RequestTicket {
     pub fn wait_until(&self, deadline: Instant) -> Option<Arc<RequestOutcome>> {
         self.completion.wait_until(deadline)
     }
+
+    /// The completion, for the session facade's async reply tickets.
+    #[cfg(all(feature = "session", feature = "tokio"))]
+    pub(crate) fn completion(&self) -> &Completion<RequestOutcome> {
+        &self.completion
+    }
 }
 
 /// Current connection state. Native metadata is bounded by the frame budget.
@@ -327,6 +333,20 @@ impl AcpEvents {
     /// Waits on the current thread until an event, closure or deadline.
     pub fn recv_until(&self, deadline: Instant) -> Option<AcpEvent> {
         self.0.recv_until(deadline)
+    }
+
+    /// Refuses further publication, so the next event fails the connection with
+    /// [`Failure::ConsumerLagged`], as a dropped Codex receiver does. Queued events stay
+    /// readable. For the session facade's dropped receiver.
+    #[cfg(feature = "session")]
+    pub(crate) fn close(&self) {
+        self.0.close();
+    }
+
+    /// The queue, for the session facade's async receive.
+    #[cfg(all(feature = "session", feature = "tokio"))]
+    pub(crate) fn queue(&self) -> &Queue<AcpEvent> {
+        &self.0
     }
 }
 
