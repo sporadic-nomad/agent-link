@@ -1111,11 +1111,15 @@ fn budgets_bound_requests_and_frames() {
         ..Limits::default()
     };
     let shared = shared_with(limits, NativeEvents::Retain, None);
-    let large = "x".repeat(256);
-    assert!(matches!(
-        shared.command(Command::Prompt, Some(&large), deadline()),
-        Err(PiError::Transport(Error::InputTooLarge { .. }))
-    ));
+    for len in [255, 256] {
+        let large = "x".repeat(len);
+        assert!(matches!(
+            shared.command(Command::Prompt, Some(&large), deadline()),
+            Err(PiError::Transport(Error::InputTooLarge { limit: 256, .. }))
+        ));
+    }
+    let nested = (0..65).fold(Value::Null, |v, _| Value::Array(vec![v]));
+    assert!(matches!(encode(&nested, 256), Err(Error::InvalidInput(_))));
     let escaped = "\n".repeat(200);
     assert!(matches!(
         shared.command(Command::Prompt, Some(&escaped), deadline()),

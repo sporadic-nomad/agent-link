@@ -549,6 +549,51 @@ fn interrupt_ends_only_an_active_turn() {
 }
 
 #[test]
+fn a_codex_interrupt_cannot_target_the_successor_of_an_unread_turn_end() {
+    let peer = start(RpcProtocol::CodexAppServer, "session");
+    ready(&peer);
+    peer.session.send("successor", deadline()).unwrap();
+    let NativeSession::Codex(app) = peer.session.native() else {
+        unreachable!()
+    };
+    common::wait_until("the successor on the root thread", || {
+        app.snapshot().active_turn.as_deref() == Some("other")
+    });
+    // Before reading even the start response, and again after receiving turn/started.
+    assert!(matches!(
+        peer.session.interrupt(deadline()),
+        Err(SessionError::NoActiveTurn)
+    ));
+    while peer.next().portable.native_method != "turn/started" {}
+    assert!(matches!(
+        peer.session.interrupt(deadline()),
+        Err(SessionError::NoActiveTurn)
+    ));
+    let (_, end) = peer.turn_end(|_| {});
+    assert_eq!((end.status, end.rejected), completed());
+    assert!(!end.interrupt_requested);
+}
+
+#[test]
+fn a_codex_turn_already_active_on_resume_can_be_interrupted() {
+    let peer = start_with(RpcProtocol::CodexAppServer, "active", |spec| {
+        spec.with_resume("t")
+    });
+    ready(&peer);
+    peer.session.interrupt(deadline()).unwrap();
+    let event = peer.next();
+    assert!(matches!(
+        event.portable.kind,
+        EventKind::TurnCompleted {
+            status: CompletionStatus::Interrupted
+        }
+    ));
+    assert_eq!(event.portable.context.turn_id.as_deref(), Some("resumed"));
+    assert!(event.turn_end.is_none());
+    assert_eq!(peer.send_turn("hello"), ("hi".into(), completed()));
+}
+
+#[test]
 fn approvals_allow_and_deny_one_request_without_widening() {
     for protocol in APPROVING {
         let peer = start(protocol, "session");

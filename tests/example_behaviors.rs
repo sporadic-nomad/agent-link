@@ -371,6 +371,37 @@ fn session_example_denies_approval_requests_visibly() {
 
 #[cfg(feature = "session")]
 #[test]
+fn session_example_times_out_with_a_completed_turn_still_in_the_queue() {
+    use agent_link::session::{NativeSession, Session};
+    let home = tempfile::tempdir().unwrap();
+    let spec = session_spec(home.path(), "claude", "session", &[]);
+    let (session, mut events) = Session::spawn(spec).unwrap();
+    session
+        .ready()
+        .wait_until(common::deadline())
+        .unwrap()
+        .unwrap();
+    session.send("hello", common::deadline()).unwrap();
+    let NativeSession::Claude(claude) = session.native() else {
+        unreachable!()
+    };
+    common::wait_until("the buffered turn result", || {
+        claude.snapshot().last_result.is_some()
+    });
+    let mut output = Vec::new();
+    let error = session_prompt::print_turn(
+        &session,
+        &mut events,
+        std::time::Instant::now(),
+        &mut output,
+    )
+    .unwrap_err();
+    assert!(error.to_string().contains("turn timed out"), "{error}");
+    assert!(output.is_empty());
+}
+
+#[cfg(feature = "session")]
+#[test]
 fn session_example_reports_unsuccessful_and_unfinished_turns() {
     for (profile, _) in SESSION_PROFILES {
         let error = session_example(profile, "reject").unwrap_err();

@@ -237,11 +237,10 @@ enum Phase {
 
 /// The turn that `send` started, until the event that ends it is received.
 enum Turn {
-    /// The `turn/start` request, then the turn that its response named.
-    Codex {
-        request: String,
-        turn: Option<String>,
-    },
+    /// The ticket identifies the turn even before its response event is consumed.
+    CodexStarting(codex::RequestTicket),
+    /// The turn ID retained once the response event has been consumed.
+    CodexActive(String),
     /// The `session/prompt` request, whose response ends the turn. An error response is a
     /// refusal only if the agent sent nothing of its own while the request was
     /// outstanding, which the adapter records as it reads the agent's records.
@@ -687,10 +686,7 @@ impl Session {
             return Err(SessionError::Busy);
         }
         let turn = match &*self.adapter {
-            Adapter::Codex(app) => Turn::Codex {
-                request: app.turn_start(text, deadline)?.id().to_owned(),
-                turn: None,
-            },
+            Adapter::Codex(app) => Turn::CodexStarting(app.turn_start(text, deadline)?),
             Adapter::Acp(client) => {
                 // The response is the turn's end, so it gets the turn's bound.
                 let turn_deadline = Instant::now()
@@ -742,8 +738,9 @@ impl Session {
     /// # Errors
     ///
     /// [`SessionError::NoActiveTurn`] if there's no turn to interrupt, or not yet: Codex
-    /// needs the turn's ID from its `turn/start` response or a notification, a resumed
-    /// Claude session needs Claude to have reported its ID, and a Pi turn needs the run
+    /// needs its own `turn/start` response and the identified turn must still be active.
+    /// A Codex thread that was active on resume can be interrupted by its observed turn ID.
+    /// A resumed Claude session needs Claude to have reported its ID, and a Pi turn needs the run
     /// that its prompt started to be active (Pi's `started` response, then `agent_start`),
     /// so that the abort can't arrive before the run or stop a run that isn't this turn's,
     /// such as one that an extension started. The Pi adapter withdraws an unwritten abort
@@ -767,9 +764,25 @@ impl Session {
         self.check_open(&state)?;
         match &*self.adapter {
             Adapter::Codex(app) => {
-                let active = app.snapshot().active_turn;
-                let active = active.ok_or(SessionError::NoActiveTurn)?;
-                app.turn_interrupt(&active, deadline)?;
+                let expected = match &state.turn {
+                    Some(Turn::CodexStarting(start)) => {
+                        let outcome = start.outcome();
+                        let Some(codex::RequestOutcome::Response(result)) = outcome.as_deref()
+                        else {
+                            return Err(SessionError::NoActiveTurn);
+                        };
+                        result
+                            .pointer("/turn/id")
+                            .and_then(serde_json::Value::as_str)
+                            .map(str::to_owned)
+                    }
+                    Some(Turn::CodexActive(id)) => Some(id.clone()),
+                    // A resumed thread can already have an active turn.
+                    None => app.snapshot().active_turn,
+                    _ => None,
+                }
+                .ok_or(SessionError::NoActiveTurn)?;
+                app.turn_interrupt(&expected, deadline)?;
             }
             Adapter::Acp(client) => {
                 // A cancel is written ahead of queued requests: before the prompt is on
@@ -1041,14 +1054,14 @@ impl SessionEvents {
         let (scope, known) = self.scope(&mut state, &event.portable);
         let mut end = None;
         if let Some(response) = &event.turn_start {
-            if let Some(Turn::Codex { request, turn }) = &mut state.turn {
-                if is_request(&event.portable, request) {
+            if let Some(Turn::CodexStarting(start)) = &state.turn {
+                if is_request(&event.portable, start.id()) {
                     if response.rejected {
                         end = Some(REJECTED);
                     } else if let Some(status) = response.terminal {
                         end = Some((status, false));
-                    } else {
-                        turn.clone_from(&event.portable.context.turn_id);
+                    } else if let Some(id) = &event.portable.context.turn_id {
+                        state.turn = Some(Turn::CodexActive(id.clone()));
                     }
                 }
             }
@@ -1057,7 +1070,7 @@ impl SessionEvents {
         } else if let (EventKind::TurnCompleted { status }, Scope::Root) =
             (&event.portable.kind, scope)
         {
-            if let Some(Turn::Codex { turn: Some(id), .. }) = &state.turn {
+            if let Some(Turn::CodexActive(id)) = &state.turn {
                 if event.portable.context.turn_id.as_ref() == Some(id) {
                     end = Some((*status, false));
                 }

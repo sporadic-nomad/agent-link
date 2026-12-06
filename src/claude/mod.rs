@@ -470,6 +470,9 @@ impl Shared {
                 return;
             }
             state.snapshot.failure = Some(failure);
+            // Once the write receipts are removed, an in-flight result can no longer
+            // establish which messages it could answer.
+            state.awaiting_answer.clear();
             state.approvals.clear();
             state
                 .pending
@@ -1344,8 +1347,11 @@ fn route_line(shared: &Arc<Shared>, seq: u64, line: &str) -> Result<(), Failure>
                     let earlier = match &p.receipt {
                         None => !p.dispatched,
                         Some(receipt) => {
-                            receipt.status() == RpcWriteStatus::Queued
-                                || read_before_claim(p).is_some_and(|read| seq < read)
+                            matches!(
+                                receipt.status(),
+                                RpcWriteStatus::Queued
+                                    | RpcWriteStatus::Finished(RpcWriteOutcome::NotWritten(_))
+                            ) || read_before_claim(p).is_some_and(|read| seq < read)
                         }
                     };
                     if let Some(before) = p.results_before.as_ref().filter(|_| earlier) {

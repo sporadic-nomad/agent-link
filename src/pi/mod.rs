@@ -787,37 +787,44 @@ fn limits_fit(l: Limits, address: usize) -> bool {
 
 /// Checks nesting and size before serde's recursive serializer runs.
 fn validate_json(value: &Value, max: usize) -> crate::Result<()> {
-    fn validate(value: &Value, depth: usize, remaining: &mut usize) -> bool {
+    fn charge(remaining: &mut usize, bytes: usize, max: usize) -> crate::Result<()> {
+        *remaining = remaining.checked_sub(bytes).ok_or(Error::InputTooLarge {
+            size: max.saturating_add(1),
+            limit: max,
+        })?;
+        Ok(())
+    }
+    fn validate(
+        value: &Value,
+        depth: usize,
+        remaining: &mut usize,
+        max: usize,
+    ) -> crate::Result<()> {
         if depth > 64 {
-            return false;
+            return Err(Error::InvalidInput("Pi JSON exceeds nesting limit".into()));
         }
         let cost = match value {
             Value::String(text) => text.len().saturating_add(2),
             _ => 1,
         };
-        if cost > *remaining {
-            return false;
-        }
-        *remaining -= cost;
+        charge(remaining, cost, max)?;
         match value {
-            Value::Array(values) => values.iter().all(|v| validate(v, depth + 1, remaining)),
-            Value::Object(values) => values.iter().all(|(key, v)| {
-                let cost = key.len().saturating_add(3);
-                if cost > *remaining {
-                    return false;
+            Value::Array(values) => {
+                for v in values {
+                    validate(v, depth + 1, remaining, max)?;
                 }
-                *remaining -= cost;
-                validate(v, depth + 1, remaining)
-            }),
-            _ => true,
+            }
+            Value::Object(values) => {
+                for (key, v) in values {
+                    charge(remaining, key.len().saturating_add(3), max)?;
+                    validate(v, depth + 1, remaining, max)?;
+                }
+            }
+            _ => {}
         }
+        Ok(())
     }
-    if !validate(value, 0, &mut (max - 1)) {
-        return Err(Error::InvalidInput(
-            "Pi JSON exceeds frame or nesting limits".into(),
-        ));
-    }
-    Ok(())
+    validate(value, 0, &mut (max - 1), max)
 }
 
 /// Serializes without allocating past the frame budget.

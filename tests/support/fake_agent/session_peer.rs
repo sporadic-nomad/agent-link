@@ -17,6 +17,7 @@
 //! | Text | Turn |
 //! |---|---|
 //! | `hello` | reply `hi` (Codex, Pi and Claude's partial deltas in two pieces), then the turn completes |
+//! | `successor` | Codex completes this turn and reports a different active turn on the same thread |
 //! | `quick` | as `hello`, but Codex ends the turn before its `turn/start` response |
 //! | `approve` | one approval request; the reply says `allowed`, `denied` or `widened`. Pi, which has no approvals: one confirm dialog; the reply says `allowed`, `denied` or `cancelled` |
 //! | `narrow` | as `approve`, but no one-time allow is offered, nor ACP's one-time reject |
@@ -52,6 +53,7 @@
 //! (`user_message_uuid` and `user_message_uuids`), unless the turn says otherwise.
 //!
 //! Scenes: `session` (ordinary), `hang` (never answers `initialize`, or Pi's `get_state`),
+//! `active` (a resumed Codex turn is waiting for an interrupt),
 //! `load` (ACP offers only `session/load`, which replays two `history` updates),
 //! `norestore` (ACP offers neither restore) and `early` (Codex sends a `child` thread's
 //! text before it answers `thread/start` or `thread/resume`, which it does only once
@@ -175,6 +177,21 @@ fn codex(scene: &str) {
                 respond(&request, json!({"thread": {"id": "t", "turns": []}}));
             }
             "thread/start" => respond(&request, json!({"thread": {"id": "t", "turns": []}})),
+            "thread/resume" if scene == "active" && request["params"]["threadId"] == "t" => {
+                respond(
+                    &request,
+                    json!({"thread": {"id": "t", "turns": [
+                        {"id": "resumed", "status": "inProgress", "items": []}
+                    ]}}),
+                );
+                let interrupt = input.until(|v| v["method"] == "turn/interrupt");
+                assert_eq!(interrupt["params"]["turnId"], "resumed");
+                respond(&interrupt, json!({}));
+                emit(
+                    &json!({"method": "turn/completed", "params": {"threadId": "t",
+                    "turn": {"id": "resumed", "status": "interrupted", "items": []}}}),
+                );
+            }
             "thread/resume" if request["params"]["threadId"] == "t" => {
                 respond(&request, json!({"thread": {"id": "t", "turns": []}}));
             }
@@ -232,6 +249,13 @@ fn codex_turn(input: &mut Input, request: &Value, id: &str, text: &str) {
         }
     }
     match text {
+        "successor" => {
+            thread("t", "turn/completed", "completed");
+            return emit(
+                &json!({"method": "turn/started", "params": {"threadId": "t",
+                "turn": {"id": "other", "status": "inProgress", "items": []}}}),
+            );
+        }
         "hello" => message("t", "m", &["h", "i"]),
         "approve" | "narrow" => {
             let offered = if text == "approve" {

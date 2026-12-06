@@ -271,6 +271,15 @@ format. Versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### Fixed
 
+- A buffered Claude result can no longer end a turn whose message the transport never
+  wrote. Codex interrupts now target the turn identified by the facade's own start
+  response, even while its completion and a successor's start are queued.
+- ACP cancels and permission replies flushed before their write deadline now succeed
+  when the dispatcher observes the receipt after the deadline.
+- Pi prompts that exceed the frame budget once wrapped in JSON now consistently return
+  `Error::InputTooLarge`.
+- The `session_prompt` example enforces its 120-second deadline even with events queued.
+
 - **A Codex, ACP or Claude request whose deadline passes just before the transport admits
   its write** now ends the session with the adapter's deadline failure
   (`codex::Failure::DeadlineExceeded`, `acp::Failure::DeadlineExceeded`,

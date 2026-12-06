@@ -931,10 +931,9 @@ fn maintenance(shared: &Shared, draining: &mut bool) -> Result<(), Failure> {
         }
         *draining |= state.input_closed;
         let mut observed_failure = false;
+        let now = Instant::now();
         for p in &mut state.pending {
-            if p.deadline <= Instant::now() && !p.responded {
-                return Err(Failure::DeadlineExceeded);
-            }
+            // Written certifies a flush before the deadline, even on a later pass.
             match p.receipt.as_ref().map(|r| r.status()) {
                 Some(RpcWriteStatus::Finished(RpcWriteOutcome::Written))
                     if p.id.is_none() && !p.responded =>
@@ -945,19 +944,17 @@ fn maintenance(shared: &Shared, draining: &mut bool) -> Result<(), Failure> {
                         finish.push((Arc::clone(c), p.request_outcome.clone().unwrap()));
                     }
                 }
+                _ if p.deadline <= now && !p.responded => return Err(Failure::DeadlineExceeded),
                 Some(RpcWriteStatus::Finished(RpcWriteOutcome::Written)) => {}
                 Some(RpcWriteStatus::Finished(_)) => {
                     *draining = true;
                     observed_failure = true;
-                    if p.deadline <= Instant::now() {
+                    if p.deadline <= now {
                         return Err(Failure::WriteFailed);
                     }
                 }
-                _ => {
-                    if p.deadline <= Instant::now() {
-                        return Err(Failure::DeadlineExceeded);
-                    }
-                }
+                _ if p.deadline <= now => return Err(Failure::DeadlineExceeded),
+                _ => {}
             }
         }
         state.input_closed |= observed_failure;

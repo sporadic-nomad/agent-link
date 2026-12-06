@@ -18,7 +18,7 @@ use std::time::{Duration, Instant};
 
 use agent_link::agent::ProfileRegistry;
 use agent_link::portable::CompletionStatus;
-use agent_link::session::{Session, SessionSpec};
+use agent_link::session::{Session, SessionEvents, SessionSpec};
 
 const PROMPT: &str = "Reply with one short greeting.";
 /// Longer than the spec's startup timeout (60 seconds by default), which settles
@@ -62,11 +62,25 @@ pub(crate) fn run(
     // never the turn. A Pi dialog can hold that up, but this loop cancels each one at
     // once; a host whose user answers them needs longer. Missing it ends the session,
     // and nothing is resent.
-    session.send(prompt, Instant::now() + SEND_WAIT)?;
-
     let end = Instant::now() + TURN_WAIT;
+    session.send(prompt, Instant::now() + SEND_WAIT)?;
+    print_turn(&session, &mut events, end, output)?;
+    Ok(session.session_id())
+}
+
+/// Prints each event that arrives within the turn's time budget.
+pub(crate) fn print_turn(
+    session: &Session,
+    events: &mut SessionEvents,
+    end: Instant,
+    output: &mut impl Write,
+) -> Result<(), Box<dyn Error>> {
     let mut last_item = None;
     while let Some(event) = events.recv_until(end) {
+        // A queued event can be returned after the deadline.
+        if Instant::now() >= end {
+            break;
+        }
         if let Some(approval) = &event.approval {
             // Deny this one request: an unanswered one would expire and end the session.
             // Under an automatic `ApprovalPolicy`, the token is already used: read
@@ -99,7 +113,7 @@ pub(crate) fn run(
                 return Err(error.into());
             }
             writeln!(output, "\nTurn completed")?;
-            return Ok(session.session_id());
+            return Ok(());
         }
     }
     // A timeout or the end of the stream: the session's failure tells them apart.

@@ -413,6 +413,41 @@ fn a_written_message_stays_registered_until_the_lines_read_before_it_are_routed(
 }
 
 #[test]
+fn a_buffered_result_cannot_answer_a_message_the_transport_never_wrote() {
+    let shared = shared(Limits::default(), None);
+    lock(&shared.state).snapshot.initialized = true;
+    let (ticket, results) = shared
+        .admit(
+            Action::Write,
+            json!({"type":"user"}),
+            deadline(),
+            false,
+            Bind::Watch("abc"),
+        )
+        .unwrap();
+    let (tx, rx) = crossbeam_channel::bounded(2);
+    run_loop(Arc::clone(&shared), rx, |_, _| {
+        tx.send(result_line(&shared, 0)).unwrap();
+        tx.send(RpcEvent::Exit {
+            id: shared.generation,
+            stderr_tail: String::new(),
+        })
+        .unwrap();
+        Ok(RpcWriteReceipt::finished_for_test(
+            RpcWriteOutcome::NotWritten(crate::rpc::RpcWriteFailure::Closed),
+        ))
+    });
+    assert_eq!((results.last(), results.answer()), (Some(0), None));
+    assert!(matches!(
+        ticket.outcome().as_deref(),
+        Some(Outcome::Failed {
+            failure: Failure::Eof,
+            may_have_been_written: false,
+        })
+    ));
+}
+
+#[test]
 fn refused_write_drains_already_queued_response_before_eof() {
     let shared = shared(Limits::default(), None);
     let ticket = shared

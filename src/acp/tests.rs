@@ -722,22 +722,33 @@ fn control_flush_is_transport_evidence_and_closed_admission_drains_native_respon
         &*reply.outcome().unwrap(),
         RequestOutcome::NotSent(Failure::Eof)
     ));
-    let (app, _) = ready(AcpLimits::default());
+}
+
+#[test]
+fn written_cancels_and_permission_replies_survive_a_late_maintenance_pass() {
+    let (app, events) = ready(AcpLimits::default());
     let _prompt = app.prompt("hello", deadline()).unwrap();
+    let reply = permission(&app, &events, json!(17)).select("no").unwrap();
     let cancel = app.cancel(deadline()).unwrap();
+    for p in lock(&app.shared.state)
+        .pending
+        .iter_mut()
+        .filter(|p| p.control)
     {
-        let mut s = lock(&app.shared.state);
-        let p = s.pending.back_mut().unwrap();
         p.dispatched = true;
+        p.line = None;
         p.receipt = Some(crate::rpc::RpcWriteReceipt::finished_for_test(
             RpcWriteOutcome::Written,
         ));
+        p.deadline = Instant::now();
     }
     maintenance(&app.shared, &mut false).unwrap();
-    assert!(matches!(
-        &*cancel.outcome().unwrap(),
-        RequestOutcome::Written
-    ));
+    for ticket in [reply, cancel] {
+        assert!(matches!(
+            &*ticket.outcome().unwrap(),
+            RequestOutcome::Written
+        ));
+    }
     assert!(app.snapshot().prompting);
 }
 

@@ -262,7 +262,8 @@ receives that event**, so `send` stays `Busy` until then.
   first such result after the send. **A `result` that Claude sent before the `send` never
   ends it**, even if you read it only afterwards, such as the result of a background task
   that arrived while the session was idle. The same holds for a result that Claude sent
-  while the message still waited to be written. The transport records how many of Claude's
+  while the message still waited to be written. If the transport reports the message was
+  never written, every buffered result is excluded. The transport records how many of Claude's
   lines it had read when its writer took the message, so the Claude adapter notes the
   last result among them even if it comes to it only after the write; the facade takes
   only a later one. A result without names that Claude had sent but the transport hadn't
@@ -367,6 +368,8 @@ never relabels it as `Interrupted`.
 
 The deadline bounds Codex's `turn/interrupt` response, Claude's control response and the
 ACP write (`session/cancel` is a notification), and missing it ends the connection.
+ACP accepts a cancel or permission reply flushed before its deadline even when its
+dispatcher observes the receipt later.
 
 **Pi answers an abort only once its run has settled**, which can take as long as the run
 needs to stop. A short deadline there would end a session whose run is stopping normally,
@@ -376,9 +379,11 @@ it ends the connection with `SessionFailure::DeadlineExceeded`. Another `interru
 another abort, each answered once the run has settled.
 
 - `SessionError::NoActiveTurn` if there's no turn to interrupt, or not yet: Codex needs the
-  turn's ID from its `turn/start` response or a notification, a resumed Claude session
-  needs Claude to have reported its ID, and a Pi turn needs the run that its prompt
-  started to be active: Pi's `started` response to that prompt, then the run's
+  ID in the response to the facade's own `turn/start`, and that ID must still be active.
+  This check also applies while the turn's completion is waiting in the event queue.
+  A resumed Codex thread that was already active can be interrupted using its observed ID.
+  A resumed Claude session needs Claude to have reported its ID, and a Pi turn needs the
+  run that its prompt started to be active: Pi's `started` response to that prompt, then the run's
   `agent_start`. Before that, Pi would answer an abort at once, and the run would start
   anyway. **Pi's abort names no run**, so the facade never sends one while the active run
   isn't this turn's, such as a run that an extension started: that prompt is refused, and
@@ -409,7 +414,9 @@ another abort, each answered once the run has settled.
 `&mut self`, so only one thread or task receives at a time: events change the turn state
 in the order they're received.
 `events.recv_until(deadline)` returns the next event, or `None` for a timeout or the end of
-the stream. `session.failure()` tells those apart.
+the stream. `session.failure()` tells those apart. An event already in the queue can be
+returned after the deadline. For a turn-wide timeout, check the clock before handling
+each event, as the `session_prompt` example does.
 
 | Field | Meaning |
 | --- | --- |
