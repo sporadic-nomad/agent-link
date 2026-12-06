@@ -447,7 +447,7 @@ impl ToolAttachment {
         }
         policy.path_prepend = paths;
     }
-    #[cfg(any(feature = "codex", feature = "claude", feature = "acp"))]
+    #[cfg(any(feature = "codex", feature = "claude", feature = "acp", feature = "pi"))]
     pub(crate) fn require_backend(&self, backend: McpBackend) -> Result<()> {
         if self.0.has_mcp && self.0.backend != Some(backend) {
             return Err(Error::Unsupported(

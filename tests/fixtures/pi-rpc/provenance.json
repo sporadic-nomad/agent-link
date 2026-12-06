@@ -1,0 +1,22 @@
+{
+  "provider": "pi",
+  "package": "@earendil-works/pi-coding-agent",
+  "version": "1.8.0",
+  "protocol": "RPC mode subset: get_state, prompt, abort, session events and extension dialogs",
+  "kind": "synthetic",
+  "fixture": "records.json",
+  "sources": [
+    "docs/rpc.md",
+    "docs/rpc-commands.md",
+    "docs/json.md",
+    "docs/rpc-extension-ui.md",
+    "docs/message-types.md",
+    "dist/modes/rpc/rpc-types.d.ts",
+    "dist/modes/rpc/rpc-mode.js",
+    "dist/core/agent-session.js",
+    "dist/core/session-manager.js",
+    "dist/main.js"
+  ],
+  "scope": "Record shapes of the commands, responses, session events and extension UI requests that the adapter sends or reads, and the order of a prompt's response, its run and agent_settled.",
+  "limits": "Hand-written records with made-up values, shaped after the documents and type definitions of the installed 1.8.0 package. No Pi process was started, no prompt was sent and no live interoperability is claimed. No version allowlist."
+}

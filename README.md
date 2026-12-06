@@ -9,7 +9,8 @@ verify submission. For headless sessions, the `session` facade drives Codex, Cla
 ACP agents (OpenCode, Antigravity) through one API: start one from its profile, wait for
 readiness, send a message, read one event stream that marks the turn's end, and answer
 approvals with one token. Beneath it are the individual ACP, Claude stream-json and Codex
-app-server adapters, and a bounded JSON-lines stdio transport for any other protocol.
+app-server adapters, a separate adapter for Pi's RPC mode, and a bounded JSON-lines
+stdio transport for any other protocol.
 The library manages process lifecycles, streams events, and checks whether supported
 agents are installed and signed in.
 
@@ -48,7 +49,8 @@ sandbox. Configure `Permissions::AgentDefault` to use the CLI's policy, or
 | `final_env` (`FinalEnv`) | `agent` | Sets an RPC launch's final environment after Unix startup files run, including the `PATH` from `find_program`, so they can't change it. Other platforms set the same values directly. Optional: pass it with `rpc::RpcSpawn`. [Guide](docs/permissions-and-probes.md#keeping-the-final-environment-final_env). |
 | `probe` (`probe_agents`, `probe_agents_detailed`, `probe_profile_detailed`) | `probe` | Installed and three-way sign-in checks; detailed reports retain bounded version output, launcher identity, outcomes, a fixed sign-in type and context caveats. `probe_profile_detailed` checks one instance, with a `find_program` result and its final environment. [Guide](docs/permissions-and-probes.md#cli-installation--sign-in-probes-probe-feature). |
 | `probe` (`probe_models`) | `probe-models` | Asks one instance's agent which models it offers, without sending a prompt. Uses the same program and final environment as `probe_profile_detailed`, in a private empty folder. Agents without a lookup return a marked, empty fallback. [Guide](docs/permissions-and-probes.md#looking-up-models-probe_models). |
-| `portable` (`EventV1`) | `codex`, `acp`, `claude`, or `transcript` | Versioned provider/session/turn/item observations (`portable::EventV1`); retains native method and origin without inferring missing fields. |
+| `pi` (`PiSession`) | `pi` | Pi's RPC mode, not yet driven by `session`: `get_state`, text prompts and aborts with tickets correlated by ID, runs that end at `agent_settled`, an exact session identity for resume, and single-use extension dialog answers with deadlines. [Guide](docs/rpc-and-native-adapters.md#pi-rpc-pi). |
+| `portable` (`EventV1`) | `codex`, `acp`, `claude`, `pi`, or `transcript` | Versioned provider/session/turn/item observations (`portable::EventV1`); retains native method and origin without inferring missing fields. |
 | `approvals` (`Executor`) | `approvals` | Opt-in bounded native callback executor; explicit delegation and provider-specific token decisions. [Guide](docs/rpc-and-native-adapters.md#native-approval-callbacks-approvals). |
 | `transcript` (`Projector`) | `transcript` | Bounded presentation projection with native/raw provenance and explicit gaps; never delivery or completion authority. [Guide](docs/async-and-presentation.md#transcript-projection-transcript-feature). |
 | `observers` (`ObserverHub`) | `observers` | Bounded raw PTY observer fanout, replay/live fences and explicit slow-viewer disconnects. [Guide](docs/async-and-presentation.md#pty-observer-fanout-observers-feature). |
@@ -86,6 +88,7 @@ agent-link = "0.4" # screen + agent
 # agent-link = { version = "0.4", features = ["session", "tokio"] } # the same, awaited
 # agent-link = { version = "0.4", features = ["rpc", "probe", "tokio"] }
 # Single native adapters ("session" enables all three): "acp", "claude", "codex"
+# Pi's RPC mode, not driven by "session": "pi"
 # Optional native/presentation features: "approvals", "observers", "transcript"
 # Add "tools" for application CLI/MCP attachments.
 ```

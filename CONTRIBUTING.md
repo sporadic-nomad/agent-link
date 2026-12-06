@@ -9,7 +9,7 @@ python3 scripts/check.py --skip-tests
 ```
 
 The static checks run formatting, feature checks (including isolated `claude`,
-`claude,tokio`, `tools` with each native adapter, and `session` alone and with
+`claude,tokio`, `pi`, `pi,tokio`, `tools` with each native adapter, and `session` alone and with
 `tokio`, `approvals` and `tools`), Clippy, default-feature and `turns`-only core rustdoc and all-feature workspace rustdoc. Tests use real
 local shells and a scripted agent; no account credentials or live API calls are needed.
 The `test-support` feature enables that helper executable and the integration tests
@@ -167,6 +167,14 @@ cargo test --locked --all-features --test probe_agents serialised:: -- --test-th
 ```
 
 ACP offline subset validation: [adapter evidence](docs/rpc-and-native-adapters.md#agent-client-protocol-acp).
+
+The `pi` adapter's records are made up after Pi 1.8.0's documents and type definitions
+([provenance](tests/fixtures/pi-rpc/provenance.json)); its tests never start Pi:
+
+```sh
+cargo test --locked --features pi --lib pi:: -- --test-threads=1
+cargo test --locked --features pi,test-support --test pi_adapter -- --test-threads=1
+```
 
 The optional `transcript` feature has an isolated no-default-features static gate and
 focused `cargo test --locked --no-default-features --features transcript --lib transcript` coverage.

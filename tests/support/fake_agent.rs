@@ -107,6 +107,9 @@ mod input;
 mod models_peer;
 #[path = "../common/opencode_stub.rs"]
 mod opencode_stub;
+#[cfg(feature = "pi")]
+#[path = "fake_agent/pi_peer.rs"]
+mod pi_peer;
 #[path = "fake_agent/process_peer.rs"]
 mod process_peer;
 #[path = "fake_agent/scenes.rs"]
@@ -177,6 +180,11 @@ fn main() {
     #[cfg(feature = "claude")]
     if std::env::args().nth(1).as_deref() == Some("--claude-peer") {
         claude_peer::run(&std::env::args().nth(2).expect("peer scenario"));
+        return;
+    }
+    #[cfg(feature = "pi")]
+    if std::env::args().nth(1).as_deref() == Some("--pi-peer") {
+        pi_peer::run(&std::env::args().nth(2).expect("peer scenario"));
         return;
     }
     #[cfg(feature = "codex")]

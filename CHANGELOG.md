@@ -48,6 +48,25 @@ format. Versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 - `agent::RpcProtocol` and `AgentProfile::rpc_protocol` (default `None`) declare which
   native protocol a profile's stdio launch speaks: `codex`, `opencode`, `antigravity` and
   `claude` do; `pi` and `cursor` don't. Host profiles can declare one too.
+- `pi` feature: `pi::PiSession` drives Pi's RPC mode (`pi --mode rpc`) over owned stdio,
+  with one dispatcher thread and the same bounded frames, budgets and sticky failure as
+  the other adapters. `get_state`, text `prompt` and `abort` return tickets that Pi's
+  response with the same ID settles, in any order; a prompt's response means accepted
+  (`PromptDisposition`), and its run ends at `agent_settled`, projected as
+  `TurnCompleted` with Pi's own outcome rule, never at `agent_end`. Events are
+  `portable::EventV1` with the new `portable::Provider::Pi`, with assistant text, built-in
+  command and file tools, and optional native records. The first `get_state` binds the
+  session ID and file, and a different one later ends the session with
+  `Failure::SessionMismatch`. `PiSession::spawn_resumed` with `pi::Resume` adds
+  `--session` and accepts only that exact session; launch arguments that choose a session
+  (`--continue`, `--resume`, `--session`, `--fork` and others) are refused before
+  spawning, and `pi::launch_with_options` never adds `--continue`. Extension dialogs
+  (`select`, `confirm`, `input`, `editor`) carry single-use answers that expire after Pi's
+  own timeout or 5 minutes; the adapter then cancels the ones that Pi still waits for.
+  With `tools`, a launch whose MCP connections were prepared for another backend than
+  `McpBackend::Pi` is refused before spawning. The session facade doesn't drive Pi yet. The
+  records are made up after Pi 1.8.0's documents and type definitions
+  (`pi::PROTOCOL_REVISION`) and tested against a fake peer; no Pi process was run.
 
 ## [0.4.1] — 2026-12-05
 

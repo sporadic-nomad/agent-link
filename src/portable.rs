@@ -19,6 +19,8 @@ pub enum Provider {
     Acp,
     /// Claude stream-json.
     Claude,
+    /// Pi's RPC mode.
+    Pi,
 }
 
 /// Native request identity; numeric and string IDs remain distinct.
@@ -53,7 +55,7 @@ pub struct EventContext {
 }
 
 impl EventContext {
-    #[cfg(any(feature = "codex", feature = "acp", feature = "claude"))]
+    #[cfg(any(feature = "codex", feature = "acp", feature = "claude", feature = "pi"))]
     pub(crate) fn retained_bytes(&self) -> usize {
         self.session_id.as_ref().map_or(0, String::len)
             + self.turn_id.as_ref().map_or(0, String::len)
@@ -83,7 +85,7 @@ impl EventV1 {
     /// Semantic projection version, unrelated to the provider protocol version.
     pub const VERSION: u16 = 1;
 
-    #[cfg(any(feature = "codex", feature = "acp", feature = "claude"))]
+    #[cfg(any(feature = "codex", feature = "acp", feature = "claude", feature = "pi"))]
     pub(crate) fn retained_bytes(&self) -> usize {
         self.context.retained_bytes()
             + self.native_method.len()

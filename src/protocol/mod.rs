@@ -6,9 +6,9 @@
 //! wakes its one polling consumer after each push and at close. Wakers are always woken
 //! after the lock that guards the change is released.
 
-#[cfg(any(feature = "codex", feature = "acp"))]
+#[cfg(any(feature = "codex", feature = "acp", feature = "pi"))]
 mod pending;
-#[cfg(any(feature = "codex", feature = "acp"))]
+#[cfg(any(feature = "codex", feature = "acp", feature = "pi"))]
 pub(crate) use pending::{Pending, admit};
 
 use std::collections::VecDeque;

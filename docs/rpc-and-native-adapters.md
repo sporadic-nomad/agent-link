@@ -1,13 +1,14 @@
 # Headless Stdio (`rpc`) & Native Protocol Adapters
 
-This chapter covers the layer beneath the [unified session facade](sessions.md): the generic line transport (`rpc`), versioned portable events (`portable`), the three bounded native adapters (`codex`, `acp`, `claude`), and opt-in approval callbacks (`approvals`).
+This chapter covers the layer beneath the [unified session facade](sessions.md): the generic line transport (`rpc`), versioned portable events (`portable`), the bounded native adapters (`codex`, `acp`, `claude` and `pi`), and opt-in approval callbacks (`approvals`).
 
 **To drive Codex, Claude or an ACP agent, start with [Unified Sessions](sessions.md).** Its
 `session::Session` gives every profile with a native protocol one code path: the handshake,
 readiness, turn ends, approvals and resume. It runs on the adapters described here, whose
 semantics, limits and evidence it keeps. Use an adapter directly for what the facade
-doesn't cover, or reach it from a running session with `Session::native`. Use `rpc` for a
-CLI without a native adapter, such as `pi`.
+doesn't cover, or reach it from a running session with `Session::native`. Pi has its own
+adapter ([`pi`](#pi-rpc-pi)), which the facade doesn't drive yet. Use `rpc` for a CLI
+without a native adapter.
 
 To attach your application's own CLI commands or MCP servers without global installation
 or configuration, enable the optional [application tools facade](application-tools.md).
@@ -187,10 +188,10 @@ closing its pipe.
 
 ## Portable Event Projection (`portable`)
 
-Enabled automatically whenever `codex`, `acp`, `claude`, or `transcript` is enabled.
+Enabled automatically whenever `codex`, `acp`, `claude`, `pi`, or `transcript` is enabled.
 
 `portable::EventV1` (`EventV1::VERSION == 1`) provides a conservative cross-provider observation alongside optional raw native JSON:
-- `context: EventContext`: `provider` (`Provider::Codex | Acp | Claude`), `generation: SessionId` (local, never a resume token), `seq: u64` (transport line sequence), optional `session_id`, `turn_id`, `item_id`, `request_id: Option<RequestId>` (`String` vs `Number`). Missing IDs stay `None`.
+- `context: EventContext`: `provider` (`Provider::Codex | Acp | Claude | Pi`), `generation: SessionId` (local, never a resume token), `seq: u64` (transport line sequence), optional `session_id`, `turn_id`, `item_id`, `request_id: Option<RequestId>` (`String` vs `Number`). Missing IDs stay `None`.
 - `native_method: String`
 - `kind: EventKind`:
   - `SessionStarted`, `TurnStarted`, `TurnCompleted { status: CompletionStatus }` (`Completed`, `Interrupted`, `Failed`, `Unknown`)
@@ -199,7 +200,7 @@ Enabled automatically whenever `codex`, `acp`, `claude`, or `transcript` is enab
   - `Usage(Usage)` — `total: TokenUsage`, `last: TokenUsage`, `model_context_window: Option<u64>` (do **not** sum cumulative updates)
   - `ApprovalRequested`, `ApprovalResolved`, `Other`
 
-All three native adapters default to `NativeEvents::Retain` and accept `NativeEvents::Omit` via `spawn_with_options` to discard raw event envelopes while keeping snapshots, outcomes, and approval details.
+The native adapters default to `NativeEvents::Retain` and accept `NativeEvents::Omit` through their options (`spawn_with_options`, or `pi::Options`) to discard raw event envelopes while keeping snapshots, outcomes, and approval or dialog details.
 
 ---
 
@@ -421,6 +422,142 @@ observed successful result.
 
 ---
 
+## Pi RPC (`pi`)
+
+Enable `pi` (implies `rpc`, adds `serde_json`). `pi::PiSession` drives one `pi --mode rpc`
+process: one JSON record per LF-terminated line (a trailing CR is accepted), strict UTF-8,
+and frames shorter than `Limits::max_frame_bytes`. **The [session facade](sessions.md)
+doesn't drive Pi yet**, and the Pi profile still declares no native protocol.
+
+### Launch & Lifecycle (`PiSession`)
+
+1. Build the launch with `pi::launch_with_options(&options)`: `pi --mode rpc` with the
+   [RPC launch options](#choosing-the-program-model-and-extra-arguments). **It never adds
+   `--continue`**, because "the most recent session" isn't an exact identity, so `resume`
+   changes nothing. `probe` adds `--no-session`, as the profile does: that session has an
+   ID but no file, and can't be resumed.
+2. `PiSession::spawn(spec, Options::default())` or
+   `PiSession::spawn_resumed(spec, options, Resume::id(..) | Resume::file(..))` returns
+   `(session, events)`. Before anything starts, it checks the budgets and refuses
+   `--continue`, `-c`, `--resume`, `-r`, `--session`, `--session-id` and `--fork` in the
+   launch's arguments, also as `--name=value`. A resumed spawn also refuses `--no-session`
+   and `--`. Errors never repeat the refused value. Profile launches with `resume` set
+   (`RpcLaunch::for_profile`) contain `--continue`, so they are refused too.
+3. `get_state(deadline)`, `prompt(text, deadline)` and `abort(deadline)` return a `Ticket`.
+   Each command has an ID that the adapter chooses, and Pi's response with that ID
+   settles it. Pi handles commands concurrently, so responses can arrive in any order.
+   Aborts and dialog replies have their own lane, written before queued prompts.
+4. `close()` or `Drop` settles every ticket at once, revokes dialogs and ends the event
+   stream after its queued events. The dispatcher then kills and reaps the process tree,
+   as the other adapters do. Pi's own orderly shutdown, closing its input, waits for
+   pending work without a bound, so it isn't used. Pi writes each session entry as it
+   happens, so nothing it saved is lost. To end a run cleanly first, `abort` and wait for
+   its turn end.
+
+| Outcome | Meaning |
+| --- | --- |
+| `Response(record)` | `success: true`, with the whole record. For a prompt this means accepted, not finished: see `Outcome::disposition()` |
+| `CommandError(record)` | `success: false`: Pi refused the command, for example a prompt while a run is active. Pi's error text stays in the record, never in errors or `Debug` |
+| `Written` | A dialog reply was flushed. Pi sends nothing back |
+| `NotSent(failure)` | No byte was written |
+| `OutcomeUnknown { failure, write }` | No response arrived, and Pi may have acted on the command. Never resend it automatically |
+
+### Turns
+
+A prompt's response reports a `PromptDisposition`: `Started` (a run began; wait for its
+turn end), `Handled` (an extension command or input handler consumed it; no run starts),
+`Queued` (not expected, because the adapter never sends `streamingBehavior`) or `Unknown`.
+Pi writes a `Started` response before that run's `agent_start`, and doesn't start a new run
+until the previous one's `agent_settled` was written.
+
+| Pi record | `EventKind` |
+| --- | --- |
+| `agent_start` while no run is active | `TurnStarted`; another one in the same run (a retry or continuation) is `Other` |
+| `agent_settled` | `TurnCompleted { status }`, see below |
+| `agent_end`, `turn_start`, `turn_end`, retries, compaction, queue and other records | `Other` |
+| `message_update` with `text_delta` / `text_end` inside an assistant message | `Text` (`Delta`, or `Replace` with the block's whole text), item `"<message>:<contentIndex>"` |
+| `tool_execution_start` / `_end` of `bash` or `powershell` | `Tool { Command, Started / Completed }`, item `toolCallId` |
+| `tool_execution_start` / `_end` of `edit` or `write` | `Tool { FileChange, .. }`, item `toolCallId` |
+| any other tool record, thinking and tool-call blocks | `Other` (tool records keep `toolCallId` as the item) |
+| a response to this session's command | `Other`, with `Event::response` and the request ID |
+| `extension_ui_request` | `Other`, with `Event::dialog` for the four dialog methods |
+
+**`agent_end` is never the turn end:** retries, overflow recovery, compaction and queued
+messages can follow it. `agent_settled` with `aborted: true` is `Interrupted`. Otherwise the
+status follows the last assistant message's `stopReason` in the run, as Pi's own outcome
+does: `stop` or `length` is `Completed`, `error` is `Failed`, `aborted` is `Interrupted`, and
+anything else, or none, is `Unknown`. A provider failure after acceptance therefore ends
+the turn as `Failed`, while the prompt's ticket stays `Response`.
+
+Pi's records name no message, so a text item is the adapter's own
+`"<assistant message number>:<contentIndex>"`, unique within the connection. No turn ID is
+invented. Usage isn't projected: Pi reports it per assistant response, not as the session
+totals that `portable::Usage` needs, so it stays in the native record. Tool categories
+come from the built-in tool names, which an extension can replace.
+
+`abort` is answered only once the session is idle, after the run's `agent_settled`, so its
+deadline must leave time for the run to stop.
+
+### Session Identity and Resume
+
+The first successful `get_state` binds `Snapshot::session_id` and `session_file`, and every
+later one must report the same ones. Pi announces no session change in RPC mode, so a
+different one, for example after an extension switched sessions, ends the session with
+`Failure::SessionMismatch`. The `get_state` ticket still settles with Pi's response, after
+the failure is set.
+
+`spawn_resumed` appends `--session` with the file or ID last. Prompts and aborts return
+`PiError::InvalidState` until a `get_state` reports exactly that ID (and file). Nothing
+falls back to another session:
+
+| Pi's behavior | Result |
+| --- | --- |
+| An ID that only starts another session's ID | `SessionMismatch` |
+| A file that doesn't exist: Pi starts a new session there | `SessionMismatch` |
+| An ID found only in another project: Pi asks on its terminal whether to fork it | the session ends (`Eof` or `Protocol`) |
+| An ID that isn't found anywhere | `Eof` |
+
+`Resume::id` takes only IDs that Pi reads as IDs (ASCII letters, digits, `.`, `_` and `-`,
+starting and ending with a letter or digit, not ending in `.jsonl`). `Resume::file` needs an
+absolute path spelled as Pi reports it, because it is compared as text. **Pi saves a
+session's file with its first message**, so a session without one can't be resumed. Pi runs
+a resumed session in the folder recorded in it.
+
+### Extension Dialogs
+
+`select`, `confirm`, `input` and `editor` requests carry a single-use `Dialog`. They are
+`Other`, not `ApprovalRequested`: their meaning is the extension's, and nothing is inferred
+from a title or option. `select(option)` must name one of the offered options, and
+`confirm(bool)`, `answer(text)` and `cancel()` must fit the dialog's kind. A wrong answer
+returns `PiError::InvalidAnswer` and keeps the token; a used, expired or closed one returns
+`StaleDialog`. Notifications, status, widgets, titles, editor text and unknown methods are
+plain `Other` events, because Pi waits for no answer.
+
+A dialog's token expires at the earlier of Pi's `timeout` and `Limits::dialog_timeout`
+(5 minutes), counted from its arrival. Pi resolves a dialog with its own timeout itself.
+For any other, the adapter writes Pi's cancellation (`cancelled: true`), so an unanswered
+dialog never blocks an extension for longer; if it can't be queued, the session fails with
+`Overloaded`. `Snapshot::expired_dialogs` counts expired dialogs. A reply's ticket proves
+only the write: Pi ignores a reply to a dialog that it already resolved, for example after
+an abort.
+
+### Limits and Failures
+
+`Limits` defaults: `max_frame_bytes` 16 MiB (Pi's `agent_end` carries every message of its
+run), `pending_requests` 16 / 32 MiB, `control_capacity` 8 / 32 MiB, `dialogs` 8 / 16 MiB,
+`dialog_timeout` 5 min, `control_timeout` 10 s (dialog reply writes), `events` 256 / 64 MiB.
+All of them are checked before spawning.
+
+`Failure` is sticky and readable without events: `Closed`, `Eof`, `Transport(detail)` (an
+oversized or invalid UTF-8 record, for example), `WriteFailed`, `DeadlineExceeded` (a command
+not written and answered by its deadline), `ConsumerLagged` (unread or dropped events),
+`Overloaded`, `Protocol` (a record that isn't a JSON object, a response without an ID, such
+as Pi's parse error, a response that doesn't match its command, or an invalid dialog) and
+`SessionMismatch`. Once Pi's input has closed, new commands return
+`PiError::Transport(Error::Closed)` while Pi's remaining output is read.
+
+---
+
 ## Validation Evidence
 
 The native adapters have pinned synthetic protocol and offline pipe coverage. These fixtures establish the implemented subset; they do not establish authenticated model execution, universal provider interoperability, or Windows native runtime behavior. The session facade's own evidence is in [Unified Sessions](sessions.md#validation-evidence).
@@ -429,6 +566,7 @@ The native adapters have pinned synthetic protocol and offline pipe coverage. Th
 | --- | --- | --- |
 | Codex | [Provenance](../tests/fixtures/codex-app-server/provenance.json) and [v2 projections](../tests/fixtures/codex-app-server/v2.json), revision `b1573f102413e96a6481087922bf425231222dee` | Authored protocol projections and fake-peer lifecycle tests; no complete upstream schema or live-turn claim. `model/list` uses the [made-up 0.172.0 sample](../tests/fixtures/model-lookup/README.md) instead, whose format comes from a live lookup. |
 | ACP | [Stable-v1 projections](../tests/fixtures/acp/stable-v1.json), schema crate 1.17.0 and Rust SDK 5.2.0 | Supported methods, routing, modes and config options, permissions, and failure paths against an offline peer. |
+| Pi | [Provenance](../tests/fixtures/pi-rpc/provenance.json) and [records](../tests/fixtures/pi-rpc/records.json), after Pi 1.8.0's documents and type definitions (`pi::PROTOCOL_REVISION`) | Made-up records and fake-peer tests of the subset, the order of responses and runs, identity checks and dialogs. No Pi process was started, and no live interoperability is claimed. |
 | Claude | [Fixture provenance](../tests/fixtures/claude-stream-json/README.md), Python SDK 0.2.182 / bundled CLI pin 2.1.325 | Synthetic control envelopes and persistent fake-peer sessions. When a resumed session reports its ID was [checked live](agent-launch-validation.md#claude-sessions) with 2.1.332 on macOS arm64. With `--safe-mode`, it was after the first message. With normal settings, the check saw only a hook's early ID and sent no message. `ResumeCheck::AfterFirstInput` has only been tested with a fake peer. |
 
 Profile screen captures and the [permission launch checks](permission-validation.md) provide separate operation-scoped evidence. A successful launch or probe does not certify native turn handling.

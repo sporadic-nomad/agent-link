@@ -83,7 +83,10 @@ pub struct RpcWriteReceipt {
 }
 
 impl RpcWriteReceipt {
-    #[cfg(all(test, any(feature = "codex", feature = "acp", feature = "claude")))]
+    #[cfg(all(
+        test,
+        any(feature = "codex", feature = "acp", feature = "claude", feature = "pi")
+    ))]
     pub(crate) fn finished_for_test(outcome: RpcWriteOutcome) -> Self {
         let state = ReceiptState::new();
         state.set(RpcWriteStatus::Finished(outcome));

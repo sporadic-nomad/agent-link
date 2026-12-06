@@ -19,6 +19,7 @@
 //! | run an agent CLI headless over stdio (JSON lines) | `rpc::RpcChild` (module `rpc`) | `rpc` |
 //! | use native Codex threads, turns and approvals over owned stdio | `codex::CodexAppServer` | `codex` |
 //! | drive Codex, ACP agents and Claude through one session API | `session::Session` | `session` |
+//! | drive Pi's RPC mode: prompts, aborts, session identity and extension dialogs | `pi::PiSession` | `pi` |
 //! | find an agent's program and the `PATH` for its process | `program::find_program` | `agent` |
 //! | keep an RPC launch's environment after shell startup files run | `final_env::FinalEnv` | `agent` |
 //! | tell whether an agent CLI is installed and signed in | `probe::probe_agents` | `probe` |
@@ -55,6 +56,7 @@
 //! | `acp` | no | bounded ACP stable-v1 adapter (implies `rpc`; optional `serde_json`) |
 //! | `claude` | no | persistent bounded Claude stream-json adapter (implies `rpc`; optional `serde_json`) |
 //! | `codex` | no | bounded Codex app-server pilot (implies `rpc`; optional `serde_json`) |
+//! | `pi` | no | bounded adapter for Pi's RPC mode (implies `rpc`; optional `serde_json`) |
 //! | `session` | no | one session facade over the Codex, ACP and Claude adapters (implies `codex`, `acp` and `claude`; no new dependency) |
 //! | `probe` | no | CLI installed / signed-in checks, `probe_agents` (implies `agent`) |
 //! | `serde` | no | `Serialize` and `Deserialize` for `SignInMethod` (with `agent`), and `ProbeResult` and `RuntimeReadiness` (with `probe`) only: fixed values with no text from a CLI (optional `serde`) |
@@ -122,6 +124,16 @@
 //! with optional native fields, retained by default. Full host event queues
 //! terminate observation explicitly, with failure readable independently of events.
 //! Profile launches preserve unattended defaults. See `codex` for limits and scope.
+//!
+//! # Native Pi adapter
+//!
+//! With `pi`, `pi::PiSession` owns one `pi --mode rpc` child. `get_state`, `prompt` and
+//! `abort` have tickets settled by Pi's response with the same ID; a prompt's response
+//! means accepted, and its run ends at `agent_settled`, projected as a completed turn.
+//! The first `get_state` binds the session ID, and `PiSession::spawn_resumed` accepts only
+//! the exact session asked for. Extension dialogs carry single-use answers with deadlines,
+//! after which the adapter cancels them. The `session` facade doesn't drive Pi yet. See
+//! `pi` for limits and scope.
 //!
 //! # Unified sessions
 //!
@@ -250,6 +262,7 @@ extern crate self as agent_link;
 //   rpc/stderr_ring.rs       bounded stderr tail
 //   codex/         [codex]   bounded owned-stdio app-server pilot, native state and approvals
 //   codex/models.rs          reads one `model/list` page, for the adapter and model lookups
+//   pi/            [pi]      Pi RPC mode: commands by ID, identity binding, dialogs, projection
 //   portable.rs    [codex]   versioned host event projections, origin and usage types
 //   protocol/      [codex]   shared completion, pending-admission and event-queue primitives
 //   session/       [session] Session facade: spec, handshake thread, turn ends, approvals;
@@ -285,6 +298,7 @@ pub mod observers;
     feature = "codex",
     feature = "acp",
     feature = "claude",
+    feature = "pi",
     feature = "transcript"
 ))]
 pub mod portable;
@@ -293,7 +307,7 @@ pub mod probe;
 pub mod proc;
 #[cfg(feature = "agent")]
 pub mod program;
-#[cfg(any(feature = "codex", feature = "acp", feature = "claude"))]
+#[cfg(any(feature = "codex", feature = "acp", feature = "claude", feature = "pi"))]
 mod protocol;
 pub mod pty;
 pub mod resolve;
@@ -321,5 +335,7 @@ pub use pty::{
 pub mod acp;
 #[cfg(feature = "claude")]
 pub mod claude;
+#[cfg(feature = "pi")]
+pub mod pi;
 #[cfg(feature = "session")]
 pub mod session;

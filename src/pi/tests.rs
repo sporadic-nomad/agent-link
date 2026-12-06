@@ -1,0 +1,1137 @@
+use super::*;
+use crate::rpc::RpcWriteFailure;
+
+const FIXTURE: &str = include_str!("../../tests/fixtures/pi-rpc/records.json");
+
+fn fixture() -> Value {
+    serde_json::from_str(FIXTURE).unwrap()
+}
+
+fn deadline() -> Instant {
+    Instant::now() + Duration::from_secs(5)
+}
+
+fn shared_with(limits: Limits, native_events: NativeEvents, resume: Option<Resume>) -> Arc<Shared> {
+    let (wake, _) = bounded(1);
+    Arc::new(Shared {
+        generation: SessionId::next(),
+        limits,
+        native_events,
+        resume,
+        next: AtomicU64::new(0),
+        state: Mutex::new(State::default()),
+        events: Queue::new(limits.events, limits.event_bytes),
+        wake,
+    })
+}
+
+fn shared() -> Arc<Shared> {
+    shared_with(Limits::default(), NativeEvents::Retain, None)
+}
+
+fn feed(shared: &Arc<Shared>, seq: u64, record: &Value) -> Result<(), Failure> {
+    ingress(shared, seq, &record.to_string())
+}
+
+fn recv(shared: &Shared) -> Event {
+    shared.events.recv_until(deadline()).expect("an event")
+}
+
+fn none_left(shared: &Shared) -> bool {
+    shared.events.recv_until(Instant::now()).is_none()
+}
+
+/// Marks every queued frame as written, as the dispatcher would, and returns them.
+fn written(shared: &Shared) -> Vec<String> {
+    let mut state = lock(&shared.state);
+    let mut lines = Vec::new();
+    for p in state.pending.iter_mut().filter(|p| !p.dispatched) {
+        p.dispatched = true;
+        lines.extend(p.line.take());
+        let receipt = RpcWriteReceipt::finished_for_test(RpcWriteOutcome::Written);
+        p.receipt = Some(receipt);
+    }
+    lines
+}
+
+/// The response record `name` from the fixture, for the request `id`.
+fn answer(name: &str, id: &str) -> Value {
+    let mut record = fixture()["responses"][name].clone();
+    record["id"] = json!(id);
+    record
+}
+
+fn kinds(shared: &Arc<Shared>, records: &Value) -> Vec<EventKind> {
+    let records = records.as_array().unwrap();
+    for (seq, record) in records.iter().enumerate() {
+        feed(shared, seq as u64, record).unwrap();
+    }
+    records.iter().map(|_| recv(shared).portable.kind).collect()
+}
+
+fn text(kind: &EventKind) -> Option<(&str, TextUpdate)> {
+    match kind {
+        EventKind::Text {
+            text,
+            update,
+            phase,
+        } => {
+            assert_eq!(*phase, TextPhase::Unknown);
+            Some((text, *update))
+        }
+        _ => None,
+    }
+}
+
+#[test]
+fn a_run_projects_its_start_text_tools_and_settlement_only() {
+    let shared = shared();
+    let records = fixture()["run"].clone();
+    let list = records.as_array().unwrap();
+    for (seq, record) in list.iter().enumerate() {
+        feed(&shared, seq as u64, record).unwrap();
+    }
+    let events: Vec<Event> = list.iter().map(|_| recv(&shared)).collect();
+    assert!(none_left(&shared));
+    for (event, record) in events.iter().zip(list) {
+        assert_eq!(
+            event.portable.native_method,
+            record["type"].as_str().unwrap()
+        );
+        assert_eq!(event.native.as_deref(), Some(record));
+        assert_eq!(event.portable.context.provider, Provider::Pi);
+        assert!(event.portable.context.turn_id.is_none());
+        assert!(event.response.is_none() && event.dialog.is_none());
+    }
+    let kind = |i: usize| &events[i].portable.kind;
+    let item = |i: usize| events[i].portable.context.item_id.as_deref();
+    assert!(matches!(kind(0), EventKind::TurnStarted));
+    // Thinking stays unprojected; text is item `<message>:<contentIndex>`.
+    for i in 5..=8 {
+        assert!(matches!(kind(i), EventKind::Other), "{i}");
+    }
+    assert_eq!(text(kind(9)), Some(("Looking ", TextUpdate::Delta)));
+    assert_eq!(text(kind(10)), Some(("first.", TextUpdate::Delta)));
+    assert_eq!(
+        text(kind(11)),
+        Some(("Looking first.", TextUpdate::Replace))
+    );
+    assert_eq!((item(9), item(11)), (Some("1:1"), Some("1:1")));
+    // Tool-call blocks in the message aren't tool executions.
+    for i in 12..=15 {
+        assert!(matches!(kind(i), EventKind::Other), "{i}");
+    }
+    let tool = |state| EventKind::Tool {
+        tool: ToolKind::Command,
+        state,
+    };
+    assert!(*kind(16) == tool(ItemState::Started));
+    assert!(matches!(kind(17), EventKind::Other));
+    assert!(*kind(18) == tool(ItemState::Completed));
+    for i in 16..=18 {
+        assert_eq!(item(i), Some("fixture-call-1"));
+    }
+    // The second assistant message is a new item, even at content index 0.
+    assert_eq!(text(kind(24)), Some(("All done.", TextUpdate::Delta)));
+    assert_eq!(item(24), Some("2:0"));
+    assert!(matches!(kind(28), EventKind::Other), "agent_end");
+    assert!(
+        *kind(29)
+            == EventKind::TurnCompleted {
+                status: CompletionStatus::Completed
+            }
+    );
+    let snapshot = lock(&shared.state).snapshot.clone();
+    assert!(!snapshot.running);
+    assert_eq!(snapshot.last_settled, Some(CompletionStatus::Completed));
+}
+
+#[test]
+fn agent_end_and_more_work_before_agent_settled_is_one_turn() {
+    let shared = shared();
+    let kinds = kinds(&shared, &fixture()["retried_run"]);
+    let ends: Vec<_> = kinds
+        .iter()
+        .enumerate()
+        .filter(|(_, k)| matches!(k, EventKind::TurnCompleted { .. }))
+        .collect();
+    assert_eq!(ends.len(), 1);
+    assert_eq!(ends[0].0, kinds.len() - 1);
+    assert!(
+        *ends[0].1
+            == EventKind::TurnCompleted {
+                status: CompletionStatus::Completed
+            },
+        "a retry's success replaces the earlier error"
+    );
+    let starts = kinds.iter().filter(|k| matches!(k, EventKind::TurnStarted));
+    assert_eq!(starts.count(), 1, "a retry's agent_start is no new turn");
+}
+
+#[test]
+fn settlement_status_follows_aborted_and_the_last_stop_reason() {
+    let fixture = fixture();
+    let last = |shared: &Arc<Shared>, records: &Value| kinds(shared, records).pop().unwrap();
+    let status = |status| EventKind::TurnCompleted { status };
+    assert!(last(&shared(), &fixture["failed_run"]) == status(CompletionStatus::Failed));
+    assert!(last(&shared(), &fixture["aborted_run"]) == status(CompletionStatus::Interrupted));
+    let cases = [
+        (json!("length"), json!(false), CompletionStatus::Completed),
+        (
+            json!("aborted"),
+            json!(false),
+            CompletionStatus::Interrupted,
+        ),
+        (json!("deferred"), json!(false), CompletionStatus::Unknown),
+        (json!("toolUse"), json!(false), CompletionStatus::Unknown),
+        (Value::Null, json!(false), CompletionStatus::Unknown),
+        (json!("stop"), Value::Null, CompletionStatus::Unknown),
+        (json!("stop"), json!("yes"), CompletionStatus::Unknown),
+        (json!("error"), json!(true), CompletionStatus::Interrupted),
+    ];
+    for (reason, aborted, expected) in cases {
+        let records = json!([
+            {"type":"agent_start"},
+            {"type":"message_start","message":{"role":"assistant"}},
+            {"type":"message_end","message":{"role":"assistant","stopReason":reason}},
+            {"type":"agent_settled","aborted":aborted},
+        ]);
+        assert!(
+            last(&shared(), &records) == status(expected),
+            "{reason} {aborted}"
+        );
+    }
+    // A run that fails before `agent_start` still settles, without a stop reason.
+    let shared = shared();
+    let settled = json!([{"type":"agent_settled","aborted":false}]);
+    assert!(last(&shared, &settled) == status(CompletionStatus::Unknown));
+}
+
+#[test]
+fn text_needs_an_open_assistant_message_and_its_own_fields() {
+    let shared = shared();
+    let delta = json!({"type":"message_update","assistantMessageEvent":{"type":"text_delta","contentIndex":0,"delta":"x"}});
+    let records = json!([
+        delta,
+        {"type":"message_start","message":{"role":"user"}},
+        delta,
+        {"type":"message_start","message":{"role":"assistant"}},
+        {"type":"message_update","assistantMessageEvent":{"type":"text_delta","delta":"x"}},
+        {"type":"message_update","assistantMessageEvent":{"type":"text_delta","contentIndex":0}},
+        {"type":"message_update","assistantMessageEvent":{"type":"future_delta","contentIndex":0,"delta":"x"}},
+        delta,
+        {"type":"message_end","message":{"role":"assistant","stopReason":"stop"}},
+        delta,
+    ]);
+    let kinds = kinds(&shared, &records);
+    let projected: Vec<bool> = kinds.iter().map(|k| text(k).is_some()).collect();
+    assert_eq!(
+        projected,
+        [
+            false, false, false, false, false, false, false, true, false, false
+        ]
+    );
+}
+
+#[test]
+fn other_records_stay_other_with_their_native_record() {
+    for retention in [NativeEvents::Retain, NativeEvents::Omit] {
+        let shared = shared_with(Limits::default(), retention, None);
+        let records = fixture()["other"].clone();
+        for (seq, record) in records.as_array().unwrap().iter().enumerate() {
+            feed(&shared, seq as u64, record).unwrap();
+            let event = recv(&shared);
+            assert!(matches!(event.portable.kind, EventKind::Other));
+            assert_eq!(
+                event.portable.native_method,
+                record["type"].as_str().unwrap()
+            );
+            let native = event.native.as_deref();
+            assert_eq!(
+                native,
+                (retention == NativeEvents::Retain).then_some(record)
+            );
+        }
+        let tool =
+            json!({"type":"tool_execution_start","toolCallId":"t","toolName":"read","args":{}});
+        feed(&shared, 99, &tool).unwrap();
+        let event = recv(&shared);
+        assert!(matches!(event.portable.kind, EventKind::Other));
+        assert_eq!(event.portable.context.item_id.as_deref(), Some("t"));
+        for (name, kind) in [
+            ("edit", ToolKind::FileChange),
+            ("powershell", ToolKind::Command),
+        ] {
+            let end = json!({"type":"tool_execution_end","toolCallId":"t","toolName":name});
+            feed(&shared, 100, &end).unwrap();
+            let expected = EventKind::Tool {
+                tool: kind,
+                state: ItemState::Completed,
+            };
+            assert!(recv(&shared).portable.kind == expected, "{name}");
+        }
+    }
+}
+
+#[test]
+fn invalid_records_end_the_session() {
+    for line in [
+        "{broken",
+        "[]",
+        "42",
+        r#"{"type":7}"#,
+        r#"{"kind":"agent_start"}"#,
+    ] {
+        assert_eq!(
+            ingress(&shared(), 0, line),
+            Err(Failure::Protocol),
+            "{line}"
+        );
+    }
+    let small = Limits {
+        max_frame_bytes: 128,
+        ..Limits::default()
+    };
+    let shared = shared_with(small, NativeEvents::Retain, None);
+    let long = json!({"type":"future","text":"x".repeat(127)}).to_string();
+    assert_eq!(ingress(&shared, 0, &long), Err(Failure::Protocol));
+}
+
+fn command(shared: &Shared, command: Command) -> Result<Ticket, PiError> {
+    let text = (command == Command::Prompt).then_some("fixture prompt");
+    shared.command(command, text, deadline())
+}
+
+#[test]
+fn responses_settle_by_id_in_any_order_before_they_are_published() {
+    let shared = shared();
+    let state = command(&shared, Command::GetState).unwrap();
+    let prompt = command(&shared, Command::Prompt).unwrap();
+    let lines = written(&shared);
+    let sent: Vec<Value> = lines
+        .iter()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(sent[0], json!({"id": state.id(), "type": "get_state"}));
+    assert_eq!(
+        sent[1],
+        json!({"id": prompt.id(), "type": "prompt", "message": "fixture prompt"})
+    );
+    assert_ne!(state.id(), prompt.id());
+    feed(&shared, 0, &answer("prompt_started", prompt.id())).unwrap();
+    assert!(state.outcome().is_none());
+    let outcome = prompt.outcome().unwrap();
+    assert_eq!(outcome.disposition(), Some(PromptDisposition::Started));
+    let event = recv(&shared);
+    let response = event.response.unwrap();
+    assert_eq!(response.id, prompt.id());
+    assert_eq!(response.command, Command::Prompt);
+    assert!(response.success);
+    assert_eq!(response.disposition, Some(PromptDisposition::Started));
+    let request_id = event.portable.context.request_id;
+    assert!(request_id == Some(RequestId::String(prompt.id().into())));
+    assert!(matches!(event.portable.kind, EventKind::Other));
+    assert!(event.portable.context.session_id.is_none());
+
+    feed(&shared, 1, &answer("get_state", state.id())).unwrap();
+    let Outcome::Response(record) = &*state.outcome().unwrap() else {
+        panic!("get_state response");
+    };
+    assert_eq!(record["data"]["future"]["kept"], true);
+    let event = recv(&shared);
+    assert_eq!(
+        event.portable.context.session_id.as_deref(),
+        Some("fixture-session")
+    );
+    let snapshot = lock(&shared.state).snapshot.clone();
+    assert_eq!(snapshot.session_id.as_deref(), Some("fixture-session"));
+    let file = "/fixture/sessions/2026-01-01T00-00-00-000Z_fixture-session.jsonl";
+    assert_eq!(snapshot.session_file.as_deref(), Some(file));
+    // A duplicate or unknown ID changes nothing.
+    feed(&shared, 2, &answer("abort", state.id())).unwrap();
+    feed(&shared, 3, &answer("abort", "not-sent-here")).unwrap();
+    assert!(none_left(&shared));
+    assert!(lock(&shared.state).snapshot.failure.is_none());
+}
+
+#[test]
+fn responses_that_cannot_be_attributed_end_the_session() {
+    let shared = shared();
+    let ticket = command(&shared, Command::GetState).unwrap();
+    // Pi's parse error names no request.
+    let parse = fixture()["responses"]["parse_error"].clone();
+    assert_eq!(feed(&shared, 0, &parse), Err(Failure::Protocol));
+    // A response for a request that wasn't written yet.
+    assert_eq!(
+        feed(&shared, 0, &answer("get_state", ticket.id())),
+        Err(Failure::Protocol)
+    );
+    written(&shared);
+    let mut wrong = answer("abort", ticket.id());
+    assert_eq!(feed(&shared, 1, &wrong), Err(Failure::Protocol));
+    wrong = answer("get_state", ticket.id());
+    wrong["success"] = json!("true");
+    assert_eq!(feed(&shared, 1, &wrong), Err(Failure::Protocol));
+    wrong = answer("get_state", ticket.id());
+    wrong["id"] = json!(1);
+    assert_eq!(feed(&shared, 1, &wrong), Err(Failure::Protocol));
+    for data in [
+        json!({}),
+        json!({"sessionId": ""}),
+        json!({"sessionId": "s", "sessionFile": 1}),
+    ] {
+        let mut record = answer("get_state", ticket.id());
+        record["data"] = data;
+        assert_eq!(feed(&shared, 1, &record), Err(Failure::Protocol));
+    }
+    assert!(ticket.outcome().is_none());
+}
+
+#[test]
+fn prompt_dispositions_and_refusals_keep_the_record() {
+    for (name, expected) in [
+        ("prompt_started", Some(PromptDisposition::Started)),
+        ("prompt_handled", Some(PromptDisposition::Handled)),
+        ("prompt_queued", Some(PromptDisposition::Queued)),
+        ("prompt_future", Some(PromptDisposition::Unknown)),
+        ("prompt_refused", None),
+    ] {
+        let shared = shared();
+        let ticket = command(&shared, Command::Prompt).unwrap();
+        written(&shared);
+        feed(&shared, 0, &answer(name, ticket.id())).unwrap();
+        let outcome = ticket.outcome().unwrap();
+        assert_eq!(outcome.disposition(), expected, "{name}");
+        let response = recv(&shared).response.unwrap();
+        assert_eq!(response.disposition, expected, "{name}");
+        assert_eq!(response.success, expected.is_some(), "{name}");
+        if let Outcome::CommandError(record) = &*outcome {
+            assert_eq!(record["error"], "fixture refusal");
+        } else {
+            assert!(expected.is_some());
+        }
+        assert!(format!("{outcome:?}").contains("redacted"));
+    }
+    let mut missing = answer("prompt_started", "x");
+    missing.as_object_mut().unwrap().remove("data");
+    assert_eq!(
+        Outcome::Response(Arc::new(missing)).disposition(),
+        Some(PromptDisposition::Unknown)
+    );
+}
+
+#[test]
+fn a_provider_failure_after_acceptance_ends_the_turn_as_failed() {
+    let shared = shared();
+    let ticket = command(&shared, Command::Prompt).unwrap();
+    written(&shared);
+    feed(&shared, 0, &answer("prompt_started", ticket.id())).unwrap();
+    recv(&shared);
+    let kinds = kinds(&shared, &fixture()["failed_run"]);
+    assert!(matches!(kinds[0], EventKind::TurnStarted));
+    assert!(
+        *kinds.last().unwrap()
+            == EventKind::TurnCompleted {
+                status: CompletionStatus::Failed
+            }
+    );
+    assert!(matches!(&*ticket.outcome().unwrap(), Outcome::Response(_)));
+    assert!(lock(&shared.state).snapshot.failure.is_none());
+}
+
+fn get_state(
+    shared: &Arc<Shared>,
+    seq: u64,
+    id: &str,
+    file: Option<&str>,
+) -> (Ticket, Result<(), Failure>) {
+    let ticket = command(shared, Command::GetState).unwrap();
+    written(shared);
+    let mut record = answer("get_state", ticket.id());
+    record["data"]["sessionId"] = json!(id);
+    record["data"]["sessionFile"] = json!(file);
+    let result = feed(shared, seq, &record);
+    (ticket, result)
+}
+
+#[test]
+fn the_first_identity_binds_and_another_fails_after_settling_its_ticket() {
+    for (id, file) in [
+        ("other", Some("/a.jsonl")),
+        ("bound", Some("/b.jsonl")),
+        ("bound", None),
+    ] {
+        let shared = shared();
+        let (_, first) = get_state(&shared, 0, "bound", Some("/a.jsonl"));
+        first.unwrap();
+        recv(&shared);
+        let (again, same) = get_state(&shared, 1, "bound", Some("/a.jsonl"));
+        same.unwrap();
+        assert!(matches!(&*again.outcome().unwrap(), Outcome::Response(_)));
+        recv(&shared);
+        let (ticket, result) = get_state(&shared, 2, id, file);
+        assert_eq!(result, Err(Failure::SessionMismatch));
+        assert!(ticket.outcome().is_none());
+        shared.stop(Failure::SessionMismatch);
+        // Pi did answer: the ticket keeps its response, and the failure came first.
+        assert!(matches!(&*ticket.outcome().unwrap(), Outcome::Response(_)));
+        let snapshot = lock(&shared.state).snapshot.clone();
+        assert_eq!(snapshot.failure, Some(Failure::SessionMismatch));
+        assert_eq!(snapshot.session_id.as_deref(), Some("bound"));
+        assert!(none_left(&shared));
+    }
+    // A session without a file binds without one.
+    let shared = shared();
+    let ticket = command(&shared, Command::GetState).unwrap();
+    written(&shared);
+    feed(&shared, 0, &answer("get_state_in_memory", ticket.id())).unwrap();
+    let snapshot = lock(&shared.state).snapshot.clone();
+    assert_eq!(snapshot.session_id.as_deref(), Some("fixture-memory"));
+    assert!(snapshot.session_file.is_none());
+}
+
+#[test]
+fn a_resumed_session_takes_input_only_after_its_exact_identity() {
+    let by_id = Resume::id("wanted");
+    let by_file = Resume::file("wanted", "/sessions/wanted.jsonl");
+    let cases = [
+        (by_id.clone(), "wanted", Some("/anywhere.jsonl"), true),
+        (
+            by_id.clone(),
+            "wanted-longer",
+            Some("/anywhere.jsonl"),
+            false,
+        ),
+        (by_id, "other", None, false),
+        (
+            by_file.clone(),
+            "wanted",
+            Some("/sessions/wanted.jsonl"),
+            true,
+        ),
+        (
+            by_file.clone(),
+            "wanted",
+            Some("/sessions/./wanted.jsonl"),
+            false,
+        ),
+        (by_file.clone(), "wanted", None, false),
+        (
+            by_file,
+            "new-session",
+            Some("/sessions/wanted.jsonl"),
+            false,
+        ),
+    ];
+    for (resume, id, file, accepted) in cases {
+        let shared = shared_with(Limits::default(), NativeEvents::Retain, Some(resume));
+        for refused in [Command::Prompt, Command::Abort] {
+            let result = command(&shared, refused);
+            assert!(matches!(result, Err(PiError::InvalidState)));
+        }
+        assert!(lock(&shared.state).pending.is_empty());
+        let (_, result) = get_state(&shared, 0, id, file);
+        if accepted {
+            result.unwrap();
+            command(&shared, Command::Prompt).unwrap();
+            command(&shared, Command::Abort).unwrap();
+        } else {
+            assert_eq!(result, Err(Failure::SessionMismatch), "{id} {file:?}");
+            assert!(lock(&shared.state).snapshot.session_id.is_none());
+        }
+    }
+}
+
+#[test]
+fn launch_arguments_that_choose_a_session_are_refused_without_their_value() {
+    let limits = Limits::default();
+    let args = |list: &[&str]| list.iter().map(|a| a.to_string()).collect::<Vec<_>>();
+    let new = None;
+    let resume = Resume::id("wanted");
+    let resumed = Some(&resume);
+    for flag in SESSION_OPTIONS {
+        for arg in [flag.to_string(), format!("{flag}=s3cret")] {
+            for target in [new, resumed] {
+                let error = check_launch(&args(&["--mode", "rpc", arg.as_str()]), target, limits);
+                let Err(Error::InvalidInput(message)) = error else {
+                    panic!("{arg}");
+                };
+                assert!(!message.contains("s3cret"));
+            }
+        }
+    }
+    let allowed = args(&[
+        "--mode",
+        "rpc",
+        "--session-dir",
+        "/d",
+        "--sessionless",
+        "--no-session",
+    ]);
+    check_launch(&allowed, new, limits).unwrap();
+    assert!(check_launch(&allowed, resumed, limits).is_err());
+    let marker = args(&["--mode", "rpc", "--", "x"]);
+    check_launch(&marker, new, limits).unwrap();
+    assert!(check_launch(&marker, resumed, limits).is_err());
+    let plain = args(&["--mode", "rpc"]);
+    for id in ["abc", "a", "A1.b_c-9", "1234abcd"] {
+        check_launch(&plain, Some(&Resume::id(id)), limits).unwrap();
+    }
+    for id in [
+        "",
+        "-a",
+        "a-",
+        ".a",
+        "a/b",
+        "a b",
+        "s3cret.jsonl",
+        "é",
+        "a\\b",
+    ] {
+        let error = check_launch(&plain, Some(&Resume::id(id)), limits);
+        assert!(
+            matches!(&error, Err(Error::InvalidInput(m)) if !m.contains("s3cret")),
+            "{id}"
+        );
+    }
+    let absolute = if cfg!(windows) {
+        r"C:\abs\s.jsonl"
+    } else {
+        "/abs/s.jsonl"
+    };
+    let file = Resume::file("any id/with slash", absolute);
+    check_launch(&plain, Some(&file), limits).unwrap();
+    for bad in [
+        Resume::file("", absolute),
+        Resume::file("x", "s3cret/s.jsonl"),
+    ] {
+        assert!(check_launch(&plain, Some(&bad), limits).is_err());
+    }
+    let debug = format!("{:?}", Resume::file("id", "/home/s3cret/s.jsonl"));
+    assert!(!debug.contains("s3cret"), "{debug}");
+}
+
+#[test]
+fn limits_are_checked_before_anything_starts() {
+    validate_limits(Limits::default()).unwrap();
+    let frame = Limits::default().max_frame_bytes;
+    let invalid = [
+        Limits {
+            max_frame_bytes: 0,
+            ..Limits::default()
+        },
+        Limits {
+            max_frame_bytes: 127,
+            ..Limits::default()
+        },
+        Limits {
+            pending_requests: 0,
+            ..Limits::default()
+        },
+        Limits {
+            pending_bytes: frame - 1,
+            ..Limits::default()
+        },
+        Limits {
+            control_capacity: 1,
+            ..Limits::default()
+        },
+        Limits {
+            control_bytes: frame * 2 - 1,
+            ..Limits::default()
+        },
+        Limits {
+            dialogs: 0,
+            ..Limits::default()
+        },
+        Limits {
+            dialog_bytes: 0,
+            ..Limits::default()
+        },
+        Limits {
+            events: 0,
+            ..Limits::default()
+        },
+        Limits {
+            events: usize::MAX,
+            ..Limits::default()
+        },
+        Limits {
+            event_bytes: frame - 1,
+            ..Limits::default()
+        },
+        Limits {
+            dialog_timeout: Duration::ZERO,
+            ..Limits::default()
+        },
+        Limits {
+            control_timeout: Duration::ZERO,
+            ..Limits::default()
+        },
+        Limits {
+            dialog_timeout: Duration::MAX,
+            ..Limits::default()
+        },
+    ];
+    for limits in invalid {
+        assert!(
+            matches!(validate_limits(limits), Err(Error::InvalidInput(_))),
+            "{limits:?}"
+        );
+    }
+}
+
+#[test]
+fn budgets_bound_requests_and_frames() {
+    let limits = Limits {
+        max_frame_bytes: 256,
+        pending_requests: 1,
+        control_capacity: 2,
+        control_bytes: 512,
+        pending_bytes: 256,
+        event_bytes: 256,
+        ..Limits::default()
+    };
+    let shared = shared_with(limits, NativeEvents::Retain, None);
+    let large = "x".repeat(256);
+    assert!(matches!(
+        shared.command(Command::Prompt, Some(&large), deadline()),
+        Err(PiError::Transport(Error::InputTooLarge { .. }))
+    ));
+    let escaped = "\n".repeat(200);
+    assert!(matches!(
+        shared.command(Command::Prompt, Some(&escaped), deadline()),
+        Err(PiError::Transport(Error::InputTooLarge { .. }))
+    ));
+    assert!(matches!(
+        shared.command(Command::GetState, None, Instant::now()),
+        Err(PiError::Transport(Error::InvalidInput(_)))
+    ));
+    command(&shared, Command::Prompt).unwrap();
+    assert!(matches!(
+        command(&shared, Command::GetState),
+        Err(PiError::Transport(Error::QueueFull))
+    ));
+    // Aborts have their own lane.
+    command(&shared, Command::Abort).unwrap();
+    command(&shared, Command::Abort).unwrap();
+    assert!(matches!(
+        command(&shared, Command::Abort),
+        Err(PiError::Transport(Error::QueueFull))
+    ));
+    assert_eq!(lock(&shared.state).pending.len(), 3);
+}
+
+#[test]
+fn aborts_and_replies_are_written_before_queued_prompts() {
+    let shared = shared();
+    command(&shared, Command::Prompt).unwrap();
+    command(&shared, Command::GetState).unwrap();
+    let abort = command(&shared, Command::Abort).unwrap();
+    let (tx, rx) = crossbeam_channel::bounded(1);
+    let (_wake, wakes) = bounded(1);
+    let mut sent = Vec::new();
+    let mut lines = 0;
+    std::thread::scope(|scope| {
+        let worker = scope.spawn(|| {
+            run_loop(Arc::clone(&shared), rx, wakes, |line, _| {
+                lines += 1;
+                let value: Value = serde_json::from_str(line).unwrap();
+                sent.push(value["type"].as_str().unwrap().to_owned());
+                Ok(RpcWriteReceipt::finished_for_test(RpcWriteOutcome::Written))
+            })
+        });
+        let by = deadline();
+        while lock(&shared.state).pending.iter().any(|p| !p.dispatched) && Instant::now() < by {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let exit = RpcEvent::Exit {
+            id: shared.generation,
+            stderr_tail: String::new(),
+        };
+        tx.send(exit).unwrap();
+        worker.join().unwrap();
+    });
+    assert_eq!(lines, 3);
+    assert_eq!(sent[0], "abort");
+    assert_eq!(sent[1..], ["prompt", "get_state"]);
+    assert!(matches!(
+        &*abort.outcome().unwrap(),
+        Outcome::OutcomeUnknown {
+            failure: Failure::Eof,
+            write: Some(RpcWriteOutcome::Written)
+        }
+    ));
+}
+
+#[test]
+fn eof_mid_run_settles_written_and_queued_requests_differently() {
+    let shared = shared();
+    let prompt = command(&shared, Command::Prompt).unwrap();
+    written(&shared);
+    let state = command(&shared, Command::GetState).unwrap();
+    let (tx, rx) = crossbeam_channel::bounded(4);
+    let (_wake, wakes) = bounded(1);
+    let line = |seq: u64, record: Value| RpcEvent::Line {
+        id: shared.generation,
+        seq,
+        line: record.to_string(),
+    };
+    tx.send(line(0, answer("prompt_started", prompt.id())))
+        .unwrap();
+    tx.send(line(1, json!({"type":"agent_start"}))).unwrap();
+    tx.send(RpcEvent::Exit {
+        id: shared.generation,
+        stderr_tail: String::new(),
+    })
+    .unwrap();
+    // The ordinary lane is busy with nothing, so the state request could be written: make
+    // the transport refuse it, as a closed input does.
+    run_loop(Arc::clone(&shared), rx, wakes, |_, _| Err(Error::Closed));
+    assert!(matches!(&*prompt.outcome().unwrap(), Outcome::Response(_)));
+    assert!(matches!(
+        &*state.outcome().unwrap(),
+        Outcome::NotSent(Failure::Eof)
+    ));
+    assert!(recv(&shared).response.is_some());
+    assert!(matches!(
+        recv(&shared).portable.kind,
+        EventKind::TurnStarted
+    ));
+    assert!(
+        shared.events.recv_until(deadline()).is_none(),
+        "closed after EOF"
+    );
+    assert_eq!(lock(&shared.state).snapshot.failure, Some(Failure::Eof));
+}
+
+#[test]
+fn a_missed_deadline_is_terminal_and_reports_what_was_written() {
+    for dispatched in [false, true] {
+        let shared = shared();
+        let ticket = command(&shared, Command::GetState).unwrap();
+        if dispatched {
+            written(&shared);
+        }
+        lock(&shared.state).pending[0].deadline = Instant::now();
+        let (_tx, rx) = crossbeam_channel::bounded(1);
+        let (_wake, wakes) = bounded(1);
+        run_loop(Arc::clone(&shared), rx, wakes, |_, _| {
+            panic!("an expired request is never written")
+        });
+        let outcome = ticket.outcome().unwrap();
+        let failure = Failure::DeadlineExceeded;
+        if dispatched {
+            assert!(
+                matches!(&*outcome, Outcome::OutcomeUnknown { failure: f, .. } if *f == failure)
+            );
+        } else {
+            assert!(matches!(&*outcome, Outcome::NotSent(f) if *f == failure));
+        }
+        // A late response changes nothing.
+        let late = answer("get_state", ticket.id());
+        let _ = feed(&shared, 0, &late);
+        assert!(lock(&shared.state).snapshot.session_id.is_none());
+    }
+}
+
+#[test]
+fn a_failed_write_closes_input_but_drains_the_output() {
+    let shared = shared();
+    let ticket = command(&shared, Command::GetState).unwrap();
+    let (tx, rx) = crossbeam_channel::bounded(4);
+    let (_wake, wakes) = bounded(1);
+    let id = ticket.id().to_owned();
+    tx.send(RpcEvent::Line {
+        id: shared.generation,
+        seq: 0,
+        line: answer("get_state", &id).to_string(),
+    })
+    .unwrap();
+    tx.send(RpcEvent::Exit {
+        id: shared.generation,
+        stderr_tail: String::new(),
+    })
+    .unwrap();
+    let mut writes = 0;
+    run_loop(Arc::clone(&shared), rx, wakes, |_, _| {
+        writes += 1;
+        let failure = RpcWriteFailure::Io(std::io::ErrorKind::BrokenPipe);
+        Ok(RpcWriteReceipt::finished_for_test(
+            RpcWriteOutcome::PossiblyWritten(failure),
+        ))
+    });
+    assert_eq!(writes, 1);
+    // The response that Pi sent anyway is authoritative.
+    assert!(matches!(&*ticket.outcome().unwrap(), Outcome::Response(_)));
+    let state = lock(&shared.state);
+    assert!(state.input_closed);
+    assert_eq!(state.snapshot.failure, Some(Failure::Eof));
+}
+
+#[test]
+fn closed_input_refuses_new_requests_and_replies_but_keeps_tokens() {
+    let shared = shared();
+    feed(&shared, 0, &fixture()["dialogs"]["confirm"]).unwrap();
+    let dialog = recv(&shared).dialog.unwrap();
+    lock(&shared.state).input_closed = true;
+    assert!(matches!(
+        command(&shared, Command::GetState),
+        Err(PiError::Transport(Error::Closed))
+    ));
+    assert!(matches!(dialog.confirm(true), Err(PiError::StaleDialog)));
+    assert_eq!(lock(&shared.state).dialogs.len(), 1);
+}
+
+fn dialog(shared: &Arc<Shared>, name: &str) -> Dialog {
+    feed(shared, 0, &fixture()["dialogs"][name]).unwrap();
+    let event = recv(shared);
+    assert!(matches!(event.portable.kind, EventKind::Other));
+    assert_eq!(event.portable.native_method, "extension_ui_request");
+    let id = format!("fixture-dialog-{name}");
+    assert!(event.portable.context.request_id == Some(RequestId::String(id.clone())));
+    let dialog = event.dialog.unwrap();
+    assert_eq!(dialog.request_id(), id);
+    assert_eq!(dialog.origin(), (shared.generation, 0));
+    dialog
+}
+
+fn queued_reply(shared: &Shared) -> Value {
+    let lines = written(shared);
+    assert_eq!(lines.len(), 1);
+    serde_json::from_str(&lines[0]).unwrap()
+}
+
+#[test]
+fn each_dialog_takes_its_own_answers_once() {
+    let shared = shared();
+    let select = dialog(&shared, "select");
+    assert_eq!(select.kind(), DialogKind::Select);
+    assert_eq!(select.request()["options"], json!(["First", "Second"]));
+    for wrong in [
+        select.select("Third"),
+        select.confirm(true),
+        select.answer("First"),
+    ] {
+        assert!(matches!(wrong, Err(PiError::InvalidAnswer)));
+    }
+    let clone = select.clone();
+    let ticket = select.select("Second").unwrap();
+    assert_eq!(ticket.id(), "fixture-dialog-select");
+    assert!(matches!(clone.cancel(), Err(PiError::StaleDialog)));
+    let expected =
+        json!({"type":"extension_ui_response","id":"fixture-dialog-select","value":"Second"});
+    assert_eq!(queued_reply(&shared), expected);
+
+    let confirm = dialog(&shared, "confirm");
+    assert!(matches!(confirm.answer("yes"), Err(PiError::InvalidAnswer)));
+    confirm.confirm(false).unwrap();
+    let expected =
+        json!({"type":"extension_ui_response","id":"fixture-dialog-confirm","confirmed":false});
+    assert_eq!(queued_reply(&shared), expected);
+
+    for name in ["input", "editor"] {
+        let text = dialog(&shared, name);
+        assert!(matches!(text.select("x"), Err(PiError::InvalidAnswer)));
+        text.answer("line\nanswer").unwrap();
+        let id = format!("fixture-dialog-{name}");
+        let expected = json!({"type":"extension_ui_response","id":id,"value":"line\nanswer"});
+        assert_eq!(queued_reply(&shared), expected);
+    }
+
+    let cancelled = dialog(&shared, "select");
+    cancelled.cancel().unwrap();
+    let expected =
+        json!({"type":"extension_ui_response","id":"fixture-dialog-select","cancelled":true});
+    assert_eq!(queued_reply(&shared), expected);
+    assert!(format!("{cancelled:?}").contains("fixture-dialog-select"));
+}
+
+#[test]
+fn written_replies_settle_as_written_only() {
+    let shared = shared();
+    let reply = dialog(&shared, "confirm").confirm(true).unwrap();
+    written(&shared);
+    let mut draining = false;
+    maintenance(&shared, &mut draining).unwrap();
+    assert!(matches!(&*reply.outcome().unwrap(), Outcome::Written));
+    assert!(lock(&shared.state).pending.is_empty());
+}
+
+#[test]
+fn fire_and_forget_requests_carry_no_capability() {
+    let shared = shared();
+    for record in fixture()["fire_and_forget"].as_array().unwrap() {
+        feed(&shared, 0, record).unwrap();
+        let event = recv(&shared);
+        assert!(event.dialog.is_none());
+        assert!(matches!(event.portable.kind, EventKind::Other));
+        let id = record["id"].as_str().unwrap();
+        assert!(event.portable.context.request_id == Some(RequestId::String(id.into())));
+    }
+    assert!(lock(&shared.state).dialogs.is_empty());
+}
+
+#[test]
+fn invalid_duplicate_and_excess_dialogs_end_the_session() {
+    let select = fixture()["dialogs"]["select"].clone();
+    let edit = |change: fn(&mut Value)| {
+        let mut record = select.clone();
+        change(&mut record);
+        record
+    };
+    let invalid = [
+        edit(|r| r["id"] = json!("")),
+        edit(|r| r["id"] = json!(3)),
+        edit(|r| r["method"] = json!(null)),
+        edit(|r| r["title"] = json!(null)),
+        edit(|r| r["options"] = json!(["a", 1])),
+        edit(|r| r["options"] = json!("a")),
+        edit(|r| r["timeout"] = json!("soon")),
+    ];
+    for record in invalid {
+        assert_eq!(
+            feed(&shared(), 0, &record),
+            Err(Failure::Protocol),
+            "{record}"
+        );
+    }
+    let shared = shared();
+    feed(&shared, 0, &select).unwrap();
+    assert_eq!(feed(&shared, 1, &select), Err(Failure::Protocol));
+
+    let one = Limits {
+        dialogs: 1,
+        ..Limits::default()
+    };
+    let shared = shared_with(one, NativeEvents::Retain, None);
+    feed(&shared, 0, &select).unwrap();
+    let other = edit(|r| r["id"] = json!("another"));
+    assert_eq!(feed(&shared, 1, &other), Err(Failure::Overloaded));
+    let small = Limits {
+        dialog_bytes: 16,
+        ..Limits::default()
+    };
+    let shared = shared_with(small, NativeEvents::Retain, None);
+    assert_eq!(feed(&shared, 0, &select), Err(Failure::Overloaded));
+}
+
+#[test]
+fn dialogs_expire_on_pis_timeout_quietly_and_on_ours_with_a_cancellation() {
+    let limits = Limits {
+        dialog_timeout: Duration::from_millis(20),
+        ..Limits::default()
+    };
+    let shared = shared_with(limits, NativeEvents::Retain, None);
+    let mut quick = fixture()["dialogs"]["select"].clone();
+    quick["timeout"] = json!(1);
+    feed(&shared, 0, &quick).unwrap();
+    let pis = recv(&shared).dialog.unwrap();
+    let ours = dialog(&shared, "editor");
+    assert!(pis.deadline() < ours.deadline());
+    std::thread::sleep(Duration::from_millis(30));
+    let mut draining = false;
+    maintenance(&shared, &mut draining).unwrap();
+    for token in [&pis, &ours] {
+        assert!(matches!(token.cancel(), Err(PiError::StaleDialog)));
+    }
+    // Only the dialog that Pi still waits for is cancelled.
+    let expected =
+        json!({"type":"extension_ui_response","id":"fixture-dialog-editor","cancelled":true});
+    assert_eq!(queued_reply(&shared), expected);
+    let snapshot = lock(&shared.state).snapshot.clone();
+    assert_eq!(snapshot.expired_dialogs, 2);
+    assert!(snapshot.failure.is_none());
+    assert!(lock(&shared.state).dialogs.is_empty());
+
+    // Pi's 0 means no timeout; a negative one ends at once.
+    for (timeout, cancelled) in [(0, true), (-5, false)] {
+        let shared = shared_with(limits, NativeEvents::Retain, None);
+        let mut record = fixture()["dialogs"]["confirm"].clone();
+        record["timeout"] = json!(timeout);
+        feed(&shared, 0, &record).unwrap();
+        std::thread::sleep(Duration::from_millis(30));
+        maintenance(&shared, &mut draining).unwrap();
+        assert_eq!(written(&shared).len(), usize::from(cancelled), "{timeout}");
+    }
+}
+
+#[test]
+fn an_unanswered_dialog_that_cannot_be_cancelled_overloads_the_session() {
+    let limits = Limits {
+        dialog_timeout: Duration::from_millis(10),
+        control_capacity: 2,
+        ..Limits::default()
+    };
+    let shared = shared_with(limits, NativeEvents::Retain, None);
+    command(&shared, Command::Abort).unwrap();
+    command(&shared, Command::Abort).unwrap();
+    dialog(&shared, "input");
+    std::thread::sleep(Duration::from_millis(20));
+    let mut draining = false;
+    assert_eq!(
+        maintenance(&shared, &mut draining),
+        Err(Failure::Overloaded)
+    );
+}
+
+#[test]
+fn close_revokes_dialogs_and_settles_tickets_after_queued_events() {
+    let shared = shared();
+    let dialog = dialog(&shared, "confirm");
+    let prompt = command(&shared, Command::Prompt).unwrap();
+    written(&shared);
+    feed(&shared, 0, &json!({"type":"agent_start"})).unwrap();
+    shared.stop(Failure::Closed);
+    assert!(matches!(dialog.confirm(true), Err(PiError::StaleDialog)));
+    assert!(matches!(
+        &*prompt.outcome().unwrap(),
+        Outcome::OutcomeUnknown {
+            failure: Failure::Closed,
+            ..
+        }
+    ));
+    assert!(matches!(
+        recv(&shared).portable.kind,
+        EventKind::TurnStarted
+    ));
+    assert!(shared.events.recv_until(deadline()).is_none());
+    assert!(matches!(
+        command(&shared, Command::GetState),
+        Err(PiError::Closed(Failure::Closed))
+    ));
+    drop(shared);
+    assert!(matches!(dialog.cancel(), Err(PiError::StaleDialog)));
+}
+
+#[test]
+fn unread_or_dropped_events_fail_the_session() {
+    let one = Limits {
+        events: 1,
+        ..Limits::default()
+    };
+    let shared = shared_with(one, NativeEvents::Retain, None);
+    let start = json!({"type":"agent_start"});
+    feed(&shared, 0, &start).unwrap();
+    assert_eq!(feed(&shared, 1, &start), Err(Failure::ConsumerLagged));
+
+    let shared = self::shared();
+    drop(Events(Arc::clone(&shared.events)));
+    assert_eq!(feed(&shared, 0, &start), Err(Failure::ConsumerLagged));
+}
+
+#[test]
+fn omitted_native_records_keep_projections_responses_and_dialog_requests() {
+    let shared = shared_with(Limits::default(), NativeEvents::Omit, None);
+    let ticket = command(&shared, Command::Prompt).unwrap();
+    written(&shared);
+    feed(&shared, 0, &answer("prompt_handled", ticket.id())).unwrap();
+    let event = recv(&shared);
+    assert!(event.native.is_none());
+    assert_eq!(
+        event.response.unwrap().disposition,
+        Some(PromptDisposition::Handled)
+    );
+    let select = dialog(&shared, "select");
+    assert_eq!(select.request()["title"], "Fixture choice");
+}

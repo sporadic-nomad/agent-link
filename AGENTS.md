@@ -3,11 +3,15 @@
 `agent-link` (`agent_link` in Rust) integrates external AI agent CLIs into host
 applications through PTY sessions and structured stdio. It manages subprocess
 lifecycles, events, agent startup and message delivery. The RPC module transports
-lines; applications implement vendor protocols on top. Optional `codex`, `acp` and
-`claude` modules implement bounded owned-stdio subsets; private `protocol` helpers share
+lines; applications implement vendor protocols on top. Optional `codex`, `acp`,
+`claude` and `pi` modules implement bounded owned-stdio subsets; private `protocol` helpers share
 completion, request-admission and event-queue machinery without sharing wire semantics.
 The public `portable` module exposes versioned native-event projections (currently with
-`codex`, `acp` and `claude`); provider mappings and approval capabilities remain adapter-specific.
+`codex`, `acp`, `claude` and `pi`); provider mappings and approval capabilities remain adapter-specific.
+`pi::PiSession` speaks Pi's RPC mode: commands correlated by ID, runs that end at
+`agent_settled`, an identity bound by `get_state` and checked exactly on resume, and
+single-use extension dialog answers. The `session` facade doesn't drive it yet, and the
+Pi profile declares no `rpc_protocol`.
 The optional `session` facade (`session::Session`) gives one code path over those three
 adapters, chosen by `AgentProfile::rpc_protocol`: a handshake helper thread, one
 readiness ticket, one turn-end event per send, scope and replay facts, and single-use
@@ -77,7 +81,7 @@ does not share the daemon mutation IPC. Supervisor builds require a C compiler f
 - Rust 2024, minimum Rust version 1.85, MIT license. Check `Cargo.toml` for the current
   version and feature definitions.
 - Default features: `screen` and `agent`. Optional integrations: `rpc`, `codex`, `acp`,
-  `claude`, `session`, `probe`, `probe-models`, `serde`, `tools`, `tokio`, `turns`, `questions`, `transcript`, `observers` and `approvals`. `test-support`
+  `claude`, `pi`, `session`, `probe`, `probe-models`, `serde`, `tools`, `tokio`, `turns`, `questions`, `transcript`, `observers` and `approvals`. `test-support`
   is development-only and enables `agent-link-fake-agent`.
 - `serde` covers only fixed check results (`SignInMethod`, `ProbeResult` and
   `RuntimeReadiness`) and model lookup results (`ModelList`, `ModelInfo`, `ModelSource` and
@@ -210,6 +214,7 @@ that merely reproduce an implementation expression or unnecessarily expose priva
 | Best-effort ambient questions (transcript hook, screen agreement, OpenCode TUI question feed) | `agent::turns::ambient::question`, `agent::profiles::ambient` (question hooks, `tests/fixtures/transcripts/ambient/*/question-*.jsonl`), `agent::questions::opencode::ambient`, `tests/ambient_questions.rs`, `tests/pty_questions.rs` |
 | RPC framing, errors or privacy | `src/rpc/tests.rs`, framing/input unit tests, `tests/rpc_roundtrip.rs` |
 | Native adapter lifecycle or protocol | `src/codex/tests.rs`, `tests/codex_adapter.rs`, `src/claude/tests.rs`; synthetic pinned wire projections in `tests/fixtures/codex-app-server/` |
+| Pi RPC adapter (commands, runs, identity, dialogs, budgets) | `pi::` unit tests (`cargo test --locked --features pi --lib pi::`); `tests/pi_adapter.rs` with the fake agent's Pi peer (`--features pi,test-support`); made-up records and provenance in `tests/fixtures/pi-rpc/` |
 | Session facade (handshake, readiness, turn ends, deadlines, reply text, scope/replay, unified approvals, `rpc_protocol`) | `session::tests` and `session::reply::tests` (`--features session --lib session::`); `tests/session_facade.rs` (one body per scenario for all three protocols, and per text shape with Claude's partial messages; fake agent's `session_peer.rs`); the `session_prompt` example's turn in `tests/example_behaviors.rs`; `docs/sessions.md`; affected adapter targets |
 | Session facade's async waits (`wait_async`, `SessionEvents::recv`/`poll_recv`) or the thread-free wake-ups in `protocol` | `protocol::async_tests` and `session::tests` (`--features session,tokio --lib`); `tests/session_async.rs` (`--features session,tokio,test-support`; same peer, one body for all three protocols) |
 | Final environment step | `final_env::` unit tests (run the script in every installed shell that could be `/bin/sh`); `tests/rpc_roundtrip/final_env.rs` (in `rpc_roundtrip`); `tests/claude_adapter.rs`, `tests/codex_adapter.rs`, `tests/acp_adapter.rs` |
