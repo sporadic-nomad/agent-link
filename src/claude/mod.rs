@@ -338,7 +338,7 @@ impl Events {
 /// read when its writer took the message, whenever the dispatcher comes to route it.
 /// Claude can't have read a message of which no byte was written. A later result can
 /// still answer something else, such as a background task: only the messages that it
-/// names tell (`result_messages`), and not every result names any. A lower bound: a
+/// names tell (`result_matches_message`), and not every result names any. A lower bound: a
 /// result that Claude had sent but the reader hadn't read yet when the writer took the
 /// message, such as one that the pipe still held, isn't told apart.
 ///
@@ -368,11 +368,11 @@ impl MessageResults {
     pub(crate) fn answer(&self) -> Option<u64> {
         self.answer.load(Ordering::Acquire).checked_sub(1)
     }
-    /// Records the result `seq`, which names `names`, as the answer if it is the first
+    /// Records the result at `seq` as the answer if it is the first
     /// one after [`last`](Self::last) that names this message or none. Under the state
     /// lock, after the result has been noted for every message that it can't answer.
     /// Whether the message has its answer now.
-    fn answered_by(&self, seq: u64, names: Option<&[String]>) -> bool {
+    fn answered_by(&self, seq: u64, result: &Value) -> bool {
         let Some(uuid) = &self.uuid else {
             return true;
         };
@@ -380,12 +380,11 @@ impl MessageResults {
             return true;
         }
         let later = self.last().is_none_or(|last| seq > last);
-        // A UUID's case says nothing.
-        let named = names.is_none_or(|names| names.iter().any(|n| n.eq_ignore_ascii_case(uuid)));
-        if later && named {
+        let answers = later && result_matches_message(result, uuid);
+        if answers {
             self.answer.store(seq.saturating_add(1), Ordering::Release);
         }
-        later && named
+        answers
     }
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -478,19 +477,27 @@ impl Shared {
                 .pending
                 .drain(..)
                 .map(|p| {
-                    (
-                        p.ticket,
-                        p.committed.unwrap_or(Outcome::Failed {
-                            failure,
-                            may_have_been_written: p.dispatched
-                                && !p.receipt.as_ref().is_some_and(|r| {
-                                    matches!(
-                                        r.status(),
-                                        RpcWriteStatus::Finished(RpcWriteOutcome::NotWritten(_))
-                                    )
-                                }),
-                        }),
-                    )
+                    let outcome = p.committed.unwrap_or_else(|| {
+                        let status = p.receipt.as_ref().map(RpcWriteReceipt::status);
+                        match status {
+                            Some(RpcWriteStatus::Finished(RpcWriteOutcome::Written))
+                                if p.action == Action::Write =>
+                            {
+                                Outcome::Written
+                            }
+                            _ => Outcome::Failed {
+                                failure,
+                                may_have_been_written: p.dispatched
+                                    && !matches!(
+                                        status,
+                                        Some(RpcWriteStatus::Finished(
+                                            RpcWriteOutcome::NotWritten(_)
+                                        ))
+                                    ),
+                            },
+                        }
+                    });
+                    (p.ticket, outcome)
                 })
                 .collect::<Vec<_>>()
         };
@@ -1291,9 +1298,6 @@ fn route_line(shared: &Arc<Shared>, seq: u64, line: &str) -> Result<(), Failure>
     let mut cancelled = Vec::new();
     let mut approval = None;
     let mut projection = EventKind::Other;
-    let result_messages = (kind == "result")
-        .then(|| result_messages(&native))
-        .flatten();
     let session_id = native
         .get("session_id")
         .and_then(Value::as_str)
@@ -1360,11 +1364,10 @@ fn route_line(shared: &Arc<Shared>, seq: u64, line: &str) -> Result<(), Failure>
                 }
                 // Then the turn that this result ends, if any, in the step that routes
                 // it: an interrupt admitted after this would come after the turn's end.
-                let names = result_messages.as_deref();
                 state.awaiting_answer.retain(|message| {
                     message
                         .upgrade()
-                        .is_some_and(|message| !message.answered_by(seq, names))
+                        .is_some_and(|message| !message.answered_by(seq, &native))
                 });
                 projection = EventKind::TurnCompleted {
                     status: match native.get("subtype").and_then(Value::as_str) {
@@ -1577,45 +1580,21 @@ fn route_line(shared: &Arc<Shared>, seq: u64, line: &str) -> Result<(), Failure>
     Ok(())
 }
 
-/// How many user messages a `result` names at most: as many as Claude lists (2.1.337's
-/// schema), and as its own clients read.
-const RESULT_NAMES: usize = 64;
-
-/// The longest name read, as Claude's own clients read them. A UUID has 36 bytes.
-const RESULT_NAME_BYTES: usize = 128;
-
-/// The user messages that a `result` names: the strings in `user_message_uuids`, and
-/// `user_message_uuid` beside them. A list names only its members, also when it's empty,
-/// which Claude writes for an interrupted turn whose message it put back for a later
-/// turn. `None` without a list and without a nonempty `user_message_uuid`, as older
-/// Claude versions write every result and newer ones the result of a turn that no client
-/// message started. Read only while the result is routed, to record the answer of each
-/// message that awaits one ([`MessageResults::answer`]); its event doesn't keep them.
-///
-/// What is read is bounded, whatever the record holds: an entry that is empty, longer
-/// than [`RESULT_NAME_BYTES`] or no string can't be a message's UUID and is left out, and
-/// nothing is copied before it is known to fit. **More than [`RESULT_NAMES`] names is
-/// `None` too:** a part of the list couldn't show that a message isn't in it, so such a
-/// result is taken as one that names none.
-fn result_messages(native: &Value) -> Option<Vec<String>> {
-    fn name(value: &Value) -> Option<&str> {
-        let name = value.as_str()?;
-        (!name.is_empty() && name.len() <= RESULT_NAME_BYTES).then_some(name)
-    }
-    let list = native.get("user_message_uuids").and_then(Value::as_array);
-    let one = native.get("user_message_uuid").and_then(name);
-    if list.is_none() && one.is_none() {
-        return None;
-    }
-    let listed = || list.into_iter().flatten().filter_map(name);
-    let one = one.filter(|one| !listed().any(|name| name == *one));
-    let count = listed().take(RESULT_NAMES + 1).count() + usize::from(one.is_some());
-    if count > RESULT_NAMES {
-        return None;
-    }
-    let mut names = Vec::with_capacity(count);
-    names.extend(listed().chain(one).map(str::to_owned));
-    Some(names)
+/// A list (even an empty one) or a nonempty single name attributes the result only to
+/// those messages. Older versions can omit both, leaving only transport order.
+fn result_matches_message(result: &Value, uuid: &str) -> bool {
+    let list = result.get("user_message_uuids").and_then(Value::as_array);
+    let one = result
+        .get("user_message_uuid")
+        .and_then(Value::as_str)
+        .filter(|name| !name.is_empty());
+    (list.is_none() && one.is_none())
+        || one.is_some_and(|name| name.eq_ignore_ascii_case(uuid))
+        || list
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .any(|name| name.eq_ignore_ascii_case(uuid))
 }
 
 fn validate_json(value: &Value, max: usize) -> crate::Result<()> {

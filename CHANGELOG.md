@@ -85,6 +85,10 @@ format. Versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   `SessionSpec`'s `Debug` no longer prints launch options, and a Pi dialog answer over
   the frame limit is refused before it's copied.
 - `session` fixes, each with a changed contract:
+  - ACP orders a queued cancel ahead of the next prompt even when a previous control
+    write delayed it. ACP sends and Pi interrupts check the caller's deadline at admission.
+  - A flushed Claude approval reply settles as `Written` even if shutdown precedes the
+    dispatcher's next pass.
   - **`TurnEnd::rejected` for ACP** is set only for an error response that arrives before
     any update or request from the agent in that turn. An error after one is `Failed`
     with `rejected: false`: ACP's `session/prompt` stays open for the whole turn, so the
@@ -149,10 +153,8 @@ format. Versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
     versions name none, and Claude Code 2.1.337 names none in the result of a turn that
     no client message started, such as a background task's. That naming is read from the
     schema in the 2.1.337 program, and tested only against the fake agent. `send` returns
-    `SessionError::Transport` if the OS gives no randomness. The Claude adapter reads
-    the names only while it routes the result, at most 64 names of at most 128 bytes
-    each, as Claude's own clients read them, and never copies an entry that can't be a
-    UUID; a result that lists more names is taken as one that names none.
+    `SessionError::Transport` if the OS gives no randomness. The Claude adapter checks
+    the UUID against the parsed fields, including lists with more than 64 names.
   - **A Claude `interrupt` returns `NoActiveTurn` once the adapter has read the turn's
     result**, also while the host hasn't received the event that ends the turn. Claude's
     interrupt names no turn, so in that gap it could stop a later one, such as a

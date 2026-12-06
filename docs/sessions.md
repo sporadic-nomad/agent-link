@@ -225,6 +225,9 @@ returns one of these:
 | `SessionError::Closed(failure)` | After the session has ended |
 | `SessionError::Transport(..)` | Empty or oversized text, an expired deadline, or a full queue |
 
+ACP checks the caller's deadline when it admits the prompt. Its separate turn timeout
+bounds the wait for the response that ends the turn.
+
 Each admitted send ends in **exactly one event with `turn_end` set**, or the event stream
 closes with `session.failure()` set. Nothing is resent. **A turn ends only when your reader
 receives that event**, so `send` stays `Busy` until then.
@@ -252,10 +255,8 @@ receives that event**, so `send` stays `Busy` until then.
   ends the turn only if the message's UUID is among them. A result that names others, or
   has an empty list, is another turn's and ends nothing: for example a turn that was
   already running when Claude read the message, or one that an interrupt stopped after it
-  put the message back for a later turn. The Claude adapter reads at most 64 names of at
-  most 128 bytes for that, as Claude's own clients read them, and only while it reads the
-  result; its event doesn't keep them. A result that lists more names than that is taken
-  as one that names none.
+  put the message back for a later turn. The adapter checks the UUID directly against the parsed list,
+  including entries beyond the first 64.
 - **A Claude `result` that names no message ends the turn by its place in the stream.**
   Older Claude versions name none, and Claude Code 2.1.337 names none in the result of a
   turn that no client message started, such as a background task's. The facade takes the
@@ -369,11 +370,12 @@ never relabels it as `Interrupted`.
 The deadline bounds Codex's `turn/interrupt` response, Claude's control response and the
 ACP write (`session/cancel` is a notification), and missing it ends the connection.
 ACP accepts a cancel or permission reply flushed before its deadline even when its
-dispatcher observes the receipt later.
+dispatcher observes the receipt later. If the prompt ends while its cancel is queued,
+the next prompt enters the transport after that cancel.
 
 **Pi answers an abort only once its run has settled**, which can take as long as the run
 needs to stop. A short deadline there would end a session whose run is stopping normally,
-so for Pi the deadline is only checked (an expired one is refused, and nothing is sent).
+so Pi checks the caller’s deadline at admission.
 **The turn timeout, from the call, bounds the abort's write and response instead**; missing
 it ends the connection with `SessionFailure::DeadlineExceeded`. Another `interrupt` sends
 another abort, each answered once the run has settled.
@@ -595,6 +597,9 @@ It observes only the write of the reply, not the tool's execution:
 | `Written` | Written and flushed to the agent |
 | `NotWritten(failure)` | Proven not written, because the session ended or the agent withdrew the request |
 | `Unknown(failure)` | Not confirmed: it may have reached the agent. **Never resend it** |
+
+A flushed Claude approval reply keeps its `Written` outcome if the session closes before
+the dispatcher publishes the receipt.
 
 `approval.native()` returns the native token for a provider-specific answer. It bypasses
 the decision rules above, though not the adapter's own checks.

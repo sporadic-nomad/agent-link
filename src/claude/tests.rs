@@ -1145,79 +1145,47 @@ fn write_message(shared: &Shared) {
     p.receipt = Some(RpcWriteReceipt::finished_for_test(RpcWriteOutcome::Written));
 }
 
-/// Which user messages a result names: the list's members and the single UUID beside
-/// them. An empty list names none; a result without either field says nothing.
 #[test]
-fn a_result_names_the_messages_in_its_list_and_beside_it() {
-    let cases = [
-        (
-            json!({"user_message_uuids": ["one", "two"]}),
-            Some(vec!["one", "two"]),
-        ),
-        (
-            json!({"user_message_uuid": "two", "user_message_uuids": ["one", "two"]}),
-            Some(vec!["one", "two"]),
-        ),
-        (
-            json!({"user_message_uuid": "last", "user_message_uuids": ["one", 2]}),
-            Some(vec!["one", "last"]),
-        ),
-        (json!({"user_message_uuid": "only"}), Some(vec!["only"])),
-        (json!({"user_message_uuids": []}), Some(vec![])),
-        (json!({}), None),
+fn result_attribution_uses_both_uuid_fields() {
+    for (record, matches) in [
+        (json!({}), true),
         (
             json!({"user_message_uuid": "", "user_message_uuids": null}),
-            None,
+            true,
         ),
-        (json!({"user_message_uuids": "one"}), None),
-        // What can't be a message's UUID is left out: nothing, and more than a name.
+        (json!({"user_message_uuids": []}), false),
+        (json!({"user_message_uuid": "other"}), false),
+        (json!({"user_message_uuid": "n".repeat(129)}), false),
+        (json!({"user_message_uuids": ["", 2, "other"]}), false),
         (
-            json!({"user_message_uuid": "n".repeat(RESULT_NAME_BYTES + 1),
-                "user_message_uuids": ["", "n".repeat(RESULT_NAME_BYTES + 1), "one"]}),
-            Some(vec!["one"]),
+            json!({"user_message_uuid": "ABC", "user_message_uuids": ["other"]}),
+            true,
         ),
-        (json!({"user_message_uuids": [""]}), Some(vec![])),
-    ];
-    for (fields, names) in cases {
-        let record: Value = serde_json::from_str(&result_naming(fields)).unwrap();
-        let names = names.map(|names| names.into_iter().map(str::to_owned).collect::<Vec<_>>());
-        assert_eq!(result_messages(&record), names, "{record}");
+        (
+            json!({"user_message_uuid": "other", "user_message_uuids": ["ABC"]}),
+            true,
+        ),
+    ] {
+        assert_eq!(result_matches_message(&record, "abc"), matches, "{record}");
     }
 }
 
-/// A result that lists as many different names as `count`, one byte each where they fit.
-fn result_listing(count: usize) -> Value {
-    let names: Vec<String> = (0..count).map(|i| format!("{i:x}")).collect();
-    json!({"type": "result", "subtype": "success", "user_message_uuids": names})
-}
-
-/// What routing a result reads of its names is bounded, whatever the record lists:
-/// entries that can't be a UUID are never copied, and a list with more names than Claude
-/// writes is taken as naming none, because a part of it couldn't show that a message
-/// isn't in it.
 #[test]
-fn a_results_names_are_bounded_whatever_it_lists() {
-    assert_eq!(
-        result_messages(&result_listing(RESULT_NAMES))
-            .unwrap()
-            .len(),
-        RESULT_NAMES
-    );
-    assert_eq!(result_messages(&result_listing(RESULT_NAMES + 1)), None);
-    // The single UUID counts too, unless the list has it.
-    let mut record = result_listing(RESULT_NAMES);
-    record["user_message_uuid"] = json!("0");
-    assert_eq!(result_messages(&record).unwrap().len(), RESULT_NAMES);
-    record["user_message_uuid"] = json!("another");
-    assert_eq!(result_messages(&record), None);
-    // A hundred thousand empty names, and as many that are too long, hold nothing.
-    let empty = vec![String::new(); 100_000];
-    let record = json!({"type": "result", "subtype": "success", "user_message_uuids": empty});
-    let names = result_messages(&record).unwrap();
-    assert_eq!((names.len(), names.capacity()), (0, 0));
-    let long = vec!["n".repeat(RESULT_NAME_BYTES + 1); 1000];
-    let record = json!({"type": "result", "subtype": "success", "user_message_uuids": long});
-    assert_eq!(result_messages(&record), Some(Vec::new()));
+fn shutdown_honors_a_flushed_approval_before_dispatcher_maintenance() {
+    let shared = shared(Limits::default(), None);
+    let request = json!({"type":"control_request", "request_id":"r",
+        "request":{"subtype":"can_use_tool","input":{}}});
+    route(&shared, 0, &request.to_string()).unwrap();
+    let approval = shared
+        .events
+        .recv_until(deadline())
+        .unwrap()
+        .approval
+        .unwrap();
+    let reply = approval.respond(None, None).unwrap();
+    write_message(&shared);
+    shared.stop(Failure::Closed);
+    assert!(matches!(reply.outcome().as_deref(), Some(Outcome::Written)));
 }
 
 /// The dispatcher records the result that ends a message's turn as it routes it, before

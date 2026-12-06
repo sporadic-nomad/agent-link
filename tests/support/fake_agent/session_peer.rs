@@ -607,17 +607,19 @@ impl Claude {
                 let lengths: Vec<usize> = parts.iter().map(|part| part.len()).collect();
                 assert_eq!(lengths, [8, 4, 4, 4, 12], "a UUID");
                 assert!(parts[2].starts_with('4'), "version 4");
+                let mut others: Vec<_> = (0..65).map(|i| format!("other-{i}")).collect();
                 claude_result(
                     "success",
-                    json!({"user_message_uuid": "other", "user_message_uuids": ["other"]}),
+                    json!({"user_message_uuid": "other", "user_message_uuids": others}),
                 );
                 claude_result("success", json!({"user_message_uuid": "other"}));
                 claude_result("error_during_execution", json!({"user_message_uuids": []}));
                 self.text("own");
+                others.push(uuid.to_uppercase());
                 return claude_result(
                     "success",
                     json!({"user_message_uuid": "later",
-                        "user_message_uuids": [uuid.to_uppercase(), "later"]}),
+                        "user_message_uuids": others}),
                 );
             }
             "unnamed" => {

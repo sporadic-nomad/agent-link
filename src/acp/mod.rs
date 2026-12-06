@@ -60,6 +60,7 @@ enum Action {
     SetMode(String),
     SetConfigOption,
     Prompt,
+    Cancel,
     Control,
 }
 type Pending = crate::protocol::Pending<Action, RequestOutcome, RequestOutcome>;
@@ -203,7 +204,7 @@ impl AcpClient {
     ) -> Result<RequestTicket, AcpError> {
         self.check_text(name)?;
         self.check_text(version)?;
-        self.request(Action::Initialize, "initialize", json!({"protocolVersion":1,"clientCapabilities":{},"clientInfo":{"name":name,"version":version}}), deadline)
+        self.request(Action::Initialize, "initialize", json!({"protocolVersion":1,"clientCapabilities":{},"clientInfo":{"name":name,"version":version}}), deadline, deadline)
     }
     /// Creates one native session. `cwd` is an absolute provider working directory;
     /// MCP connections prepared by the optional tools facade are supplied for this
@@ -215,6 +216,7 @@ impl AcpClient {
             Action::New,
             "session/new",
             json!({"cwd":cwd,"mcpServers":self.mcp_servers()}),
+            deadline,
             deadline,
         )
     }
@@ -262,6 +264,7 @@ impl AcpClient {
             method,
             json!({"sessionId":id,"cwd":cwd,"mcpServers":self.mcp_servers()}),
             deadline,
+            deadline,
         )
     }
     /// Sets the session's mode with `session/set_mode`. `mode_id` must be one of
@@ -288,6 +291,7 @@ impl AcpClient {
             Action::SetMode(mode_id.into()),
             "session/set_mode",
             json!({"modeId":mode_id}),
+            deadline,
             deadline,
         )
     }
@@ -316,39 +320,44 @@ impl AcpClient {
             "session/set_config_option",
             json!({"configId":config_id,"value":value}),
             deadline,
+            deadline,
         )
     }
     /// Sends text content only. Rich content is deliberately outside this subset;
     /// one prompt may be active. Ticket drop does not cancel or resend the prompt.
     pub fn prompt(&self, text: &str, deadline: Instant) -> Result<RequestTicket, AcpError> {
+        self.prompt_before(text, deadline, deadline)
+    }
+    pub(crate) fn prompt_before(
+        &self,
+        text: &str,
+        admit_by: Instant,
+        deadline: Instant,
+    ) -> Result<RequestTicket, AcpError> {
         self.check_text(text)?;
         self.request(
             Action::Prompt,
             "session/prompt",
             json!({"prompt":[{"type":"text","text":text}]}),
+            admit_by,
             deadline,
         )
     }
     /// Queues `session/cancel` and explicit cancelled outcomes for every outstanding
     /// permission. The returned ticket proves write completion only; the prompt
-    /// remains active until its original response or connection termination.
+    /// remains active until its original response or connection termination. Any later
+    /// prompt enters the transport after this cancellation.
     pub fn cancel(&self, deadline: Instant) -> Result<RequestTicket, AcpError> {
-        self.shared.cancel(deadline)
+        self.shared.cancel(None, deadline)
     }
-    /// Whether the request `id` is on the wire: its write finished, or it's already
-    /// answered. For the session facade, so a cancel never overtakes its prompt.
+    /// Admit a facade interrupt only for its own outstanding, flushed prompt.
     #[cfg(feature = "session")]
-    pub(crate) fn request_written(&self, id: &str) -> bool {
-        let state = lock(&self.shared.state);
-        let mut pending = state.pending.iter();
-        pending
-            .find(|p| p.id.as_deref() == Some(id))
-            .is_none_or(|p| {
-                matches!(
-                    p.receipt.as_ref().map(crate::rpc::RpcWriteReceipt::status),
-                    Some(RpcWriteStatus::Finished(RpcWriteOutcome::Written))
-                )
-            })
+    pub(crate) fn cancel_prompt(
+        &self,
+        prompt: &str,
+        deadline: Instant,
+    ) -> Result<RequestTicket, AcpError> {
+        self.shared.cancel(Some(prompt), deadline)
     }
     /// Whether the agent sent anything of its own (a notification or a request) from the
     /// moment the prompt request `id` was handed to the writer until its response. `true`
@@ -389,11 +398,12 @@ impl AcpClient {
         action: Action,
         method: &str,
         mut params: Value,
+        admit_by: Instant,
         deadline: Instant,
     ) -> Result<RequestTicket, AcpError> {
         validate_json(&params, self.shared.limits.max_frame_bytes)?;
         let mut state = lock(&self.shared.state);
-        self.shared.check_open(&state, deadline)?;
+        self.shared.check_open(&state, admit_by.min(deadline))?;
         match &action {
             Action::Initialize if state.snapshot.initialized.is_some() || state.mutation => {
                 return Err(AcpError::InvalidState);
@@ -490,7 +500,7 @@ impl AcpClient {
                 state.snapshot.prompting = true;
                 state.prompt_activity = Some((id, false));
             }
-            Action::Control => {}
+            Action::Cancel | Action::Control => {}
         }
         drop(state);
         self.shared.wake();
@@ -605,11 +615,24 @@ impl Shared {
         self.wake();
         Ok(ticket)
     }
-    fn cancel(&self, deadline: Instant) -> Result<RequestTicket, AcpError> {
+    fn cancel(&self, prompt: Option<&str>, deadline: Instant) -> Result<RequestTicket, AcpError> {
         let mut state = lock(&self.state);
         self.check_open(&state, deadline)?;
         if !state.snapshot.prompting {
             return Err(AcpError::InvalidState);
+        }
+        if let Some(prompt) = prompt {
+            let written = state.pending.iter().any(|p| {
+                p.id.as_deref() == Some(prompt)
+                    && !p.responded
+                    && matches!(
+                        p.receipt.as_ref().map(crate::rpc::RpcWriteReceipt::status),
+                        Some(RpcWriteStatus::Finished(RpcWriteOutcome::Written))
+                    )
+            });
+            if !written {
+                return Err(AcpError::InvalidState);
+            }
         }
         let id = state
             .snapshot
@@ -617,37 +640,39 @@ impl Shared {
             .as_ref()
             .ok_or(AcpError::InvalidState)?;
         // Preflight the entire cancellation batch so refusal has no wire side effects.
-        let mut frames =
-            vec![json!({"jsonrpc":"2.0","method":"session/cancel","params":{"sessionId":id}})];
-        frames.extend(state.permissions.values().map(
-            |p| json!({"jsonrpc":"2.0","id":p.id,"result":{"outcome":{"outcome":"cancelled"}}}),
-        ));
-        let lines: Vec<_> = frames
-            .iter()
-            .map(|v| encode(v, self.limits.max_frame_bytes))
-            .collect::<crate::Result<_>>()?;
+        let cancel = json!({"jsonrpc":"2.0","method":"session/cancel","params":{"sessionId":id}});
+        let replies: Vec<_> = state
+            .permissions
+            .values()
+            .map(
+                |p| json!({"jsonrpc":"2.0","id":p.id,"result":{"outcome":{"outcome":"cancelled"}}}),
+            )
+            .collect();
+        let batch_bytes =
+            std::iter::once(&cancel)
+                .chain(&replies)
+                .try_fold(0usize, |bytes, frame| {
+                    encode(frame, self.limits.max_frame_bytes)
+                        .map(|line| bytes.saturating_add(line.len() + 1))
+                })?;
         let (count, bytes) = state
             .pending
             .iter()
             .filter(|p| p.control)
             .fold((0, 0), |(n, b), p| (n + 1, b + p.bytes));
-        if lines.len() > self.limits.control_capacity.saturating_sub(count)
-            || lines.iter().map(|s| s.len() + 1).sum::<usize>()
-                > self.limits.control_bytes.saturating_sub(bytes)
+        if 1 + replies.len() > self.limits.control_capacity.saturating_sub(count)
+            || batch_bytes > self.limits.control_bytes.saturating_sub(bytes)
         {
             return Err(Error::QueueFull.into());
         }
-        let mut ticket = None;
-        for frame in frames {
-            let current = self.enqueue(&mut state, None, Action::Control, frame, true, deadline)?;
-            if ticket.is_none() {
-                ticket = Some(current);
-            }
+        let ticket = self.enqueue(&mut state, None, Action::Cancel, cancel, true, deadline)?;
+        for frame in replies {
+            self.enqueue(&mut state, None, Action::Control, frame, true, deadline)?;
         }
         state.permissions.clear();
         drop(state);
         self.wake();
-        ticket.ok_or(AcpError::InvalidState)
+        Ok(ticket)
     }
     fn stop(&self, failure: Failure) {
         let pending = {
@@ -823,25 +848,10 @@ fn run_loop(
             for control in [true, false] {
                 let outgoing = {
                     let mut state = lock(&shared.state);
-                    if state.pending.iter().any(|p| {
-                        p.control == control
-                            && p.dispatched
-                            && !matches!(
-                                p.receipt.as_ref().map(|r| r.status()),
-                                Some(RpcWriteStatus::Finished(_))
-                            )
-                    }) {
-                        None
-                    } else {
-                        state
-                            .pending
-                            .iter_mut()
-                            .find(|p| p.control == control && !p.dispatched)
-                            .map(|p| {
-                                p.dispatched = true;
-                                (p.request.clone(), p.line.take().unwrap(), p.deadline)
-                            })
-                    }
+                    next_write(&mut state.pending, control).map(|p| {
+                        p.dispatched = true;
+                        (p.request.clone(), p.line.take().unwrap(), p.deadline)
+                    })
                 };
                 if let Some((completion, line, deadline)) = outgoing {
                     match send(&line, deadline) {
@@ -915,6 +925,32 @@ fn run_loop(
         }
     }
 }
+fn next_write(pending: &mut VecDeque<Pending>, control: bool) -> Option<&mut Pending> {
+    if pending.iter().any(|p| {
+        p.control == control
+            && p.dispatched
+            && !matches!(
+                p.receipt.as_ref().map(crate::rpc::RpcWriteReceipt::status),
+                Some(RpcWriteStatus::Finished(_))
+            )
+    }) {
+        return None;
+    }
+    let index = pending
+        .iter()
+        .position(|p| p.control == control && !p.dispatched)?;
+    // A session/cancel names no prompt. A later prompt may enter the transport FIFO
+    // only after every earlier cancel has entered it, even when the control lane stalls.
+    if matches!(pending[index].action, Action::Prompt)
+        && pending
+            .range(..index)
+            .any(|p| matches!(p.action, Action::Cancel) && !p.dispatched)
+    {
+        return None;
+    }
+    pending.get_mut(index)
+}
+
 fn maintenance(shared: &Shared, draining: &mut bool) -> Result<(), Failure> {
     let mut finish = Vec::new();
     {
@@ -1122,7 +1158,7 @@ fn ingress(shared: &Arc<Shared>, seq: u64, line: &str) -> Result<(), Failure> {
             Action::SetMode(_) => "session/set_mode",
             Action::SetConfigOption => "session/set_config_option",
             Action::Prompt => "session/prompt",
-            Action::Control => "control",
+            Action::Cancel | Action::Control => "control",
         };
         if let Some(result) = result {
             if !result.is_object() {
@@ -1177,7 +1213,7 @@ fn ingress(shared: &Arc<Shared>, seq: u64, line: &str) -> Result<(), Failure> {
                     };
                     state.snapshot.prompting = false;
                 }
-                Action::Control => {}
+                Action::Cancel | Action::Control => {}
             }
         } else {
             match &action {
@@ -1191,7 +1227,7 @@ fn ingress(shared: &Arc<Shared>, seq: u64, line: &str) -> Result<(), Failure> {
                     state.snapshot.config_options = None;
                 }
                 Action::Prompt => state.snapshot.prompting = false,
-                Action::Control => {}
+                Action::Cancel | Action::Control => {}
             }
         }
         let outcome = if let Some(result) = result {

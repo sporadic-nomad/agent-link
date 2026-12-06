@@ -219,6 +219,8 @@ while let Some(event) = events.recv_until(end) {
 }
 ```
 
+An ACP interrupt is written ahead of the next prompt. Claude matches named results against the outstanding message’s UUID across the whole list.
+
 The session facade is validated offline against the fake-agent peer on macOS rather than live CLIs; see [Unified Sessions](docs/sessions.md) for resume, deadlines, `tokio` async waits, and protocol-specific limits.
 
 ### Raw JSON-lines stdio child

@@ -1206,7 +1206,13 @@ fn an_abort_for_a_run_is_never_written_after_that_run() {
     let start = json!({"type": "agent_start"});
     let settled = json!({"type": "agent_settled", "aborted": false});
     let abort_run = |shared: &Shared, prompt: &Ticket| {
-        shared.request(Command::Abort, None, Some(prompt.id()), deadline())
+        shared.request(
+            Command::Abort,
+            None,
+            Some(prompt.id()),
+            deadline(),
+            deadline(),
+        )
     };
     // A prompt whose run is active, after the stages at which it isn't yet.
     let running = || {
@@ -1229,6 +1235,17 @@ fn an_abort_for_a_run_is_never_written_after_that_run() {
 
     // The run is still active when the abort's turn comes: written, and answered.
     let (shared, prompt) = running();
+    assert!(matches!(
+        shared.request(
+            Command::Abort,
+            None,
+            Some(prompt.id()),
+            Instant::now(),
+            deadline()
+        ),
+        Err(PiError::Transport(Error::InvalidInput(_)))
+    ));
+    assert!(dispatch_once(&shared).is_empty());
     let abort = abort_run(&shared, &prompt).unwrap();
     assert_eq!(dispatch_once(&shared), ["abort"]);
     assert!(abort.outcome().is_none());
@@ -1308,7 +1325,13 @@ fn an_abort_queued_in_the_transport_is_withdrawn_when_its_run_ends() {
         dispatch(&shared, &mut false, &mut send);
         assert!(queue.claim().is_some_and(|line| line.contains("get_state")));
         let abort = shared
-            .request(Command::Abort, None, Some(prompt.id()), deadline())
+            .request(
+                Command::Abort,
+                None,
+                Some(prompt.id()),
+                deadline(),
+                deadline(),
+            )
             .unwrap();
         dispatch(&shared, &mut false, &mut send);
         assert_eq!(queue.queued(), 1, "the abort is in the transport's queue");

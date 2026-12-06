@@ -468,8 +468,17 @@ impl PiSession {
     /// As [`abort`](Self::abort), and [`PiError::InvalidState`] if that prompt's run isn't
     /// active: not yet (its `agent_start` hasn't arrived), not any more, or never.
     pub fn abort_run(&self, prompt: &str, deadline: Instant) -> Result<Ticket, PiError> {
+        self.abort_run_before(prompt, deadline, deadline)
+    }
+
+    pub(crate) fn abort_run_before(
+        &self,
+        prompt: &str,
+        admit_by: Instant,
+        deadline: Instant,
+    ) -> Result<Ticket, PiError> {
         self.shared
-            .request(Command::Abort, None, Some(prompt), deadline)
+            .request(Command::Abort, None, Some(prompt), admit_by, deadline)
     }
 }
 
@@ -507,7 +516,7 @@ impl Shared {
         message: Option<&str>,
         deadline: Instant,
     ) -> Result<Ticket, PiError> {
-        self.request(command, message, None, deadline)
+        self.request(command, message, None, deadline, deadline)
     }
 
     /// Admits a command. With `run`, only while the run that this prompt request started
@@ -517,6 +526,7 @@ impl Shared {
         command: Command,
         message: Option<&str>,
         run: Option<&str>,
+        admit_by: Instant,
         deadline: Instant,
     ) -> Result<Ticket, PiError> {
         let limit = self.limits.max_frame_bytes;
@@ -535,7 +545,7 @@ impl Shared {
         // Encoded before the lock: a large prompt never holds up the dispatcher.
         let line = encode(&value, limit)?;
         let mut state = lock(&self.state);
-        self.check_open(&state, deadline)?;
+        self.check_open(&state, admit_by.min(deadline))?;
         if command != Command::GetState
             && self.resume.is_some()
             && state.snapshot.session_id.is_none()

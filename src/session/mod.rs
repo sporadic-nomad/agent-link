@@ -652,7 +652,8 @@ impl Session {
     ///   ([`with_resume`](SessionSpec::with_resume)). The message carries a random UUID of
     ///   the facade's, by which Claude's `result` names it.
     /// - ACP: nothing, because its `session/prompt` response ends the turn. The spec's
-    ///   [turn timeout](SessionSpec::with_turn_timeout) bounds that request instead.
+    ///   [turn timeout](SessionSpec::with_turn_timeout) bounds that request after admission.
+    ///   The caller's deadline must still be in the future at admission.
     ///
     /// So a short deadline suits every protocol, **except a Pi session whose dialogs a
     /// person answers**: an extension's input handler or command can open a
@@ -677,10 +678,10 @@ impl Session {
         if text.is_empty() {
             return Err(invalid("session message must not be empty"));
         }
+        let mut state = lock(&self.core.state);
         if deadline <= Instant::now() {
             return Err(invalid("session deadline already expired"));
         }
-        let mut state = lock(&self.core.state);
         self.check_open(&state)?;
         if state.turn.is_some() {
             return Err(SessionError::Busy);
@@ -693,7 +694,10 @@ impl Session {
                     .checked_add(self.core.turn_timeout)
                     .ok_or_else(|| invalid("session turn timeout is too long"))?;
                 Turn::Acp {
-                    request: client.prompt(text, turn_deadline)?.id().to_owned(),
+                    request: client
+                        .prompt_before(text, deadline, turn_deadline)?
+                        .id()
+                        .to_owned(),
                 }
             }
             Adapter::Claude(session) => {
@@ -730,7 +734,7 @@ impl Session {
     /// Codex's `turn/interrupt` response and Claude's control response. ACP's
     /// `session/cancel` is a notification, so it bounds the write. **Pi answers an abort
     /// only once the run has settled**, so a short `deadline` there would end a session
-    /// whose run is stopping normally: `deadline` is only checked, and the spec's
+    /// whose run is stopping normally: `deadline` is checked at admission, and the spec's
     /// [turn timeout](SessionSpec::with_turn_timeout), from this call, bounds the abort's
     /// write and response instead. Missing that ends the connection with
     /// [`SessionFailure::DeadlineExceeded`].
@@ -750,6 +754,7 @@ impl Session {
     /// ([`PiSession::abort_run`](crate::pi::PiSession::abort_run)). An ACP
     /// or Claude turn needs its prompt to be written first, because those adapters write a
     /// cancel or control request ahead of queued messages: retry until it's admitted.
+    /// ACP writes the admitted cancel ahead of every subsequent prompt.
     /// **Claude's interrupt names no turn either**, so a Claude turn has none to interrupt
     /// once its adapter has read the turn's result, even before you receive the event that
     /// ends it: an interrupt then would stop a later turn, such as a background task's.
@@ -757,10 +762,10 @@ impl Session {
     /// [`SessionError::Busy`] while a Codex interrupt is pending. Otherwise as for
     /// [`send`](Self::send).
     pub fn interrupt(&self, deadline: Instant) -> Result<(), SessionError> {
+        let mut state = lock(&self.core.state);
         if deadline <= Instant::now() {
             return Err(invalid("session deadline already expired"));
         }
-        let mut state = lock(&self.core.state);
         self.check_open(&state)?;
         match &*self.adapter {
             Adapter::Codex(app) => {
@@ -785,17 +790,15 @@ impl Session {
                 app.turn_interrupt(&expected, deadline)?;
             }
             Adapter::Acp(client) => {
-                // A cancel is written ahead of queued requests: before the prompt is on
-                // the wire it would arrive first, and the turn would run on.
-                if let Some(Turn::Acp { request, .. }) = &state.turn {
-                    if !client.request_written(request) {
-                        return Err(SessionError::NoActiveTurn);
-                    }
-                }
-                client.cancel(deadline).map_err(|e| match e {
-                    acp::AcpError::InvalidState => SessionError::NoActiveTurn,
-                    e => e.into(),
-                })?;
+                let Some(Turn::Acp { request }) = &state.turn else {
+                    return Err(SessionError::NoActiveTurn);
+                };
+                client
+                    .cancel_prompt(request, deadline)
+                    .map_err(|e| match e {
+                        acp::AcpError::InvalidState => SessionError::NoActiveTurn,
+                        e => e.into(),
+                    })?;
             }
             Adapter::Claude(session) => {
                 // Control requests are written ahead of messages: before the message is
@@ -836,10 +839,12 @@ impl Session {
                 // would be answered at once and the run would start anyway. The adapter
                 // checks the run with the admission, and withdraws the abort if the run
                 // ends before it is written.
-                session.abort_run(request, settled).map_err(|e| match e {
-                    pi::PiError::InvalidState => SessionError::NoActiveTurn,
-                    e => e.into(),
-                })?;
+                session
+                    .abort_run_before(request, deadline, settled)
+                    .map_err(|e| match e {
+                        pi::PiError::InvalidState => SessionError::NoActiveTurn,
+                        e => e.into(),
+                    })?;
             }
         }
         // Only for a turn that `send` started; a resumed Codex thread's isn't one.
@@ -1173,8 +1178,7 @@ impl SessionEvents {
             // running when Claude read the message, such as a background task's, or of one
             // that an interrupt stopped before the message's own. A result without names is
             // an older Claude's, or a turn's that no client message started: only its place
-            // in the stream is known. So it is for one that lists more names than the
-            // adapter reads.
+            // in the stream is known.
             if results.answer() == Some(event.portable.context.seq) {
                 let status = *status;
                 turn_end = Some(state.end_turn(status, false));

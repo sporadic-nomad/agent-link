@@ -35,20 +35,21 @@ fn input(app: &AcpClient, value: Value) {
         app.shared.stop(f);
     }
 }
+fn mark_written(app: &AcpClient, ticket: &RequestTicket) {
+    let mut state = lock(&app.shared.state);
+    let p = state
+        .pending
+        .iter_mut()
+        .find(|p| p.id.as_deref() == Some(ticket.id()))
+        .unwrap();
+    p.dispatched = true;
+    p.receipt = Some(crate::rpc::RpcWriteReceipt::finished_for_test(
+        RpcWriteOutcome::Written,
+    ));
+    p.line = None;
+}
 fn response(app: &AcpClient, ticket: &RequestTicket, value: Value) {
-    {
-        let mut s = lock(&app.shared.state);
-        let p = s
-            .pending
-            .iter_mut()
-            .find(|p| p.id.as_deref() == Some(ticket.id()))
-            .unwrap();
-        p.dispatched = true;
-        p.receipt = Some(crate::rpc::RpcWriteReceipt::finished_for_test(
-            RpcWriteOutcome::Written,
-        ));
-        p.line = None;
-    }
+    mark_written(app, ticket);
     input(
         app,
         json!({"jsonrpc":"2.0","id":ticket.id(),"result":value}),
@@ -722,6 +723,65 @@ fn control_flush_is_transport_evidence_and_closed_admission_drains_native_respon
         &*reply.outcome().unwrap(),
         RequestOutcome::NotSent(Failure::Eof)
     ));
+}
+
+#[test]
+fn the_next_prompt_waits_for_an_earlier_prompts_cancel_to_enter_the_transport() {
+    let (app, events) = ready(AcpLimits::default());
+    let first = app.prompt("first", deadline()).unwrap();
+    mark_written(&app, &first);
+    let reply = permission(&app, &events, json!(17)).select("no").unwrap();
+    let cancel = app.shared.cancel(Some(first.id()), deadline()).unwrap();
+    let (tx, rx) = bounded(1);
+    let (_wake, wakes) = bounded(1);
+    let mut wire = Vec::new();
+    run_loop(Arc::clone(&app.shared), rx, wakes, |line, _| {
+        let frame: Value = serde_json::from_str(line).unwrap();
+        let method = frame["method"].as_str().unwrap_or("permission reply");
+        wire.push(method.to_owned());
+        if method == "permission reply" {
+            // The first control write still occupies this dispatch pass. The peer
+            // finishes the first prompt and the host admits another before it returns.
+            response(&app, &first, json!({"stopReason":"end_turn"}));
+            app.prompt("second", deadline()).unwrap();
+            assert!(matches!(
+                app.shared.cancel(Some(first.id()), deadline()),
+                Err(AcpError::InvalidState)
+            ));
+        }
+        if wire.len() == 3 {
+            tx.send(RpcEvent::Exit {
+                id: app.generation(),
+                stderr_tail: String::new(),
+            })
+            .unwrap();
+        }
+        Ok(crate::rpc::RpcWriteReceipt::finished_for_test(
+            RpcWriteOutcome::Written,
+        ))
+    });
+    assert_eq!(
+        wire,
+        ["permission reply", "session/cancel", "session/prompt"]
+    );
+    for ticket in [reply, cancel] {
+        assert!(matches!(
+            ticket.outcome().as_deref(),
+            Some(RequestOutcome::Written)
+        ));
+    }
+}
+
+#[test]
+fn an_expired_admission_deadline_queues_no_prompt_even_with_time_to_finish() {
+    let (app, _) = ready(AcpLimits::default());
+    assert!(matches!(
+        app.prompt_before("late", Instant::now(), deadline()),
+        Err(AcpError::Transport(Error::InvalidInput(_)))
+    ));
+    assert!(!app.snapshot().prompting);
+    assert!(lock(&app.shared.state).pending.is_empty());
+    app.prompt("on time", deadline()).unwrap();
 }
 
 #[test]
