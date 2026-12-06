@@ -52,7 +52,7 @@ pub(crate) fn run(
     prompt: &str,
     output: &mut impl Write,
 ) -> Result<Option<String>, Box<dyn Error>> {
-    let (session, events) = Session::spawn(spec)?;
+    let (session, mut events) = Session::spawn(spec)?;
     let info = match session.ready().wait_until(Instant::now() + READY_WAIT) {
         Some(outcome) => outcome?, // why the handshake failed, if it did
         None => return Err("the handshake did not finish in time".into()),

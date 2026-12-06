@@ -330,6 +330,21 @@ impl AcpClient {
     pub fn cancel(&self, deadline: Instant) -> Result<RequestTicket, AcpError> {
         self.shared.cancel(deadline)
     }
+    /// Whether the request `id` is on the wire: its write finished, or it's already
+    /// answered. For the session facade, so a cancel never overtakes its prompt.
+    #[cfg(feature = "session")]
+    pub(crate) fn request_written(&self, id: &str) -> bool {
+        let state = lock(&self.shared.state);
+        let mut pending = state.pending.iter();
+        pending
+            .find(|p| p.id.as_deref() == Some(id))
+            .is_none_or(|p| {
+                matches!(
+                    p.receipt.as_ref().map(crate::rpc::RpcWriteReceipt::status),
+                    Some(RpcWriteStatus::Finished(RpcWriteOutcome::Written))
+                )
+            })
+    }
     fn check_text(&self, text: &str) -> Result<(), AcpError> {
         if text.len() > self.shared.limits.max_frame_bytes {
             return Err(Error::InputTooLarge {

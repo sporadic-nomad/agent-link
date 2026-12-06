@@ -480,6 +480,17 @@ impl Shared {
 
     /// Queues a dialog reply and uses up the dialog, or refuses it and keeps the dialog.
     fn reply(&self, dialog: &str, nonce: u64, answer: Answer<'_>) -> Result<Ticket, PiError> {
+        // Checked on the borrowed text: building the frame first would copy an answer of
+        // any size before the frame limit could refuse it.
+        if let Answer::Select(text) | Answer::Text(text) = answer {
+            if text.len() >= self.limits.max_frame_bytes {
+                return Err(Error::InputTooLarge {
+                    size: text.len(),
+                    limit: self.limits.max_frame_bytes,
+                }
+                .into());
+            }
+        }
         let mut frame = json!({"type": "extension_ui_response", "id": dialog});
         match answer {
             Answer::Select(text) | Answer::Text(text) => frame["value"] = json!(text),

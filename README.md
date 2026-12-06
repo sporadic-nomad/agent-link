@@ -299,7 +299,7 @@ turn by nothing, so `interrupt` or `close` ends a stuck one. Pi answers an abort
 its run has settled, so the turn timeout bounds that answer, not `interrupt`'s deadline:
 
 ```rust
-let (session, events) = Session::spawn(spec)?;
+let (session, mut events) = Session::spawn(spec)?;
 let info = match session.ready().wait_until(Instant::now() + READY_WAIT) {
     Some(outcome) => outcome?, // why the handshake failed, if it did
     None => return Err("the handshake did not finish in time".into()),

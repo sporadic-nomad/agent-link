@@ -69,7 +69,8 @@ impl fmt::Debug for SessionSpec {
                 s.field("spawn", spawn).field("protocol", protocol)
             }
         };
-        s.field("launch_options", &self.options)
+        // Launch options can hold credentials in custom permission arguments.
+        s.field("has_launch_options", &self.options.is_some())
             .field("has_resume", &self.resume.is_some())
             .field("native_events", &self.native_events)
             .field("startup_timeout", &self.startup_timeout)

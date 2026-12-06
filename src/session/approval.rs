@@ -107,6 +107,8 @@ pub enum NativeApproval {
 #[derive(Clone)]
 pub struct SessionApproval {
     native: NativeApproval,
+    /// The facade's state and its count of ended turns when the request arrived.
+    turn: Option<(std::sync::Arc<super::Core>, u64)>,
 }
 
 impl fmt::Debug for SessionApproval {
@@ -125,7 +127,13 @@ pub(super) enum Choice {
 
 impl SessionApproval {
     pub(super) fn new(native: NativeApproval) -> Self {
-        Self { native }
+        Self { native, turn: None }
+    }
+
+    /// Ties the token to the turn in which it arrived: once that turn's end has been
+    /// received, [`answer`](Self::answer) is refused as stale, whatever the adapter keeps.
+    pub(super) fn bind(&mut self, core: std::sync::Arc<super::Core>, epoch: u64) {
+        self.turn = Some((core, epoch));
     }
 
     /// The native request's parameters: Codex's `params`, ACP's `params` and Claude's
@@ -185,6 +193,11 @@ impl SessionApproval {
     /// full reply queue (`Transport(Error::QueueFull)`) leaves the token usable. An expired
     /// Codex token also ends its connection, as the adapter does.
     pub fn answer(&self, decision: Decision) -> Result<ReplyTicket, SessionError> {
+        if let Some((core, epoch)) = &self.turn {
+            if crate::protocol::lock(&core.state).epoch != *epoch {
+                return Err(SessionError::StaleApproval);
+            }
+        }
         let choice = self
             .choice(decision)
             .ok_or(SessionError::DecisionNotOffered)?;
@@ -240,12 +253,13 @@ pub(super) fn acp_choice(params: &Value, decision: Decision) -> Option<Choice> {
         Decision::Allow => "allow_once",
         Decision::Deny => "reject_once",
     };
-    let option = params["options"]
-        .as_array()
-        .into_iter()
-        .flatten()
+    let options = || params["options"].as_array().into_iter().flatten();
+    // The reply carries only the option's ID. An ID that another option shares could
+    // mean that one too, such as a persistent grant, so it's never sent.
+    let option = options()
         .find(|option| option["kind"] == kind)
-        .and_then(|option| option["optionId"].as_str());
+        .and_then(|option| option["optionId"].as_str())
+        .filter(|id| options().filter(|other| other["optionId"] == *id).count() == 1);
     match (option, decision) {
         (Some(id), _) => Some(Choice::AcpSelect(id.to_owned())),
         (None, Decision::Deny) => Some(Choice::AcpCancel),

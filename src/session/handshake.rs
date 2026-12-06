@@ -62,10 +62,24 @@ fn settle<T>(
 }
 
 /// An admission that the adapter refused: its terminal reason if it has one.
-fn refused(adapter_failure: Option<SessionFailure>, error: SessionError) -> SessionFailure {
+fn refused(
+    adapter_failure: Option<SessionFailure>,
+    error: SessionError,
+    deadline: Instant,
+) -> SessionFailure {
     match error {
         SessionError::Closed(failure) => failure,
-        _ => adapter_failure.unwrap_or(SessionFailure::WriteFailed),
+        _ => adapter_failure.unwrap_or_else(|| expired_or(deadline, SessionFailure::WriteFailed)),
+    }
+}
+
+/// An adapter refuses a request whose deadline has passed before writing anything: that
+/// is the startup timeout, not a failed write.
+fn expired_or(deadline: Instant, otherwise: SessionFailure) -> SessionFailure {
+    if deadline <= Instant::now() {
+        SessionFailure::DeadlineExceeded
+    } else {
+        otherwise
     }
 }
 
@@ -85,7 +99,7 @@ fn codex_handshake(
 ) -> Result<Option<String>, SessionFailure> {
     let failure = || app.failure().map(SessionFailure::from);
     let step = |ticket: Result<codex::RequestTicket, codex::CodexError>| {
-        let ticket = ticket.map_err(|e| refused(failure(), e.into()))?;
+        let ticket = ticket.map_err(|e| refused(failure(), e.into(), plan.deadline))?;
         settle(failure(), ticket.wait_until(plan.deadline), codex_outcome)
     };
     step(app.initialize(&plan.client_name, &plan.client_version, plan.deadline))?;
@@ -133,7 +147,7 @@ fn acp_handshake(
         settle(failure(), ticket.wait_until(plan.deadline), acp_outcome)
     };
     let admit = |ticket: Result<acp::RequestTicket, acp::AcpError>| {
-        ticket.map_err(|e| refused(failure(), e.into()))
+        ticket.map_err(|e| refused(failure(), e.into(), plan.deadline))
     };
     wait(admit(client.initialize(
         &plan.client_name,
@@ -174,9 +188,9 @@ fn claude_handshake(
     plan: &Plan,
 ) -> Result<Option<String>, SessionFailure> {
     let failure = || super::claude_failure(session);
-    let ticket = session
-        .initialize(plan.deadline)
-        .map_err(|_| failure().unwrap_or(SessionFailure::WriteFailed))?;
+    let ticket = session.initialize(plan.deadline).map_err(|_| {
+        failure().unwrap_or_else(|| expired_or(plan.deadline, SessionFailure::WriteFailed))
+    })?;
     settle(failure(), ticket.wait_until(plan.deadline), |outcome| {
         match outcome {
             // A control error response is a refusal; the snapshot records only success.
@@ -202,7 +216,7 @@ fn pi_handshake(session: &pi::PiSession, plan: &Plan) -> Result<Option<String>, 
     let failure = || session.failure().map(SessionFailure::from);
     let ticket = session
         .get_state(plan.deadline)
-        .map_err(|e| refused(failure(), e.into()))?;
+        .map_err(|e| refused(failure(), e.into(), plan.deadline))?;
     settle(failure(), ticket.wait_until(plan.deadline), |outcome| {
         match outcome {
             pi::Outcome::Response(_) if session.snapshot().session_id.is_some() => Ok(()),

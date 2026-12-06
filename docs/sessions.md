@@ -45,7 +45,7 @@ use agent_link::session::{Session, SessionSpec};
 let profile = ProfileRegistry::builtin().get("opencode").expect("built-in");
 let spec = SessionSpec::from_profile(profile, "/absolute/path/to/project")
     .with_client("my-app", "1.0.0");
-let (session, events) = Session::spawn(spec)?;
+let (session, mut events) = Session::spawn(spec)?;
 let info = session.ready().wait_until(Instant::now() + Duration::from_secs(90));
 ```
 
@@ -223,7 +223,7 @@ receives that event**, so `send` stays `Busy` until then.
 | Codex | The root `turn/completed` for the turn that the `turn/start` response named. If that response is a native error, or the turn had already ended when it arrived, the `turn/start` response itself (`native_method` `"turn/start"`, kind `Other`) | Codex's turn status: `completed`, `interrupted` and `failed` map to `Completed`, `Interrupted` and `Failed`, anything else to `Unknown`. A response that ends a turn whose status the adapter didn't record gives `Unknown` | `true` for an error response to `turn/start` |
 | ACP | The `session/prompt` response | `end_turn` is `Completed`, `cancelled` is `Interrupted`, any other stop reason is `Unknown` | `true` for an error response, with status `Failed` |
 | Claude | The next `result` after the send | `success` with `is_error: false` is `Completed`; `error_during_execution`, `error_max_turns`, `error_max_budget_usd` and `error_max_structured_output_retries` are `Failed`; anything else is `Unknown` | Never: Claude's refusals arrive as an error result |
-| Pi | The `agent_settled` that ends the run that the `prompt` started (its response's disposition `started`). A prompt that started no run ends at its response (`native_method` `"response"`, kind `Other`) | `aborted: true` is `Interrupted`; otherwise Pi's own rule, the run's last assistant stop reason: `stop` and `length` are `Completed`, `error` is `Failed`, `aborted` is `Interrupted`, anything else `Unknown`. A prompt without a run: `Completed` for disposition `handled` (an extension consumed it), `Unknown` for `queued` or a disposition the adapter doesn't know | `true` for a `success: false` response, with status `Failed` |
+| Pi | The `agent_settled` that ends the run that the `prompt` started (its response's disposition `started`). A prompt that started no run ends at its response (`native_method` `"response"`, kind `Other`) | `aborted: true` is `Interrupted`; otherwise Pi's own rule, the run's last assistant stop reason: `stop` and `length` are `Completed`, `error` is `Failed`, `aborted` is `Interrupted`, anything else `Unknown`. A prompt without a run: `Completed` for disposition `handled` (an extension consumed it), at the response to a `get_state` that the facade then sends, because an extension command can switch sessions: another identity ends the session with `SessionFailure::Protocol` instead of the turn; `Unknown` for `queued` or a disposition the adapter doesn't know | `true` for a `success: false` response, with status `Failed` |
 
 **Use `turn_end`, not `EventKind::TurnCompleted`:**
 
@@ -297,14 +297,18 @@ another abort, each answered once the run has settled.
   turn's ID from its `turn/start` response or a notification, a resumed Claude session
   needs Claude to have reported its ID, and a Pi turn needs its run to have started
   (`agent_start`). Before that, Pi would answer an abort at once, and the run would start
-  anyway.
+  anyway. An ACP or Claude turn needs its prompt to be written to the agent first, because
+  those adapters write a cancel or control request ahead of queued messages: right after
+  `send`, retry `interrupt` until it's admitted.
 - `SessionError::Busy` while a Codex interrupt is pending. Otherwise, as for `send`.
 
 ---
 
 ## Events
 
-`SessionEvents` is the session's single event consumer, in arrival order.
+`SessionEvents` is the session's single event consumer, in arrival order. Receiving takes
+`&mut self`, so only one thread or task receives at a time: events change the turn state
+in the order they're received.
 `events.recv_until(deadline)` returns the next event, or `None` for a timeout or the end of
 the stream. `session.failure()` tells those apart.
 
@@ -429,12 +433,16 @@ approvals: its extensions' questions are [dialogs](#dialogs-pi).
 - **A decision that isn't offered** returns `SessionError::DecisionNotOffered` without
   using the token, which stays valid. That happens for a Codex request without `"accept"`
   (allow) or without both `"decline"` and `"cancel"` (deny), an ACP request without an
-  `allow_once` option (allow), and a Claude request without a tool input object (allow).
+  `allow_once` option (allow), or whose `allow_once` option shares its `optionId` with
+  another option (the reply carries only the ID, so it could mean a persistent grant; a
+  deny whose ID is shared sends the native `cancelled` outcome), and a Claude request
+  without a tool input object (allow).
   `offers(decision)` checks first. It reads only the request, so a stale token can still say
   yes.
 - **Single use:** clones share one native claim, so once a reply is admitted, every clone
   returns `SessionError::StaleApproval`. So do tokens for an ended session, for a request
-  whose turn has ended, for one that the agent cancelled, and for an expired one. An
+  whose turn has ended (on every protocol, from the receive that returns the turn's end),
+  for one that the agent cancelled, and for an expired one. An
   expired Codex token also ends its connection, as the Codex adapter does.
 - **Dropping a token sends nothing.** The request stays pending until it expires.
 - A full reply queue returns `Transport(Error::QueueFull)` and leaves the token usable.

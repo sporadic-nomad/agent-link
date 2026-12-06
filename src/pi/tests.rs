@@ -933,6 +933,12 @@ fn each_dialog_takes_its_own_answers_once() {
     for name in ["input", "editor"] {
         let text = dialog(&shared, name);
         assert!(matches!(text.select("x"), Err(PiError::InvalidAnswer)));
+        // Refused on its length alone, before any copy, and the dialog stays usable.
+        let oversized = "x".repeat(shared.limits.max_frame_bytes);
+        assert!(matches!(
+            text.answer(&oversized),
+            Err(PiError::Transport(Error::InputTooLarge { size, .. })) if size == oversized.len()
+        ));
         text.answer("line\nanswer").unwrap();
         let id = format!("fixture-dialog-{name}");
         let expected = json!({"type":"extension_ui_response","id":id,"value":"line\nanswer"});

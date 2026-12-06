@@ -67,6 +67,15 @@ format. Versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   `McpBackend::Pi` is refused before spawning. The records are made up after Pi 1.8.0's
   documents and type definitions (`pi::PROTOCOL_REVISION`) and tested against a fake
   peer; no Pi process was run.
+- `session` hardening: `SessionEvents::recv_until` takes `&mut self`, like the async
+  receives, so events reach the turn state in order. `interrupt` returns `NoActiveTurn`
+  until an ACP or Claude prompt has been written, so it can't arrive before the prompt.
+  An approval is stale once its turn's end has been received, on every protocol. An ACP
+  `allow_once` or `reject_once` option whose `optionId` another option shares is never
+  selected. A Pi prompt that an extension handled ends its turn only after `get_state`
+  shows the same session. An expired startup timeout is always `DeadlineExceeded`.
+  `SessionSpec`'s `Debug` no longer prints launch options, and a Pi dialog answer over
+  the frame limit is refused before it's copied.
 - `session` now drives Pi too, and implies `pi`. The built-in `pi` profile declares the new
   `RpcProtocol::PiRpc`, and `session::profile_launch` starts `pi::launch_with_options` for
   a profile with the ID `pi`. The handshake is `get_state`; `with_resume` adds

@@ -103,7 +103,7 @@ fn profile_id(protocol: RpcProtocol) -> (&'static str, &'static str) {
 struct Peer {
     dir: tempfile::TempDir,
     session: Session,
-    events: SessionEvents,
+    events: std::cell::RefCell<SessionEvents>,
 }
 
 fn spec(protocol: RpcProtocol, scene: &str, dir: &Path) -> SessionSpec {
@@ -146,7 +146,7 @@ fn start_with(
     Peer {
         dir,
         session,
-        events,
+        events: events.into(),
     }
 }
 
@@ -167,7 +167,7 @@ fn start_shape(shape: Shape, configure: impl FnOnce(SessionSpec) -> SessionSpec)
     let peer = Peer {
         dir,
         session,
-        events,
+        events: events.into(),
     };
     ready(&peer);
     peer
@@ -238,7 +238,10 @@ impl Peer {
     }
 
     fn next(&self) -> SessionEvent {
-        self.events.recv_until(deadline()).expect("an event")
+        self.events
+            .borrow_mut()
+            .recv_until(deadline())
+            .expect("an event")
     }
 
     /// Reads one turn's events through its end, answering approvals with `answer`: its
@@ -276,7 +279,7 @@ impl Peer {
     /// Reads until the stream ends; returns whether any event ended a turn.
     fn drain(&self) -> bool {
         let mut ended = false;
-        while let Some(event) = self.events.recv_until(deadline()) {
+        while let Some(event) = self.events.borrow_mut().recv_until(deadline()) {
             ended |= event.turn_end.is_some();
         }
         ended
@@ -1241,6 +1244,7 @@ fn a_pi_abort_outlives_a_short_interrupt_deadline() {
     // Past the short deadline, nothing has ended.
     assert!(
         peer.events
+            .borrow_mut()
             .recv_until(short + Duration::from_millis(300))
             .is_none()
     );
@@ -1288,5 +1292,103 @@ fn a_pi_resume_accepts_only_the_exact_id() {
             "{id}"
         );
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0, "{id}");
+    }
+}
+
+/// An interrupt admitted right after `send` must not reach the agent before the prompt:
+/// Claude's and ACP's adapters write control frames ahead of queued ones. It is refused
+/// until the prompt is on the wire (or, for Codex and Pi, until the turn is known), and
+/// the interrupt that is admitted then stops this turn.
+#[test]
+fn an_interrupt_never_overtakes_its_prompt() {
+    for protocol in PROTOCOLS {
+        let peer = start(protocol, "session");
+        ready(&peer);
+        peer.session.send("wait", deadline()).unwrap();
+        common::wait_until("the interrupt's admission", || {
+            match peer.session.interrupt(deadline()) {
+                Ok(()) => true,
+                Err(SessionError::NoActiveTurn | SessionError::Busy) => false,
+                Err(error) => panic!("{protocol:?}: {error}"),
+            }
+        });
+        let (_, end) = peer.turn_end(|_| {});
+        let status = match protocol {
+            RpcProtocol::ClaudeStreamJson => CompletionStatus::Failed,
+            _ => CompletionStatus::Interrupted,
+        };
+        assert_eq!(
+            (end.status, end.interrupt_requested),
+            (status, true),
+            "{protocol:?}"
+        );
+        assert_eq!(peer.send_turn("hello"), ("hi".into(), completed()));
+    }
+}
+
+/// A handled Pi prompt can be an extension command that switched sessions. The turn ends
+/// only after the identity is checked again, so nothing more is sent to another session.
+#[test]
+fn a_pi_session_switch_by_a_handled_command_ends_the_session() {
+    let peer = start(RpcProtocol::PiRpc, "session");
+    ready(&peer);
+    peer.session.send("switch", deadline()).unwrap();
+    assert!(!peer.drain(), "the turn must not end as completed");
+    assert_eq!(peer.session.failure(), Some(SessionFailure::Protocol));
+    assert!(matches!(
+        peer.session.send("hello", deadline()),
+        Err(SessionError::Closed(SessionFailure::Protocol))
+    ));
+    let prompts = peer
+        .inputs()
+        .iter()
+        .filter(|line| *line == "prompt")
+        .count();
+    assert_eq!(prompts, 1, "{:?}", peer.inputs());
+}
+
+/// A Claude approval that its turn left unanswered is stale once the turn's end has been
+/// received, although Claude's adapter keeps the request until it expires.
+#[test]
+fn an_approval_is_stale_after_its_turn_ends() {
+    let peer = start(RpcProtocol::ClaudeStreamJson, "session");
+    ready(&peer);
+    peer.session.send("abandon", deadline()).unwrap();
+    let mut token = None;
+    let (_, end) = peer.turn_end(|event| {
+        if let Some(approval) = &event.approval {
+            assert!(approval.offers(Decision::Allow));
+            token = Some(approval.clone());
+        }
+    });
+    assert_eq!(end.status, CompletionStatus::Completed);
+    let token = token.expect("the approval request");
+    for decision in [Decision::Allow, Decision::Deny] {
+        assert!(matches!(
+            token.answer(decision),
+            Err(SessionError::StaleApproval)
+        ));
+    }
+    assert_eq!(peer.send_turn("hello"), ("hi".into(), completed()));
+    assert!(!peer.inputs().iter().any(|line| line == "control_response"));
+}
+
+/// A startup timeout that passes before the first request is admitted is still the
+/// startup timeout, not a failed write.
+#[test]
+fn an_already_expired_startup_timeout_is_a_missed_deadline() {
+    for protocol in PROTOCOLS {
+        let peer = start_with(protocol, "session", |spec| {
+            spec.with_startup_timeout(Duration::from_nanos(1))
+        });
+        assert_eq!(
+            peer.session.ready().wait_until(deadline()),
+            Some(Err(SessionFailure::DeadlineExceeded)),
+            "{protocol:?}"
+        );
+        assert_eq!(
+            peer.session.failure(),
+            Some(SessionFailure::DeadlineExceeded)
+        );
     }
 }

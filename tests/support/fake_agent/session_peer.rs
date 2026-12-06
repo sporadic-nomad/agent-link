@@ -35,6 +35,8 @@
 //! | `dialog` | Pi: a select, a confirm, an input and an editor dialog, each awaited in turn; then the reply lists the answers, separated by spaces (`cancelled` for a cancellation) |
 //! | `retry` | Pi: a failed attempt, `agent_end` with `willRetry`, then a retry in the same run that says `Recovered.`, then `agent_settled` |
 //! | `handled`, `queued`, `unknown` | Pi: the prompt's response says `handled`, `queued` or no disposition, and no run follows |
+//! | `switch` | Pi: a `handled` prompt whose extension command switched sessions, so every later `get_state` names another one |
+//! | `abandon` | Claude: asks for an approval and ends the turn without waiting for the answer |
 //!
 //! Scenes: `session` (ordinary), `hang` (never answers `initialize`, or Pi's `get_state`),
 //! `load` (ACP offers only `session/load`, which replays two `history` updates) and
@@ -514,6 +516,13 @@ impl Claude {
                     _ => "widened",
                 });
             }
+            "abandon" => {
+                emit(
+                    &json!({"type": "control_request", "request_id": "perm-abandoned",
+                    "request": {"subtype": "can_use_tool", "tool_name": "Write",
+                    "input": {"file_path": "synthetic"}}}),
+                );
+            }
             "wait" => {
                 self.text("working");
                 let interrupt = self.input.until(|v| v["request"]["subtype"] == "interrupt");
@@ -569,6 +578,7 @@ fn pi(scene: &str, args: &[String]) {
     }
     let mut pi = Pi {
         input: Input::new(),
+        switched: false,
     };
     loop {
         let record = pi.input.next();
@@ -576,7 +586,8 @@ fn pi(scene: &str, args: &[String]) {
             Some("get_state") if scene == "hang" => {}
             Some("get_state") => pi_response(
                 &record,
-                json!({"sessionId": PI_ID, "sessionFile": "/fixture/sessions/pi-session.jsonl",
+                json!({"sessionId": if pi.switched { "pi-session-other" } else { PI_ID },
+                    "sessionFile": "/fixture/sessions/pi-session.jsonl",
                     "isStreaming": false, "messageCount": 0}),
             ),
             Some("prompt") => {
@@ -630,6 +641,8 @@ enum PiBlock<'a> {
 
 struct Pi {
     input: Input,
+    /// An extension command has switched to another session.
+    switched: bool,
 }
 
 impl Pi {
@@ -699,6 +712,10 @@ impl Pi {
             }
             "handled" | "queued" => {
                 return pi_response(request, json!({"disposition": text}));
+            }
+            "switch" => {
+                self.switched = true;
+                return pi_response(request, json!({"disposition": "handled"}));
             }
             "unknown" => return pi_response(request, json!({})),
             _ => {

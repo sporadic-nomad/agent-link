@@ -255,6 +255,19 @@ fn acp_decisions_follow_option_kinds_only() {
         acp_choice(&json!({}), Decision::Deny),
         Some(Choice::AcpCancel)
     ));
+    // The reply carries only the ID. One that a persistent option shares could mean
+    // that option, so it's never sent: allow isn't offered, and deny cancels.
+    let shared = json!({"options": [
+        {"optionId": "yes", "name": "Once", "kind": "allow_once"},
+        {"optionId": "yes", "name": "Always", "kind": "allow_always"},
+        {"optionId": "no", "name": "Once", "kind": "reject_once"},
+        {"optionId": "no", "name": "Always", "kind": "reject_always"},
+    ]});
+    assert!(acp_choice(&shared, Decision::Allow).is_none());
+    assert!(matches!(
+        acp_choice(&shared, Decision::Deny),
+        Some(Choice::AcpCancel)
+    ));
 }
 
 #[test]
@@ -534,6 +547,18 @@ fn debug_output_hides_arguments_and_identities() {
         "private-client",
         "private-extra",
     ] {
+        assert!(!text.contains(private), "{text}");
+    }
+    // Custom permission arguments can carry credentials on the command line.
+    let custom = crate::agent::Permissions::Custom {
+        args: vec!["--api-key=private-permission".into()],
+        env: vec![("PRIVATE_NAME".into(), "private-value".into())],
+    };
+    let spec = SessionSpec::from_profile(profile("codex"), std::env::temp_dir())
+        .with_launch_options(RpcLaunchOptions::default().with_permissions(custom));
+    let text = format!("{spec:?}");
+    assert!(text.contains("has_launch_options: true"), "{text}");
+    for private in ["private-permission", "private-value"] {
         assert!(!text.contains(private), "{text}");
     }
     let info = SessionInfo {
