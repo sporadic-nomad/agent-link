@@ -10,7 +10,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::io::Write;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
@@ -329,6 +329,24 @@ impl Events {
         &self.0
     }
 }
+/// The last `result` that can't be the answer to one user message, by transport
+/// sequence: the last one read before the message's admission, and every one read while
+/// the transport's writer hadn't taken the message yet. Claude can't have read a message
+/// of which no byte was written. Results name no message, so this is all that tells them
+/// apart; a later result can still answer something else, such as a background task.
+#[derive(Default)]
+pub(crate) struct ResultsBefore(AtomicU64);
+impl ResultsBefore {
+    // Zero is "none", so a sequence is kept as its successor.
+    fn note(&self, seq: u64) {
+        self.0.store(seq.saturating_add(1), Ordering::Release);
+    }
+    /// That result's transport sequence, if there was one.
+    #[cfg_attr(not(any(test, feature = "session")), allow(dead_code))]
+    pub(crate) fn last(&self) -> Option<u64> {
+        self.0.load(Ordering::Acquire).checked_sub(1)
+    }
+}
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Action {
     Initialize,
@@ -347,6 +365,8 @@ struct Pending {
     bytes: usize,
     approval_id: Option<String>,
     dispatched: bool,
+    // Only a user message has one.
+    results_before: Option<Arc<ResultsBefore>>,
 }
 struct Permission {
     bytes: usize,
@@ -369,7 +389,8 @@ struct State {
     // matches. Set where that message is queued, under the same lock.
     unchecked_until: Option<Instant>,
     // Transport sequence of the last `result` read. A message admitted after it can't be
-    // what that result answers, even while the result's event is still unread.
+    // what that result answers, even while the result's event is still unread: where each
+    // message's `ResultsBefore` starts.
     last_result_seq: Option<u64>,
     pending: VecDeque<Pending>,
     approvals: HashMap<String, Permission>,
@@ -437,15 +458,15 @@ impl Shared {
         self.admit(action, payload, deadline, control)
             .map(|(ticket, _)| ticket)
     }
-    /// Admits a frame. Also returns the transport sequence of the last `result` read
-    /// before this admission, taken under the same lock.
+    /// Admits a frame. Also returns its [`ResultsBefore`], which starts at the last
+    /// `result` read before this admission, taken under the same lock.
     fn admit(
         &self,
         action: Action,
         payload: Value,
         deadline: Instant,
         control: bool,
-    ) -> crate::Result<(Ticket, Option<u64>)> {
+    ) -> crate::Result<(Ticket, Arc<ResultsBefore>)> {
         if deadline <= Instant::now() {
             return Err(Error::InvalidInput("expired Claude deadline".into()));
         }
@@ -523,6 +544,10 @@ impl Shared {
             state.unchecked_until = Some(deadline);
         }
         let ticket = Completion::new();
+        let results_before = Arc::new(ResultsBefore::default());
+        if let Some(seq) = state.last_result_seq {
+            results_before.note(seq);
+        }
         state.pending.push_back(Pending {
             id,
             action,
@@ -535,8 +560,9 @@ impl Shared {
             bytes,
             approval_id: None,
             dispatched: false,
+            results_before: (action == Action::Write).then(|| Arc::clone(&results_before)),
         });
-        Ok((Ticket(ticket), state.last_result_seq))
+        Ok((Ticket(ticket), results_before))
     }
 }
 /// Owned persistent connection. Drop settles tickets immediately; dispatcher then
@@ -702,16 +728,19 @@ impl ClaudeSession {
         self.send_after_results(text, uuid, deadline)
             .map(|(ticket, _)| ticket)
     }
-    /// [`send`](Self::send), with the transport sequence of the last `result` that was read
-    /// before this admission, under the same lock. That result's event can still be
-    /// unread, and it isn't this message's: results name no message, so the session
-    /// facade takes only a later one as the end of this message's turn.
+    /// [`send`](Self::send), with the message's [`ResultsBefore`]: the last `result` that
+    /// isn't this message's, because the adapter read it before the admission (under the
+    /// same lock) or before the transport's writer took the message. The dispatcher
+    /// routes what its receiver already holds before it hands a message to the writer, so
+    /// that covers every result that was waiting there. Such a result's event can still be
+    /// unread: results name no message, so the session facade takes only a later one as
+    /// the end of this message's turn.
     pub(crate) fn send_after_results(
         &self,
         text: &str,
         uuid: Option<&str>,
         deadline: Instant,
-    ) -> crate::Result<(Ticket, Option<u64>)> {
+    ) -> crate::Result<(Ticket, Arc<ResultsBefore>)> {
         if text.len().saturating_add(uuid.map_or(0, str::len)) >= self.shared.limits.frame_bytes {
             return Err(Error::InvalidInput("Claude message exceeds limit".into()));
         }
@@ -843,6 +872,7 @@ impl Approval {
             bytes,
             approval_id: Some(self.id.clone()),
             dispatched: false,
+            results_before: None,
         });
         Ok(Ticket(ticket))
     }
@@ -871,6 +901,13 @@ fn run_loop(
     mut send: impl FnMut(&str, Instant) -> crate::Result<RpcWriteReceipt>,
 ) {
     let mut draining = false;
+    // The user message that is next to write, by ID, and how many of the lines that the
+    // receiver already held when it became so are still to be routed. They go first: a
+    // `result` among them was sent before Claude could read the message, and only one
+    // that is routed while the message is still here is known not to answer it
+    // (`ResultsBefore`). Bounded by the receiver's length then, so later output never
+    // holds a message back; control frames never wait.
+    let mut backlog: Option<(String, usize)> = None;
     loop {
         if lock(&shared.state).snapshot.failure.is_some() {
             break;
@@ -962,6 +999,15 @@ fn run_loop(
                 })
                 .min_by_key(|p| !p.control)
                 .and_then(|p| {
+                    if !p.control {
+                        if !matches!(&backlog, Some((id, _)) if *id == p.id) {
+                            backlog = Some((p.id.clone(), incoming.len()));
+                        }
+                        if matches!(&backlog, Some((_, left)) if *left > 0) {
+                            return None;
+                        }
+                        backlog = None;
+                    }
                     p.line.take().map(|line| {
                         p.dispatched = true;
                         (p.id.clone(), line, p.deadline)
@@ -1001,7 +1047,11 @@ fn run_loop(
                 }
             }
         }
-        match incoming.recv_timeout(Duration::from_millis(5)) {
+        let received = incoming.recv_timeout(Duration::from_millis(5));
+        if let (Ok(_), Some((_, left))) = (&received, &mut backlog) {
+            *left = left.saturating_sub(1);
+        }
+        match received {
             Ok(RpcEvent::Line { seq, line, .. }) => {
                 if let Err(failure) = route(&shared, seq, &line) {
                     shared.stop(failure);
@@ -1127,6 +1177,17 @@ fn route(shared: &Arc<Shared>, seq: u64, line: &str) -> Result<(), Failure> {
             "result" => {
                 state.snapshot.last_result = Some(Arc::new(native.clone()));
                 state.last_result_seq = Some(seq);
+                // No byte of a message that the transport's writer hasn't taken has
+                // reached Claude, so this result can't answer it.
+                for p in &state.pending {
+                    let unwritten = match &p.receipt {
+                        None => !p.dispatched,
+                        Some(receipt) => receipt.status() == RpcWriteStatus::Queued,
+                    };
+                    if let Some(before) = p.results_before.as_ref().filter(|_| unwritten) {
+                        before.note(seq);
+                    }
+                }
                 projection = EventKind::TurnCompleted {
                     status: match native.get("subtype").and_then(Value::as_str) {
                         Some("success")

@@ -8,6 +8,21 @@ use std::time::{Duration, Instant};
 fn deadline() -> Instant {
     common::deadline()
 }
+/// `AcpEvent` has only public fields, so downstream code can build one and take it apart
+/// without `..`. Fails to compile if a private field joins them.
+#[allow(dead_code)]
+fn acp_event_keeps_its_public_shape(event: AcpEvent) -> AcpEvent {
+    let AcpEvent {
+        portable,
+        native,
+        permission,
+    } = event;
+    AcpEvent {
+        portable,
+        native,
+        permission,
+    }
+}
 fn spawn(scene: &str) -> (tempfile::TempDir, AcpClient, AcpEvents) {
     let temp = tempfile::tempdir().unwrap();
     let launch = RpcLaunch::new(

@@ -464,15 +464,11 @@ fn turn_start_event(
         _ => (true, None),
     };
     // `terminal_turns` holds every terminal identity since this start was admitted,
-    // including one that the response itself reported.
+    // including one that the response itself reported, with its own status: another
+    // turn's late completion can have replaced `last_turn` since.
     let terminal = turn_id
         .as_ref()
-        .filter(|turn| state.terminal_turns.contains(*turn))
-        .map(|turn| {
-            let last = state.snapshot.last_turn.as_ref();
-            last.filter(|last| &last.turn_id == turn)
-                .map_or(TurnStatus::Unknown, |last| last.status)
-        });
+        .and_then(|turn| state.terminal_turns.get(turn).copied());
     let portable = EventV1 {
         context: EventContext {
             provider: Provider::Codex,
@@ -645,14 +641,19 @@ fn observe_turn(
 ) -> Result<(), Failure> {
     let (id, status) = validate_turn(turn, terminal)?;
     if terminal {
-        if !state.terminal_turns.contains(id) {
-            let bytes: usize = state.terminal_turns.iter().map(String::len).sum();
-            if state.terminal_turns.len() >= shared.limits.events
-                || id.len() > shared.limits.max_frame_bytes.saturating_sub(bytes)
-            {
-                return Err(Failure::Overloaded);
+        let status = projection::status(status);
+        match state.terminal_turns.get_mut(id) {
+            // The latest observation, as `last_turn` keeps it.
+            Some(seen) => *seen = status,
+            None => {
+                let bytes: usize = state.terminal_turns.keys().map(String::len).sum();
+                if state.terminal_turns.len() >= shared.limits.events
+                    || id.len() > shared.limits.max_frame_bytes.saturating_sub(bytes)
+                {
+                    return Err(Failure::Overloaded);
+                }
+                state.terminal_turns.insert(id.into(), status);
             }
-            state.terminal_turns.insert(id.into());
         }
         // Results and notifications establish the same terminal state. Invalidate
         // only this turn's capabilities before exposing its terminal snapshot.
@@ -686,7 +687,6 @@ fn observe_turn(
             state.snapshot.active_turn = None;
             state.active_usage = None;
         }
-        let status = projection::status(status);
         state.snapshot.last_turn = Some(TurnOutcome {
             context: EventContext {
                 provider: Provider::Codex,
@@ -704,7 +704,7 @@ fn observe_turn(
             usage,
         });
     } else if status == "inProgress" {
-        if state.terminal_turns.contains(id) {
+        if state.terminal_turns.contains_key(id) {
             return Ok(());
         }
         if state
@@ -797,7 +797,7 @@ fn server_request(
         .active_turn
         .as_deref()
         .is_some_and(|active| active != turn)
-        || state.terminal_turns.contains(turn)
+        || state.terminal_turns.contains_key(turn)
         || state
             .snapshot
             .last_turn

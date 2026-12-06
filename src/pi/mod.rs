@@ -56,7 +56,8 @@ use crate::portable::{
 };
 use crate::protocol::{Completion, Queue, lock};
 use crate::rpc::{
-    RpcChild, RpcEvent, RpcSpawn, RpcUtf8Mode, RpcWriteOutcome, RpcWriteReceipt, RpcWriteStatus,
+    RpcChild, RpcEvent, RpcSpawn, RpcUtf8Mode, RpcWriteFailure, RpcWriteOutcome, RpcWriteReceipt,
+    RpcWriteStatus,
 };
 use crate::{Error, SessionId};
 
@@ -401,12 +402,13 @@ impl PiSession {
     /// [`abort`](Self::abort) for one run only: the run that the prompt request `prompt`
     /// ([`Ticket::id`]) started, as [`Snapshot::run_prompt`] names it.
     ///
-    /// The run is checked together with the admission, and after each of Pi's records
-    /// until the transport's writer takes the abort: if the run has ended by then, nothing
-    /// is sent, and the ticket settles with [`Outcome::RunEnded`]. That covers an abort
-    /// that already waits in the transport's queue behind another write, which is
-    /// withdrawn from it. So an abort that waited for the pipe never stops a later run,
-    /// such as one that an extension started meanwhile.
+    /// The run is checked together with the admission. If the run ends before the
+    /// transport's writer takes the abort, nothing is sent, and the ticket settles with
+    /// [`Outcome::RunEnded`]: the abort is withdrawn in the same step that records the
+    /// run's `agent_settled`, before [`Snapshot::running`] changes or the record's event
+    /// is published. That covers an abort that already waits in the transport's queue
+    /// behind another write, which is withdrawn from it. So an abort that waited for the
+    /// pipe never stops a later run, such as one that an extension started meanwhile.
     ///
     /// **Pi's abort still names no run.** Once the writer has taken the abort, Pi stops
     /// whichever run is active when it reads it. If this run settles and another starts in
@@ -854,7 +856,6 @@ fn dispatch(
     draining: &mut bool,
     send: &mut impl FnMut(&str, Instant) -> crate::Result<RpcWriteReceipt>,
 ) {
-    discard_ended_aborts(shared);
     for control in [true, false] {
         let outgoing = {
             let mut state = lock(&shared.state);
@@ -919,6 +920,10 @@ fn dispatch(
                 }
                 if matches!(error, Error::Closed) {
                     *draining = true;
+                } else if deadline <= Instant::now() {
+                    // The transport refuses a line whose deadline passed after this
+                    // pass's maintenance: the same failure as when maintenance sees it.
+                    shared.stop(Failure::DeadlineExceeded);
                 } else {
                     shared.stop(Failure::WriteFailed);
                 }
@@ -928,49 +933,57 @@ fn dispatch(
     }
 }
 
-/// Settles the unwritten aborts whose run has ended since their admission
-/// ([`PiSession::abort_run`]), without writing them: those that this adapter still holds,
-/// and those that wait in the transport's queue behind another write, which are
-/// withdrawn from it. Only an abort that the writer has already claimed stays.
+/// Withdraws the unwritten aborts of a run that has just ended
+/// ([`PiSession::abort_run`]): those that this adapter still holds, and those that wait
+/// in the transport's queue behind another write. Only an abort that the writer has
+/// already claimed stays. Returns the tickets to settle with [`settle_ended_aborts`], once
+/// the lock is released.
 ///
-/// A run starts and ends only as this thread reads Pi's records, and this runs after each
-/// of them. So an abort that the writer claims was for the run that was active at the last
-/// record read before the claim. What Pi does before it reads the abort isn't known here.
-fn discard_ended_aborts(shared: &Shared) {
-    let ended: Vec<_> = {
-        let mut state = lock(&shared.state);
-        if state.snapshot.failure.is_some() {
-            return;
+/// **Under the lock hold that records the run's end**, before the lock is released, the
+/// record is published or any consumer wakes: the transport's writer works independently
+/// of this thread, so a later pass would let it claim a queued abort after the host has
+/// already seen the run end, and Pi would read it in a later run. A run starts and ends
+/// only as this thread reads Pi's records. So an abort that the writer claims was for the
+/// run that was active at the last record read before the claim. What Pi does before it
+/// reads the abort isn't known here.
+fn withdraw_ended_aborts(state: &mut State) -> Vec<Arc<Completion<Outcome>>> {
+    // A close is settling every request with what was known at the session's end.
+    if state.snapshot.failure.is_some() {
+        return Vec::new();
+    }
+    let active = state.run.running.then_some(state.run.count);
+    let mut ended = Vec::new();
+    for p in &mut state.pending {
+        let Action::AbortRun(run) = p.action else {
+            continue;
+        };
+        if Some(run) == active || p.responded {
+            continue;
         }
-        let active = state.run.running.then_some(state.run.count);
-        let mut completions = Vec::new();
-        for p in &mut state.pending {
-            let Action::AbortRun(run) = p.action else {
-                continue;
-            };
-            if Some(run) == active || p.responded {
-                continue;
-            }
-            // The transport removes a queued line under the lock that its writer claims
-            // lines under, so a withdrawn abort is never written. That lock guards no
-            // pipe I/O and no callback, and nothing that holds it takes this one.
-            let withdrawn = p
-                .receipt
-                .as_ref()
-                .is_some_and(RpcWriteReceipt::cancel_queued);
-            if p.dispatched && !withdrawn {
-                continue;
-            }
-            // Committed first, so that a racing close settles the ticket the same way.
-            p.dispatched = false;
-            p.receipt = None;
-            p.responded = true;
-            p.request_outcome = Some(Outcome::RunEnded);
-            p.line = None;
-            completions.extend(p.request.clone());
+        // The transport removes a queued line under the lock that its writer claims
+        // lines under, so a withdrawn abort is never written. That lock guards no
+        // pipe I/O and no callback, and nothing that holds it takes this one.
+        let withdrawn = p
+            .receipt
+            .as_ref()
+            .is_some_and(RpcWriteReceipt::cancel_queued);
+        if p.dispatched && !withdrawn {
+            continue;
         }
-        completions
-    };
+        // Committed first, so that a racing close settles the ticket the same way.
+        p.dispatched = false;
+        p.receipt = None;
+        p.responded = true;
+        p.request_outcome = Some(Outcome::RunEnded);
+        p.line = None;
+        ended.extend(p.request.clone());
+    }
+    ended
+}
+
+/// Settles the tickets of withdrawn aborts, then frees their admission. Never under the
+/// lock: settling a ticket wakes its waiters.
+fn settle_ended_aborts(shared: &Shared, ended: Vec<Arc<Completion<Outcome>>>) {
     if ended.is_empty() {
         return;
     }
@@ -1006,11 +1019,19 @@ fn maintenance(shared: &Shared, draining: &mut bool) -> Result<(), Failure> {
                     }
                 }
                 Some(RpcWriteStatus::Finished(RpcWriteOutcome::Written)) => {}
-                Some(RpcWriteStatus::Finished(_)) => {
+                Some(RpcWriteStatus::Finished(outcome)) => {
                     *draining = true;
                     write_failed = true;
                     if p.deadline <= now && !p.responded {
-                        return Err(Failure::WriteFailed);
+                        // The transport's deadline worker can expire a line before this
+                        // pass sees its deadline: the same failure either way.
+                        return Err(match outcome {
+                            RpcWriteOutcome::NotWritten(RpcWriteFailure::DeadlineExceeded)
+                            | RpcWriteOutcome::PossiblyWritten(RpcWriteFailure::DeadlineExceeded) => {
+                                Failure::DeadlineExceeded
+                            }
+                            _ => Failure::WriteFailed,
+                        });
                     }
                 }
                 _ => {}
@@ -1078,7 +1099,17 @@ fn ingress(shared: &Arc<Shared>, seq: u64, line: &str) -> Result<(), Failure> {
         Some("response") => response(shared, &record),
         Some("extension_ui_request") => dialog(shared, &record),
         Some(_) => {
-            let projected = project(&mut lock(&shared.state), &record.frame);
+            let (projected, ended) = {
+                let mut state = lock(&shared.state);
+                let projected = project(&mut state, &record.frame);
+                // With the run's end, before anything can show it: see the function.
+                let ended = match projected.kind {
+                    EventKind::TurnCompleted { .. } => withdraw_ended_aborts(&mut state),
+                    _ => Vec::new(),
+                };
+                (projected, ended)
+            };
+            settle_ended_aborts(shared, ended);
             publish(shared, &record, projected, None, None)
         }
         None => Err(Failure::Protocol),

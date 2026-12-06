@@ -167,6 +167,159 @@ fn bounded_input_and_control_reserve() {
     shared.stop(Failure::Closed);
 }
 
+fn result_line(shared: &Shared, seq: u64) -> RpcEvent {
+    RpcEvent::Line {
+        id: shared.generation,
+        seq,
+        line: json!({"type":"result","subtype":"success","is_error":false}).to_string(),
+    }
+}
+
+/// Results name no message. One that already waits in the receiver when a message is
+/// admitted was sent before Claude could read that message, so the dispatcher routes it
+/// before it hands the message to the writer, and records it as not the message's. A
+/// result that arrives once the message is written can be its answer.
+#[test]
+fn a_result_that_waited_in_the_receiver_is_routed_before_the_message_is_written() {
+    let shared = shared(Limits::default(), None);
+    lock(&shared.state).snapshot.initialized = true;
+    let (tx, rx) = crossbeam_channel::bounded(8);
+    route(
+        &shared,
+        1,
+        &json!({"type":"result","subtype":"success"}).to_string(),
+    )
+    .unwrap();
+    let user = json!({"type":"user"});
+    let (ticket, before) = shared
+        .admit(Action::Write, user, deadline(), false)
+        .unwrap();
+    assert_eq!(before.last(), Some(1), "read before the admission");
+    // Two more wait in the receiver, behind another record.
+    tx.send(result_line(&shared, 2)).unwrap();
+    tx.send(RpcEvent::Line {
+        id: shared.generation,
+        seq: 3,
+        line: json!({"type":"system","subtype":"status"}).to_string(),
+    })
+    .unwrap();
+    tx.send(result_line(&shared, 4)).unwrap();
+    let worker = Arc::clone(&shared);
+    let mut writes = 0;
+    run_loop(Arc::clone(&shared), rx, |_, _| {
+        writes += 1;
+        assert_eq!(
+            lock(&worker.state).last_result_seq,
+            Some(4),
+            "everything that waited was routed first"
+        );
+        // The message's own result, and the end of the output.
+        tx.send(result_line(&worker, 5)).unwrap();
+        tx.send(RpcEvent::Exit {
+            id: worker.generation,
+            stderr_tail: String::new(),
+        })
+        .unwrap();
+        Ok(RpcWriteReceipt::finished_for_test(RpcWriteOutcome::Written))
+    });
+    assert_eq!(writes, 1);
+    assert!(matches!(&*ticket.outcome().unwrap(), Outcome::Written));
+    assert_eq!(lock(&shared.state).last_result_seq, Some(5));
+    assert_eq!(before.last(), Some(4), "the fifth can be this message's");
+}
+
+/// Control frames never wait for the receiver. A message waits for the lines that are
+/// there when its turn comes, and a wrong session ID among them ends the session before
+/// the message is written.
+#[test]
+fn only_a_message_waits_for_the_lines_that_are_already_there() {
+    let shared = shared(Limits::default(), None);
+    lock(&shared.state).snapshot.initialized = true;
+    let (tx, rx) = crossbeam_channel::bounded(8);
+    message(&shared).unwrap();
+    interrupt(&shared).unwrap();
+    tx.send(result_line(&shared, 0)).unwrap();
+    let worker = Arc::clone(&shared);
+    let mut order = Vec::new();
+    run_loop(Arc::clone(&shared), rx, |line, _| {
+        let control = line.contains("control_request");
+        let routed = lock(&worker.state).last_result_seq;
+        order.push((control, routed));
+        if control {
+            // Output that arrives after the message's turn came.
+            tx.send(result_line(&worker, 1)).unwrap();
+        } else {
+            tx.send(RpcEvent::Exit {
+                id: worker.generation,
+                stderr_tail: String::new(),
+            })
+            .unwrap();
+        }
+        Ok(RpcWriteReceipt::finished_for_test(RpcWriteOutcome::Written))
+    });
+    // The interrupt goes at once, before the line that waited. The message follows that
+    // line and the one that arrived before its own turn.
+    assert_eq!(order, [(true, None), (false, Some(1))]);
+
+    let shared = checked_after_input(Limits::default());
+    let ticket = message(&shared).unwrap();
+    let (tx, rx) = crossbeam_channel::bounded(1);
+    tx.send(RpcEvent::Line {
+        id: shared.generation,
+        seq: 0,
+        line: r#"{"type":"system","session_id":"other"}"#.into(),
+    })
+    .unwrap();
+    run_loop(Arc::clone(&shared), rx, |_, _| {
+        panic!("the session ended before the message's turn")
+    });
+    assert!(matches!(
+        &*ticket.outcome().unwrap(),
+        Outcome::Failed {
+            failure: Failure::Protocol,
+            may_have_been_written: false
+        }
+    ));
+}
+
+/// A message that the transport's writer hasn't taken yet has reached Claude with no byte,
+/// so a result read then isn't its answer either. Once the writer has it, nothing here
+/// can tell.
+#[test]
+fn a_result_read_while_the_message_waits_for_the_writer_is_not_its_answer() {
+    use crate::rpc::QueueForTest;
+
+    let shared = shared(Limits::default(), None);
+    lock(&shared.state).snapshot.initialized = true;
+    let user = json!({"type":"user"});
+    let (_ticket, before) = shared
+        .admit(Action::Write, user, deadline(), false)
+        .unwrap();
+    let reply = interrupt(&shared).unwrap();
+    let result = json!({"type":"result","subtype":"success"}).to_string();
+    route(&shared, 0, &result).unwrap();
+    assert_eq!(before.last(), Some(0), "still held by the adapter");
+    // Handed to the transport, whose writer hasn't come to it.
+    let queue = QueueForTest::new(2);
+    {
+        let mut state = lock(&shared.state);
+        let p = &mut state.pending[0];
+        let line = p.line.take().unwrap();
+        p.dispatched = true;
+        p.receipt = Some(queue.send(&line, deadline()).unwrap());
+    }
+    route(&shared, 1, &result).unwrap();
+    assert_eq!(before.last(), Some(1), "queued in the transport");
+    // The writer takes the message; the pipe holds it up.
+    assert!(queue.claim().is_some_and(|line| line.contains("user")));
+    route(&shared, 2, &result).unwrap();
+    assert_eq!(before.last(), Some(1), "possibly read by Claude");
+    // Only user messages are tracked.
+    assert!(lock(&shared.state).pending[1].results_before.is_none());
+    drop(reply);
+    shared.stop(Failure::Closed);
+}
+
 #[test]
 fn refused_write_drains_already_queued_response_before_eof() {
     let shared = shared(Limits::default(), None);
@@ -681,9 +834,11 @@ fn a_wrong_id_reports_whether_the_first_message_was_possibly_sent() {
         };
         let mut writes = 0;
         if dispatched {
-            tx.send(wrong).unwrap();
+            // After the write: a line that already waits is routed before the message.
+            let mut wrong = Some(wrong);
             run_loop(Arc::clone(&shared), rx, |_, _| {
                 writes += 1;
+                tx.send(wrong.take().unwrap()).unwrap();
                 Ok(RpcWriteReceipt::finished_for_test(
                     RpcWriteOutcome::PossiblyWritten(crate::rpc::RpcWriteFailure::Io(
                         std::io::ErrorKind::BrokenPipe,

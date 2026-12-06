@@ -77,7 +77,7 @@ use std::time::Instant;
 
 use crossbeam_channel::{Receiver, bounded};
 
-#[cfg(all(test, feature = "pi"))]
+#[cfg(all(test, any(feature = "pi", feature = "claude")))]
 pub(crate) use self::input::QueueForTest;
 pub use self::receipt::{RpcWriteFailure, RpcWriteOutcome, RpcWriteReceipt, RpcWriteStatus};
 

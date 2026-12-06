@@ -248,8 +248,11 @@ receives that event**, so `send` stays `Busy` until then.
 - Claude's results carry no turn identity, so the facade takes the next `result` after a
   send as that turn's end. **A `result` that Claude sent before the `send` never ends
   it**, even if you read it only afterwards, such as the result of a background task that
-  arrived while the session was idle. The Claude adapter notes the last result that it had
-  read when it admitted the message, and the facade takes only a later one.
+  arrived while the session was idle. The same holds for a result that Claude sent while
+  the message still waited to be written. The Claude adapter routes the lines that
+  already wait in its receiver before it writes a message, and notes the last result that
+  it read before the transport's writer took the message; the facade takes only a later
+  one.
 - **Pi's `agent_end` isn't the end.** Pi can retry or continue in the same run after it
   (`willRetry`), and a later `agent_start` in that run isn't a new turn. Only
   `agent_settled` ends the run.
@@ -342,9 +345,10 @@ another abort, each answered once the run has settled.
   anyway. **Pi's abort names no run**, so the facade never sends one while the active run
   isn't this turn's, such as a run that an extension started: that prompt is refused, and
   an abort would stop the extension's run instead. The facade sends the abort with the Pi
-  adapter's `abort_run`, which checks the run together with the admission and until the
-  transport's writer takes the abort, also while it waits behind another write. If the
-  turn's run has ended by then, nothing is written.
+  adapter's `abort_run`, which checks the run together with the admission and withdraws
+  the abort in the same step that records the run's end, also while it waits behind
+  another write. If the turn's run ends before the transport's writer takes the abort,
+  nothing is written.
   **Once the abort is being written, Pi stops whichever run is active when it reads it.** If
   the turn's run settles and an extension starts another in that time, that run is
   aborted, and nothing sent to Pi can prevent it. An ACP or Claude turn needs its prompt
@@ -845,8 +849,9 @@ rest of its limits.
   Claude's subagent messages (`parent_tool_use_id`) are `Root`, so their text is part of
   `reply()`.
 - Claude's turns end at the next `result`, which carries no turn identity. A result that
-  Claude sent before the `send` is never taken, but one that it sends afterwards for
-  something else, such as a background task that ends just then, still ends the turn.
+  Claude sent before the `send`, or before the message's write began, is never taken, but
+  one that it sends afterwards for something else, such as a background task that ends
+  just then, still ends the turn.
   Claude never reports `Interrupted` (check `interrupt_requested`) and never sets
   `rejected`.
 - A resumed Claude session can send its first message before its ID is confirmed.

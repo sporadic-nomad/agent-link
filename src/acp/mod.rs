@@ -90,7 +90,7 @@ struct Shared {
     limits: AcpLimits,
     native_events: NativeEvents,
     state: Mutex<State>,
-    events: Arc<Queue<AcpEvent>>,
+    events: Arc<Queue<QueuedEvent>>,
     wake: Sender<()>,
     #[cfg(feature = "tools")]
     mcp_servers: Value,
@@ -777,7 +777,7 @@ fn validate_limits(l: AcpLimits) -> crate::Result<()> {
         || [
             (l.pending_requests, std::mem::size_of::<Pending>()),
             (l.control_capacity, std::mem::size_of::<Pending>()),
-            (l.events, std::mem::size_of::<AcpEvent>()),
+            (l.events, std::mem::size_of::<QueuedEvent>()),
             (l.approvals, std::mem::size_of::<Offered>()),
         ]
         .iter()
@@ -1312,15 +1312,13 @@ fn publish(
         .len()
         .saturating_mul(if permission.is_some() { 2 } else { 1 })
         .saturating_add(portable.retained_bytes());
-    if !shared.events.push(
-        AcpEvent {
-            portable,
-            native: (shared.native_events == NativeEvents::Retain).then(|| Arc::new(frame.clone())),
-            permission,
-            response: frame.get("method").is_none(),
-        },
-        bytes,
-    ) {
+    let event = AcpEvent {
+        portable,
+        native: (shared.native_events == NativeEvents::Retain).then(|| Arc::new(frame.clone())),
+        permission,
+    };
+    let response = frame.get("method").is_none();
+    if !shared.events.push(QueuedEvent { event, response }, bytes) {
         return Err(Failure::ConsumerLagged);
     }
     Ok(())

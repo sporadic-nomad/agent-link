@@ -75,7 +75,7 @@ pub(crate) use models::ModelPage;
 pub(crate) use models::optional;
 pub use types::*;
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, VecDeque};
 use std::io::Write;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -132,9 +132,11 @@ struct State {
     // Identifying activity during pending resume outlives its matching completion;
     // a delayed identity-less snapshot must not restore the unknown-activity guard.
     resume_activity_observed: bool,
-    // Terminal identities since the latest thread/turn start admission. Bounded by
-    // one frame of ID bytes and the event count; protects response/event reordering.
-    terminal_turns: HashSet<String>,
+    // Terminal identities since the latest thread/turn start admission, each with the
+    // status of its latest terminal observation: `snapshot.last_turn` holds only the
+    // newest turn's. Bounded by one frame of ID bytes and the event count; protects
+    // response/event reordering.
+    terminal_turns: HashMap<String, TurnStatus>,
     pending: VecDeque<Pending>,
     approvals: HashMap<String, PendingApproval>,
 }

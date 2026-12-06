@@ -1,5 +1,4 @@
 use super::*;
-use crate::rpc::RpcWriteFailure;
 
 const FIXTURE: &str = include_str!("../../tests/fixtures/pi-rpc/records.json");
 
@@ -1060,12 +1059,13 @@ fn an_abort_for_a_run_is_never_written_after_that_run() {
         // An abort that names no run is still written, in its turn.
         let plain = command(&shared, Command::Abort).unwrap();
         feed(&shared, 2, &settled).unwrap();
+        // Settled with the run's end, without waiting for the dispatcher's next pass.
+        assert!(matches!(&*stale.outcome().unwrap(), Outcome::RunEnded));
         if next_run {
             feed(&shared, 3, &start).unwrap();
             assert_eq!(snapshot(&shared).run_prompt, None);
         }
         assert_eq!(dispatch_once(&shared), ["abort"]);
-        assert!(matches!(&*stale.outcome().unwrap(), Outcome::RunEnded));
         assert!(plain.outcome().is_none());
         let state = lock(&shared.state);
         let left: Vec<_> = state.pending.iter().filter(|p| p.control).collect();
@@ -1132,7 +1132,20 @@ fn an_abort_queued_in_the_transport_is_withdrawn_when_its_run_ends() {
             assert!(queue.claim().is_some_and(|line| line.contains("abort")));
         }
         // The run ends, and an extension's run starts, before the pipe moves again.
+        while !none_left(&shared) {}
         feed(&shared, 2, &settled).unwrap();
+        // The writer runs beside the dispatcher: once the run's end can be seen, in the
+        // snapshot or as its event, there's nothing left for it to claim. No dispatcher
+        // pass comes first.
+        assert!(!snapshot(&shared).running);
+        assert!(matches!(
+            recv(&shared).portable.kind,
+            EventKind::TurnCompleted { .. }
+        ));
+        if !claimed {
+            assert_eq!(queue.queued(), 0, "withdrawn with the run's end");
+            assert!(matches!(&*abort.outcome().unwrap(), Outcome::RunEnded));
+        }
         dispatch(&shared, &mut false, &mut send);
         feed(&shared, 3, &start).unwrap();
         dispatch(&shared, &mut false, &mut send);
@@ -1286,6 +1299,81 @@ fn a_missed_deadline_is_terminal_and_reports_what_was_written() {
         let _ = feed(&shared, 0, &late);
         assert!(lock(&shared.state).snapshot.session_id.is_none());
     }
+}
+
+/// A request's deadline also bounds its write, and the transport's own deadline worker
+/// can expire the line before the adapter's pass sees the deadline. Whichever thread is
+/// first, the session ends with the same failure; only another write failure is
+/// `WriteFailed`.
+#[test]
+fn a_write_that_missed_the_deadline_fails_the_same_whoever_sees_it_first() {
+    let timeout = RpcWriteFailure::DeadlineExceeded;
+    let broken = RpcWriteFailure::Io(std::io::ErrorKind::BrokenPipe);
+    let cases = [
+        (None, Failure::DeadlineExceeded),
+        (
+            Some(RpcWriteOutcome::NotWritten(timeout)),
+            Failure::DeadlineExceeded,
+        ),
+        (
+            Some(RpcWriteOutcome::PossiblyWritten(timeout)),
+            Failure::DeadlineExceeded,
+        ),
+        (
+            Some(RpcWriteOutcome::NotWritten(RpcWriteFailure::Closed)),
+            Failure::WriteFailed,
+        ),
+        (
+            Some(RpcWriteOutcome::PossiblyWritten(broken)),
+            Failure::WriteFailed,
+        ),
+    ];
+    for (write, failure) in cases {
+        let shared = shared();
+        let ticket = command(&shared, Command::GetState).unwrap();
+        {
+            let mut state = lock(&shared.state);
+            let p = &mut state.pending[0];
+            p.dispatched = true;
+            p.line = None;
+            // `None`: still in the transport's queue when the adapter's pass comes.
+            p.receipt = write.map(RpcWriteReceipt::finished_for_test);
+            p.deadline = Instant::now();
+        }
+        assert_eq!(maintenance(&shared, &mut false), Err(failure.clone()));
+        shared.stop(failure.clone());
+        match (&*ticket.outcome().unwrap(), write) {
+            (Outcome::NotSent(seen), Some(RpcWriteOutcome::NotWritten(_))) => {
+                assert_eq!(*seen, failure);
+            }
+            (Outcome::OutcomeUnknown { failure: seen, .. }, _) => assert_eq!(*seen, failure),
+            _ => panic!("unexpected outcome for {write:?}"),
+        }
+    }
+
+    // The deadline passes after the pass's check and before the transport admits the line.
+    let shared = shared();
+    let ticket = command(&shared, Command::GetState).unwrap();
+    let mut refuse = |_: &str, deadline: Instant| {
+        std::thread::sleep(deadline.saturating_duration_since(Instant::now()));
+        Err(Error::InvalidInput("elapsed".into()))
+    };
+    lock(&shared.state).pending[0].deadline = Instant::now() + Duration::from_millis(20);
+    dispatch(&shared, &mut false, &mut refuse);
+    assert!(matches!(
+        &*ticket.outcome().unwrap(),
+        Outcome::NotSent(Failure::DeadlineExceeded)
+    ));
+    // Any other refusal of an unexpired line is still a failed write.
+    let other = self::shared();
+    let ticket = command(&other, Command::GetState).unwrap();
+    dispatch(&other, &mut false, &mut |_: &str, _: Instant| {
+        Err(Error::QueueFull)
+    });
+    assert!(matches!(
+        &*ticket.outcome().unwrap(),
+        Outcome::NotSent(Failure::WriteFailed)
+    ));
 }
 
 #[test]

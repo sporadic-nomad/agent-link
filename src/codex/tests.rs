@@ -1397,6 +1397,40 @@ fn interleaved_old_completion_cannot_resurrect_new_terminal_turn() {
     assert!(app.snapshot().active_turn.is_none());
 }
 
+/// The same interleaving, as the session facade sees it: B's `turn/start` response
+/// reports B's own terminal status, although A's late completion is the latest turn.
+#[test]
+fn a_late_completion_of_another_turn_keeps_the_started_turns_status() {
+    let (app, events) = harness_publishing(CodexOptions::default(), true);
+    let ticket = app.initialize("test", "1", deadline()).unwrap();
+    response(&app, &ticket, json!({"userAgent":"fixture"}));
+    let ticket = app.thread_start(json!({}), deadline()).unwrap();
+    response(&app, &ticket, json!({"thread":{"id":"t","turns":[]}}));
+    let a = app.turn_start("one", deadline()).unwrap();
+    response(&app, &a, json!({"turn":{"id":"a","status":"inProgress"}}));
+    turn(&app, "turn/completed", "a", "completed");
+    let b = app.turn_start("two", deadline()).unwrap();
+    publish(&app, &b);
+    turn(&app, "turn/started", "b", "inProgress");
+    turn(&app, "turn/completed", "b", "failed");
+    turn(&app, "turn/completed", "a", "completed");
+    assert_eq!(app.snapshot().last_turn.unwrap().turn_id, "a");
+    response(&app, &b, json!({"turn":{"id":"b","status":"inProgress"}}));
+    let mut starts = Vec::new();
+    while let Some(event) = events.recv_until(Instant::now()) {
+        starts.extend(event.turn_start);
+    }
+    let seen: Vec<_> = starts
+        .iter()
+        .map(|start| (start.turn_id.as_deref(), start.terminal))
+        .collect();
+    assert_eq!(
+        seen,
+        [(Some("a"), None), (Some("b"), Some(TurnStatus::Failed))]
+    );
+    assert!(app.failure().is_none());
+}
+
 #[test]
 fn full_ordinary_registry_still_admits_interrupt_and_approval_reply() {
     let (app, events) = ready(CodexLimits::default());

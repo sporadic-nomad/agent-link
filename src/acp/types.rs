@@ -325,6 +325,12 @@ pub struct AcpEvent {
     pub native: Option<Arc<Value>>,
     /// Only permission requests carry a reply capability.
     pub permission: Option<Permission>,
+}
+
+/// An event as the adapter queues it. [`AcpEvent`] keeps its public shape; what only the
+/// session facade needs travels beside it.
+pub(crate) struct QueuedEvent {
+    pub(crate) event: AcpEvent,
     /// A response to one of this client's requests, as opposed to the agent's own
     /// notification or request. The two directions number their requests separately, so
     /// an agent's request can carry the method and ID of one that this client has
@@ -335,10 +341,16 @@ pub struct AcpEvent {
 }
 
 /// Single consumer; dropping it does not cancel admitted work.
-pub struct AcpEvents(pub(super) Arc<Queue<AcpEvent>>);
+pub struct AcpEvents(pub(super) Arc<Queue<QueuedEvent>>);
 impl AcpEvents {
     /// Waits on the current thread until an event, closure or deadline.
     pub fn recv_until(&self, deadline: Instant) -> Option<AcpEvent> {
+        self.0.recv_until(deadline).map(|queued| queued.event)
+    }
+
+    /// [`recv_until`](Self::recv_until) with the adapter's marker, for the session facade.
+    #[cfg(feature = "session")]
+    pub(crate) fn recv_queued_until(&self, deadline: Instant) -> Option<QueuedEvent> {
         self.0.recv_until(deadline)
     }
 
@@ -352,7 +364,7 @@ impl AcpEvents {
 
     /// The queue, for the session facade's async receive.
     #[cfg(all(feature = "session", feature = "tokio"))]
-    pub(crate) fn queue(&self) -> &Queue<AcpEvent> {
+    pub(crate) fn queue(&self) -> &Queue<QueuedEvent> {
         &self.0
     }
 }

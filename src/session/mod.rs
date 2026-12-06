@@ -239,12 +239,13 @@ enum Turn {
     /// outstanding, which the adapter records as it reads the agent's records.
     Acp { request: String },
     /// The next `result`. `sent` settles once the message is written: an interrupt
-    /// admitted before that would overtake it on the control lane. `after` is the
-    /// transport sequence of the last `result` that the adapter had read when it admitted
-    /// the message: a result up to it was queued before the turn and isn't its end.
+    /// admitted before that would overtake it on the control lane. `before` is the last
+    /// `result` that the adapter read before it admitted the message or before the
+    /// transport's writer took it: a result up to it was sent before Claude could read
+    /// the message and isn't the turn's end.
     Claude {
         sent: claude::Ticket,
-        after: Option<u64>,
+        before: Arc<claude::ResultsBefore>,
     },
     /// The `prompt` request; once its response says that a run started, that run's
     /// `agent_settled`. A handled prompt started no run, but an extension command can have
@@ -657,10 +658,10 @@ impl Session {
                 }
             }
             Adapter::Claude(session) => {
-                let (sent, after) = session
+                let (sent, before) = session
                     .send_after_results(text, None, deadline)
                     .map_err(|e| self.claude_error(e))?;
-                Turn::Claude { sent, after }
+                Turn::Claude { sent, before }
             }
             Adapter::Pi(session) => Turn::Pi {
                 request: session.prompt(text, deadline)?.id().to_owned(),
@@ -700,8 +701,8 @@ impl Session {
     /// Claude session needs Claude to have reported its ID, and a Pi turn needs the run
     /// that its prompt started to be active (Pi's `started` response, then `agent_start`),
     /// so that the abort can't arrive before the run or stop a run that isn't this turn's,
-    /// such as one that an extension started. The Pi adapter checks the run again before
-    /// it writes the abort, and sends nothing if the run has ended meanwhile; **once the
+    /// such as one that an extension started. The Pi adapter withdraws an unwritten abort
+    /// in the step that records the run's end, so nothing is sent for an ended run; **once the
     /// abort is written, Pi stops whichever run is active when it reads it**, which can be
     /// an extension's if this turn's run settled in that time
     /// ([`PiSession::abort_run`](crate::pi::PiSession::abort_run)). An ACP
@@ -765,7 +766,8 @@ impl Session {
                 // so it would stop one that an extension started while this prompt is
                 // still unanswered or refused; and before the run's `agent_start`, it
                 // would be answered at once and the run would start anyway. The adapter
-                // checks the run with the admission, and again before it writes the abort.
+                // checks the run with the admission, and withdraws the abort if the run
+                // ends before it is written.
                 session.abort_run(request, settled).map_err(|e| match e {
                     pi::PiError::InvalidState => SessionError::NoActiveTurn,
                     e => e.into(),
@@ -863,7 +865,7 @@ impl SessionEvents {
         loop {
             let event = match &self.receiver {
                 Receiver::Codex(events) => self.codex(events.recv_until(deadline)?),
-                Receiver::Acp(events) => self.acp(events.recv_until(deadline)?),
+                Receiver::Acp(events) => self.acp(events.recv_queued_until(deadline)?),
                 Receiver::Claude(events) => self.claude(events.recv_until(deadline)?),
                 Receiver::Pi(events) => self.pi(events.recv_until(deadline)?),
             };
@@ -1026,14 +1028,15 @@ impl SessionEvents {
         ))
     }
 
-    fn acp(&self, event: acp::AcpEvent) -> Option<SessionEvent> {
+    fn acp(&self, queued: acp::QueuedEvent) -> Option<SessionEvent> {
+        let acp::QueuedEvent { event, response } = queued;
         let mut state = lock(&self.core.state);
         let (scope, known) = self.scope(&mut state, &event.portable);
         let method = event.portable.native_method.as_str();
         let replayed = state.acp_load.is_some() && method == "session/update";
         // Only a response: the agent numbers its own requests separately, so one of them
         // can carry the method and ID of a request that this client has outstanding.
-        if event.response
+        if response
             && method == "session/load"
             && state
                 .acp_load
@@ -1044,8 +1047,7 @@ impl SessionEvents {
         }
         let mut end = None;
         if let (Some(Turn::Acp { request }), Adapter::Acp(client)) = (&state.turn, &*self.adapter) {
-            if event.response && method == "session/prompt" && is_request(&event.portable, request)
-            {
+            if response && method == "session/prompt" && is_request(&event.portable, request) {
                 end = Some(match &event.portable.kind {
                     EventKind::TurnCompleted { status } => (*status, false),
                     // Only a native error response has no stop reason. The request stays
@@ -1092,13 +1094,17 @@ impl SessionEvents {
             _ => None,
         };
         let mut turn_end = None;
-        if let (EventKind::TurnCompleted { status }, Some(Turn::Claude { after, .. })) =
+        if let (EventKind::TurnCompleted { status }, Some(Turn::Claude { before, .. })) =
             (&event.portable.kind, &state.turn)
         {
-            // Claude's results name no message. One that the adapter had read before it
-            // admitted this turn's message (while idle, such as a background task's, and
-            // only read here now) can't be this turn's end.
-            if after.is_none_or(|after| event.portable.context.seq > after) {
+            // Claude's results name no message. One that the adapter read before it
+            // admitted this turn's message, or while the message still waited to be
+            // written (such as a background task's, only read here now), can't be this
+            // turn's end. The adapter records that before it publishes the result.
+            if before
+                .last()
+                .is_none_or(|before| event.portable.context.seq > before)
+            {
                 let status = *status;
                 turn_end = Some(state.end_turn(status, false));
             }

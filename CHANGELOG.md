@@ -66,7 +66,9 @@ format. Versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   With `tools`, a launch whose MCP connections were prepared for another backend than
   `McpBackend::Pi` is refused before spawning. The records are made up after Pi 1.8.0's
   documents and type definitions (`pi::PROTOCOL_REVISION`) and tested against a fake
-  peer; no Pi process was run.
+  peer; no Pi process was run. A command whose write misses its deadline ends the session
+  with `Failure::DeadlineExceeded` whether the transport's deadline worker or the adapter
+  notices first; `WriteFailed` is only for other write failures.
 - `session` hardening: `SessionEvents::recv_until` takes `&mut self`, like the async
   receives, so events reach the turn state in order. `interrupt` returns `NoActiveTurn`
   until an ACP or Claude prompt has been written, so it can't arrive before the prompt.
@@ -84,7 +86,8 @@ format. Versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   - **A Pi `interrupt`** returns `NoActiveTurn` unless the active run is the one that this
     turn's prompt started. Pi's abort names no run, so it could stop an extension's run
     while the turn's prompt was still unanswered or refused. The run is now checked
-    together with the abort's admission and again before the abort is written
+    together with the abort's admission, and an abort that is still unwritten is
+    withdrawn in the same step that records the run's end
     (`pi::PiSession::abort_run`), so an abort that waited never stops a later run. Once
     it's written, Pi still stops whichever run is active when it reads it.
   - **`TurnEnd::rejected` for ACP no longer depends on when events are read.** The ACP
@@ -117,14 +120,24 @@ format. Versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
     Results name no message, and the facade took the next one that the host read. A
     result that was queued while the session was idle, such as a background task's, and
     read only after `send`, ended the new turn at once and admitted another `send` while
-    the prompt was still running. The Claude adapter now notes the last result that it had
-    read when it admitted the message, and the facade takes only a later one.
+    the prompt was still running. So did a result that still waited in the adapter's
+    receiver, or arrived while the message waited to be written. The Claude adapter now
+    routes the lines that already wait in its receiver before it writes a message, and
+    notes the last result that it read before the transport's writer took the message;
+    the facade takes only a later one. **A line that waits there when a message is sent is
+    now handled before the message is written**, also for `claude::ClaudeSession::send`:
+    a wrong session ID among them ends the session with the message unwritten.
   - **An ACP agent's own request no longer ends a turn or a history replay.** The facade
     matched the `session/prompt` and `session/load` responses by method and request ID
     only, and an agent's request can carry both: the two directions number their requests
     separately. Such a request ended the turn as `Failed` while the adapter still waited
-    for the real response. `AcpEvent` now marks responses for the facade, with or
-    without native envelopes.
+    for the real response. The ACP adapter now marks responses for the facade beside the
+    event, with or without native envelopes; `acp::AcpEvent` keeps its three public
+    fields, so it can still be built and matched without `..`.
+  - **A Codex turn that ended before its `turn/start` response keeps its own status.**
+    The facade read that status from the latest terminal turn, so another turn's late
+    `turn/completed` in between made it `Unknown`. The Codex adapter now keeps each
+    terminal turn's status until the next start.
   - **A Pi run that ends on a terminating tool call is `Completed`**, not `Unknown`. When
     every result of a run's last tool batch says `terminate`, as a final
     structured-output tool's does, Pi skips the follow-up response, so the last assistant
@@ -141,7 +154,10 @@ format. Versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   abort whose run ended before its write is never written: its ticket settles with the
   new `pi::Outcome::RunEnded`. That holds until the transport's writer takes the abort: one
   that already waits in the transport's queue behind another write is withdrawn there,
-  instead of being written into a later run. `abort` still stops whichever run is active.
+  instead of being written into a later run. The withdrawal is part of the step that
+  records the run's `agent_settled`, before `Snapshot::running` changes or the event is
+  published, so the writer can't take the abort once the run's end can be seen. `abort`
+  still stops whichever run is active.
 - `pi::PiSession::close` returns with every ticket settled even when it races another
   close or the session's own failure. The second caller returned at once, before the
   first had settled them. A request that a close settled as `NotSent` is never written

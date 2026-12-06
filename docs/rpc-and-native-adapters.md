@@ -521,11 +521,12 @@ is active, including one that an extension started.
 
 If only your own prompt's run may be stopped, use `abort_run(prompt_id, deadline)` with
 the prompt's `Ticket::id`. It's admitted only while `Snapshot::run_prompt` names that
-prompt (`PiError::InvalidState` otherwise), and the adapter checks the run again after
-each of Pi's records until the transport's writer takes the abort. If the run has ended by
-then, it writes nothing, and the ticket settles as `Outcome::RunEnded`. That includes an
-abort that already waits in the transport's queue behind another write that the pipe holds
-up: the adapter withdraws it there. Checking `run_prompt` yourself and then calling
+prompt (`PiError::InvalidState` otherwise). If the run's `agent_settled` arrives before
+the transport's writer has taken the abort, the adapter writes nothing, and the ticket
+settles as `Outcome::RunEnded`. It withdraws the abort in the same step that records the
+run's end, before `Snapshot::running` changes or the record's event is published, so no
+later run can get it. That includes an abort that already waits in the transport's queue
+behind another write that the pipe holds up: the adapter withdraws it there. Checking `run_prompt` yourself and then calling
 `abort` doesn't give you that: the run can end, and an extension's can start, between the
 two calls or while the abort waits for the pipe.
 
@@ -585,8 +586,9 @@ run), `pending_requests` 16 / 32 MiB, `control_capacity` 8 / 32 MiB, `dialogs` 8
 All of them are checked before spawning.
 
 `Failure` is sticky and readable without events: `Closed`, `Eof`, `Transport(detail)` (an
-oversized or invalid UTF-8 record, for example), `WriteFailed`, `DeadlineExceeded` (a command
-not written and answered by its deadline), `ConsumerLagged` (unread or dropped events),
+oversized or invalid UTF-8 record, for example), `WriteFailed` (a write that failed for
+another reason than its deadline), `DeadlineExceeded` (a command not written and answered
+by its deadline, whether the transport or the adapter notices first), `ConsumerLagged` (unread or dropped events),
 `Overloaded`, `Protocol` (a record that isn't a JSON object, a response without an ID, such
 as Pi's parse error, a response that doesn't match its command, or an invalid dialog) and
 `SessionMismatch`. Once Pi's input has closed, new commands return

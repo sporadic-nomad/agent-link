@@ -395,10 +395,10 @@ impl Input {
 
 /// A write queue without a writer thread, for adapter tests that decide when the writer
 /// claims a line.
-#[cfg(all(test, feature = "pi"))]
+#[cfg(all(test, any(feature = "pi", feature = "claude")))]
 pub(crate) struct QueueForTest(Input);
 
-#[cfg(all(test, feature = "pi"))]
+#[cfg(all(test, any(feature = "pi", feature = "claude")))]
 impl QueueForTest {
     pub(crate) fn new(max_lines: usize) -> Self {
         Self(Input::new(RpcLimits {
