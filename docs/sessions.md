@@ -444,6 +444,10 @@ approvals: its extensions' questions are [dialogs](#dialogs-pi).
   whose turn has ended (on every protocol, from the receive that returns the turn's end),
   for one that the agent cancelled, and for an expired one. An
   expired Codex token also ends its connection, as the Codex adapter does.
+- **Answer a request before its turn ends.** One that its turn left unanswered is still
+  pending in the adapter: unless the agent withdraws it, it expires and ends the connection
+  like any unanswered request. Only the native token (`approval.native()`) can still
+  answer it, because the adapters don't check the turn.
 - **Dropping a token sends nothing.** The request stays pending until it expires.
 - A full reply queue returns `Transport(Error::QueueFull)` and leaves the token usable.
 - `request()` returns the native request's parameters: Codex's `params`, ACP's `params`

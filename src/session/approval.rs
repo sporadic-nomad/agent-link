@@ -104,6 +104,10 @@ pub enum NativeApproval {
 /// one native claim: once a reply is admitted, every clone is stale. An ended session,
 /// the end of the request's turn, the agent's own cancellation or expiry also make it
 /// stale. Dropping it sends nothing. Answers don't wait for the pipe.
+///
+/// **A request that its turn left unanswered is still pending in the adapter.** Unless the
+/// agent withdraws it, it expires and ends the connection as any unanswered request does
+/// ([`ApprovalPolicy::Surface`]), and only [`native`](Self::native) can still answer it.
 #[derive(Clone)]
 pub struct SessionApproval {
     native: NativeApproval,
@@ -161,7 +165,8 @@ impl SessionApproval {
     }
 
     /// The native token, for provider-specific answers. Using it bypasses this type's
-    /// decision rules, not the adapter's own checks.
+    /// decision rules and its turn check, not the adapter's own checks: the adapter still
+    /// accepts an answer after the request's turn has ended, until the request expires.
     pub fn native(&self) -> &NativeApproval {
         &self.native
     }
