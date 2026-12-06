@@ -206,7 +206,7 @@ order and bounds are the adapter's.
 request charged until its dispatcher has released it, shortly after the request's ticket
 settles. The handshake's second request (Codex `thread/start` or `thread/resume`, ACP
 `session/new`, `session/resume` or `session/load`) and the identity check after a
-[handled Pi prompt](#when-a-turn-ends) wait for a slot within their deadline instead of
+[handled Pi prompt](#when-a-turn-ends), or one without a known disposition, wait for a slot within their deadline instead of
 failing. The Pi check never waits in your receive: if it finds the budget full, a second
 short-lived thread waits for the slot. `send` itself never waits: with a full budget it
 returns `Transport(Error::QueueFull)`, and you can send again.
@@ -271,16 +271,20 @@ receives that event**, so `send` stays `Busy` until then.
 - **Pi's `agent_end` isn't the end.** Pi can retry or continue in the same run after it
   (`willRetry`), and a later `agent_start` in that run isn't a new turn. Only
   `agent_settled` ends the run.
-- **A Pi prompt that starts no run ends at its response.** `queued` means Pi queued it into
-  a run that this turn didn't start, so the facade doesn't wait for a run that may never
-  come, and doesn't report it as `Completed`. A run that an extension starts after
+- **A Pi prompt that starts no run ends at its response, or at its identity check.**
+  `queued` means Pi queued it into a run that this turn didn't start, so the facade doesn't
+  wait for a run that may never come, and doesn't report it as `Completed`. A `handled`
+  response, and one without a disposition that the adapter knows, end the turn once the
+  identity check below has succeeded; the latter as `Unknown`. A run that an extension starts after
   `handled` arrives outside any turn; Pi refuses a `send` while it runs, which ends that
   turn as `Failed`, and `interrupt` never aborts that run.
 - **Until a handled Pi prompt's identity check succeeds, nothing is the root's reply.** An
   extension command can switch sessions and write text before Pi answers its prompt as
   `handled`. So from the prompt's write until its response, and after a `handled`
   response until the facade's `get_state` shows the same session, events name no session
-  (`portable.context.session_id` is `None`) and [`reply()`](#reply-text) is `None`.
+  (`portable.context.session_id` is `None`) and [`reply()`](#reply-text) is `None`. A
+  response without a disposition that the adapter knows (missing, or a value it doesn't
+  know) gets the same check: nothing shows that no command ran.
   **Don't save their text to this session's conversation.** If the session changed, the
   stream then closes with `SessionFailure::Protocol`. A prompt that starts a run is
   answered before the run's first record, so an ordinary turn loses nothing.
@@ -912,15 +916,16 @@ rest of its limits.
   Claude never reports `Interrupted` (check `interrupt_requested`) and never sets
   `rejected`.
 - A resumed Claude session can send its first message before its ID is confirmed.
-- A Pi prompt that Pi queues or reports without a known disposition ends its turn at the
-  response, as `Unknown`; its run, if one follows, arrives outside any turn. So does a run
-  that an extension starts.
-- Pi text that arrives while a prompt is unanswered, or between a handled prompt and its
-  identity check, has no `reply()`, also when the session didn't change. The identity
-  check is one `get_state`: a session that an extension switches after answering it isn't
-  noticed until the next handled prompt. A prompt sent through `Session::native` beside
-  the facade's turn extends that time, and after a handled one, text has no `reply()`
-  until a `get_state` that you send yourself has matched.
+- A Pi prompt that Pi queues ends its turn at the response, and one that it reports
+  without a known disposition at its identity check, both as `Unknown`; its run, if one
+  follows, arrives outside any turn. So does a run that an extension starts.
+- Pi text that arrives while a prompt is unanswered, or between a handled prompt (or one
+  without a known disposition) and its identity check, has no `reply()`, also when the
+  session didn't change. The identity check is one `get_state`: a session that an
+  extension switches after answering it isn't noticed until the next such prompt. A
+  prompt sent through `Session::native` beside the facade's turn extends that time, and
+  after a handled one, text has no `reply()` until a `get_state` that you send yourself
+  has matched.
 - After a Codex, Claude or Pi acknowledgement, nothing bounds a turn; use `interrupt` or
   `close`. An ACP turn ends the connection after the turn timeout, and so does a Pi abort
   that isn't answered within it.

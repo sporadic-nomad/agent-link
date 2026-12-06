@@ -94,8 +94,9 @@
 //! # Threads and locks
 //!
 //! Each adapter keeps its dispatcher thread; the facade adds the helper thread above.
-//! Only one case adds another short-lived one: a handled Pi prompt whose identity check
-//! finds the adapter's request budget full, which waits there for a slot instead of in the
+//! Only one case adds another short-lived one: a Pi prompt whose identity check (after a
+//! handled prompt, or one whose disposition the adapter doesn't know) finds the adapter's
+//! request budget full, which waits there for a slot instead of in the
 //! receive. The facade's own lock is taken before an adapter's and never during blocking
 //! I/O, a wait or a host callback; adapters never take it. Events are mapped as they are
 //! received, so their order and bounds are the adapter's. Mapping a text event digests at
@@ -259,13 +260,14 @@ enum Turn {
     },
     /// The `prompt` request; once its response says that a run started, that run's
     /// `agent_settled`. A handled prompt started no run, but an extension command can have
-    /// switched sessions: `recheck` is then the `get_state` request whose response ends
-    /// the turn, after the adapter has compared the identity. `failure` says whether Pi
-    /// reported that the command's handler failed.
+    /// switched sessions, and so can a prompt whose disposition the adapter doesn't know:
+    /// `recheck` is then the `get_state` request whose response ends the turn, after the
+    /// adapter has compared the identity, with the status in `checked`. That's `Failed`
+    /// when Pi reported that a handled command's handler failed.
     Pi {
         request: String,
         started: bool,
-        failure: pi::CommandFailure,
+        checked: CompletionStatus,
         recheck: Option<String>,
     },
 }
@@ -711,7 +713,7 @@ impl Session {
             Adapter::Pi(session) => Turn::Pi {
                 request: session.prompt(text, deadline)?.id().to_owned(),
                 started: false,
-                failure: pi::CommandFailure::None,
+                checked: CompletionStatus::Unknown,
                 recheck: None,
             },
         };
@@ -1178,7 +1180,8 @@ impl SessionEvents {
         ))
     }
 
-    /// Asks Pi for its state after a handled prompt; the adapter compares the identity.
+    /// Asks Pi for its state after a prompt that can have switched sessions; the adapter
+    /// compares the identity.
     /// It never waits: the caller holds the facade lock, possibly on a runtime thread.
     fn pi_identity_check(&self) -> Recheck {
         let Adapter::Pi(session) = &*self.adapter else {
@@ -1216,11 +1219,14 @@ impl SessionEvents {
                 Some(Turn::Pi {
                     request,
                     started,
-                    failure,
+                    checked,
                     recheck,
                 }),
                 Some(response),
             ) if response.id == *request => {
+                // The status that the turn ends with once `get_state` has shown the same
+                // identity, for a prompt that can have run an extension command.
+                let mut check = None;
                 end = match (response.success, response.disposition) {
                     // Refused, and no run started. Never `rejected`, which says that
                     // nothing happened: Pi runs extensions' input handlers before it
@@ -1232,42 +1238,52 @@ impl SessionEvents {
                         None
                     }
                     // An extension command or input handler consumed it: no run started.
-                    // The command can also have switched sessions, so the turn ends only
-                    // once `get_state` has shown the same identity. Until then the
-                    // adapter's events name no session, and none is the root's reply.
+                    // Pi answers a command whose handler failed as handled too. A failure
+                    // that can be another prompt's leaves the status unknown; that needs
+                    // a prompt sent beside this turn's, through the native adapter.
                     (true, Some(PromptDisposition::Handled)) => {
-                        *failure = response.command_failure;
-                        match self.pi_identity_check() {
-                            Recheck::Admitted(id) => *recheck = Some(id),
-                            Recheck::Full(deadline) => later = Some(deadline),
-                            Recheck::Refused => broken = true,
-                        }
+                        check = Some(match response.command_failure {
+                            pi::CommandFailure::Reported => CompletionStatus::Failed,
+                            pi::CommandFailure::Indeterminate => CompletionStatus::Unknown,
+                            _ => CompletionStatus::Completed,
+                        });
                         None
                     }
-                    // Queued into a run that this turn didn't start, or a disposition that
-                    // the adapter doesn't know: never read as started.
-                    (true, _) => Some((CompletionStatus::Unknown, false)),
+                    // Queued into a run that this turn didn't start: never read as
+                    // started, and no command ran.
+                    (true, Some(PromptDisposition::Queued)) => {
+                        Some((CompletionStatus::Unknown, false))
+                    }
+                    // A disposition that the adapter doesn't know: never read as started,
+                    // and nothing shows that no command ran.
+                    (true, _) => {
+                        check = Some(CompletionStatus::Unknown);
+                        None
+                    }
                 };
+                // The command can have switched sessions, so the turn ends only once
+                // `get_state` has shown the same identity. Until then the adapter's events
+                // name no session, and none is the root's reply.
+                if let Some(status) = check {
+                    *checked = status;
+                    match self.pi_identity_check() {
+                        Recheck::Admitted(id) => *recheck = Some(id),
+                        Recheck::Full(deadline) => later = Some(deadline),
+                        Recheck::Refused => broken = true,
+                    }
+                }
             }
             (
                 Some(Turn::Pi {
                     recheck: Some(check),
-                    failure,
+                    checked,
                     ..
                 }),
                 Some(response),
             ) if response.id == *check => {
                 // A changed identity never gets here: the adapter fails the session first.
                 if response.success {
-                    // Pi answers a command whose handler failed as handled too. A failure
-                    // that can be another prompt's leaves the status unknown; that needs
-                    // a prompt sent beside this turn's, through the native adapter.
-                    let status = match *failure {
-                        pi::CommandFailure::Reported => CompletionStatus::Failed,
-                        pi::CommandFailure::Indeterminate => CompletionStatus::Unknown,
-                        _ => CompletionStatus::Completed,
-                    };
-                    end = Some((status, false));
+                    end = Some((*checked, false));
                 } else {
                     broken = true;
                 }
@@ -1357,7 +1373,7 @@ fn is_request(portable: &EventV1, id: &str) -> bool {
 /// A turn that the agent refused: it never started.
 const REJECTED: (CompletionStatus, bool) = (CompletionStatus::Failed, true);
 
-/// How the identity check of a handled Pi prompt was admitted.
+/// How the identity check of a Pi prompt that can have run a command was admitted.
 enum Recheck {
     /// The `get_state` request's ID.
     Admitted(String),

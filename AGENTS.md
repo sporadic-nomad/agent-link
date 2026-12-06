@@ -11,7 +11,7 @@ The public `portable` module exposes versioned native-event projections (current
 `pi::PiSession` speaks Pi's RPC mode: commands correlated by ID, runs that end at
 `agent_settled`, an identity bound by `get_state` and checked exactly on resume (its
 events name no session while an extension command can have switched it: a prompt
-unanswered, or handled without a later matching `get_state`),
+unanswered, or handled or of unknown disposition without a later matching `get_state`),
 single-use extension dialog answers, and run-scoped aborts (`abort_run`) that are never
 written once their run has ended. The Pi profile declares `RpcProtocol::PiRpc`.
 The optional `session` facade (`session::Session`) gives one code path over those four

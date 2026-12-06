@@ -37,8 +37,8 @@ pub enum SessionFailure {
     /// unknown. Claude's expired approvals end with this too: its adapter doesn't tell them
     /// apart.
     ///
-    /// On every protocol, whether the adapter or the transport's deadline worker noticed
-    /// first: the Codex, ACP and Claude adapters report the worker's
+    /// On every protocol, whether the adapter, the transport's admission or its deadline
+    /// worker noticed first: the Codex, ACP and Claude adapters report the worker's
     /// [`RpcTransportError::WriteDeadlineExceeded`] as a transport failure, which stays
     /// readable through [`Session::native`](super::Session::native).
     #[error("session deadline exceeded")]

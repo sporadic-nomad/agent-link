@@ -71,7 +71,10 @@ format. Versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   notices first, also when the transport's `WriteDeadlineExceeded` error is read first;
   `WriteFailed` is only for other write failures. `dialog_bytes` and `event_bytes` count
   every copy of an ID that the adapter keeps, such as a dialog's in its registry key and
-  in its token.
+  in its token. `Debug` of `pi::Resume` shows neither its session ID nor its file, which
+  are launch arguments, and `Debug` of `pi::Dialog` and `pi::Ticket` leaves out the
+  dialog's ID, which is Pi's: read them with `Resume::session_id`, `Dialog::request_id`
+  and `Ticket::id`.
 - `session` hardening: `SessionEvents::recv_until` takes `&mut self`, like the async
   receives, so events reach the turn state in order. `interrupt` returns `NoActiveTurn`
   until an ACP or Claude prompt has been written, so it can't arrive before the prompt.
@@ -161,10 +164,14 @@ format. Versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
     and after a `handled` response until a `get_state` that was sent after it reports the
     bound session again; one that was already on its way settles nothing. `started`,
     `queued` and refused prompts ran no command, so events after those responses are
-    named again, and a run's own events always are. The facade gives no `reply()` for an
-    unnamed Pi event. **Hosts of `pi::PiSession` must send `get_state` after a handled
-    prompt** to get named events again, and text of the same session that arrived in
-    that time has no `reply()`.
+    named again, and a run's own events always are. **A successful response without a
+    disposition that the adapter knows (`PromptDisposition::Unknown`) is treated like
+    `handled`**: it shows nothing about what ran, and a Pi that names the disposition
+    otherwise, or not at all, can have run a command that switched sessions. The facade
+    gives no `reply()` for an unnamed Pi event, and ends such a turn as `Unknown` only
+    after its identity check. **Hosts of `pi::PiSession` must send `get_state` after a
+    handled or unknown prompt** to get named events again, and text of the same session
+    that arrived in that time has no `reply()`.
   - **Readiness can't report a failure after a turn was admitted.** The handshake made
     the session ready and settled the `ReadyTicket` in two steps, so a `send` and a
     `close` on other threads could come between them: the turn was admitted and every
@@ -191,8 +198,11 @@ format. Versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
     either way. `Session::failure`, `SessionError::Closed`, readiness and reply tickets
     (Claude's too, which now keep the session's transport detail) and the public
     `From<codex::Failure>` and `From<acp::Failure>` mappings all read it as a deadline.
-    `SessionFailure::Transport` never holds that error now; the adapters' own failures,
-    through `Session::native`, are unchanged.
+    `SessionFailure::Transport` never holds that error now; the adapters' own failures
+    for it, through `Session::native`, are unchanged. A deadline that passes between the
+    adapter's check and the transport's admission of the write, which the transport then
+    refuses, is `DeadlineExceeded` too: it was `WriteFailed` for Codex and ACP and
+    `Transport(None)` for Claude (see Fixed).
   - **A Pi dialog can hold up `send`'s acknowledgement**, which the guide and rustdoc
     now say. An extension's input handler or command can ask before Pi answers `prompt`,
     which Pi does only once the dialog is resolved, so a short `send` deadline ends the
@@ -236,8 +246,9 @@ format. Versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   read as one is refused at spawn). A turn ends at the `agent_settled` of the run that its
   prompt started (`Interrupted` when `aborted`, else Pi's own stop-reason rule), never at
   an `agent_end` that Pi follows with a retry; a prompt that starts no run ends at its
-  response, `Completed` for `handled` and `Unknown` for `queued` or an unknown
-  disposition, and a `success: false` response is `Failed`, never `rejected`. `interrupt`
+  response, `Unknown` for `queued`, or at the identity check that follows it, `Completed`
+  for `handled` and `Unknown` for an unknown disposition, and a `success: false` response
+  is `Failed`, never `rejected`. `interrupt`
   sends `abort` only once the run has started (`NoActiveTurn` before); because Pi answers an abort only
   after the run settles, `interrupt`'s deadline is only checked there, and the turn
   timeout bounds the abort instead. Pi's extension dialogs arrive in the new
@@ -254,6 +265,15 @@ format. Versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### Fixed
 
+- **A Codex, ACP or Claude request whose deadline passes just before the transport admits
+  its write** now ends the session with the adapter's deadline failure
+  (`codex::Failure::DeadlineExceeded`, `acp::Failure::DeadlineExceeded`,
+  `claude::Failure::Deadline`), as when the adapter's own check sees it first. The
+  transport refuses such a write with `InvalidInput`, and the adapters reported
+  `WriteFailed` (Codex, ACP) or `Transport` (Claude), so the same missed deadline ended
+  the session either way, depending on scheduling. The Pi adapter already did this. A
+  Claude frame that the transport refused for any reason now settles with
+  `may_have_been_written: false`, as it was never written.
 - The default `claude::Limits` are valid on 32-bit targets, and so are the new
   `pi::Limits`. Byte budgets were capped as if they were multiplied, so Claude's 32 MiB
   budgets (and Pi's 64 MiB event budget) exceeded the cap by one byte there, and every

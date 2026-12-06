@@ -247,6 +247,11 @@ fn dispatch(
             }
             Err(_) => {
                 pending.dispatched = false;
+                // The transport refuses a line whose deadline passed after this pass's
+                // maintenance: the same failure as when maintenance sees it.
+                if deadline <= Instant::now() {
+                    return Err(Failure::DeadlineExceeded);
+                }
                 return Err(Failure::WriteFailed);
             }
         }

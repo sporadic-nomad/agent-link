@@ -40,7 +40,9 @@ pub struct TurnEnd {
     /// is `Completed` when an extension handled it, `Failed` when Pi reported that the
     /// extension command's handler failed (Pi answers that prompt as handled too) or when
     /// Pi refused the prompt (`success: false`), and `Unknown` for any other disposition.
-    /// `Completed` there means only that Pi reported no failure of the command.
+    /// `Completed` there means only that Pi reported no failure of the command. A handled
+    /// prompt's turn, and one whose disposition the adapter doesn't know, ends only once
+    /// the facade's `get_state` has shown the same session: see [`SessionEvent::reply`].
     pub status: CompletionStatus,
     /// The agent refused the turn with a native error, so it never started: Codex's error
     /// response to `turn/start`, or ACP's error response to `session/prompt` when the
@@ -146,8 +148,9 @@ impl SessionEvent {
     /// known (see [`Scope::Root`]) and for replayed history: read those from `portable`.
     ///
     /// **Also `None` for Pi text whose session isn't confirmed:** while a prompt is
-    /// unanswered, and after a prompt that an extension handled until the facade's
-    /// `get_state` has shown the same session, which is that turn's end. An extension
+    /// unanswered, and after a prompt that an extension handled, or that Pi answered
+    /// without a disposition that the adapter knows, until the facade's `get_state` has
+    /// shown the same session, which is that turn's end. An extension
     /// command can switch sessions and write text before Pi answers its prompt, and that
     /// text is the other session's; if it was, the session then ends with
     /// [`SessionFailure::Protocol`](super::SessionFailure::Protocol) instead of the turn.

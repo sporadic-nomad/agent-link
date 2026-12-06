@@ -442,6 +442,41 @@ fn refused_write_drains_already_queued_response_before_eof() {
         12
     );
 }
+/// The transport refuses a line whose deadline passed after the dispatcher's check and
+/// before the admission. That is the frame's missed deadline, as when that check sees it.
+/// Any other refusal of an unexpired frame is a transport failure. Either way, nothing was
+/// written.
+#[test]
+fn a_deadline_that_passes_before_admission_is_a_missed_deadline() {
+    for (expire, failure) in [(true, Failure::Deadline), (false, Failure::Transport)] {
+        let shared = shared(Limits::default(), None);
+        let soon = Instant::now() + Duration::from_millis(20);
+        let ticket = shared
+            .enqueue(
+                Action::Initialize,
+                json!({"subtype":"initialize"}),
+                if expire { soon } else { deadline() },
+                true,
+            )
+            .unwrap();
+        let (_tx, rx) = crossbeam_channel::bounded::<RpcEvent>(1);
+        let mut writes = 0;
+        run_loop(Arc::clone(&shared), rx, |_, deadline| {
+            writes += 1;
+            if expire {
+                std::thread::sleep(deadline.saturating_duration_since(Instant::now()));
+            }
+            Err(Error::InvalidInput("refused".into()))
+        });
+        assert_eq!(writes, 1, "{failure:?}");
+        assert_eq!(lock(&shared.state).snapshot.failure, Some(failure));
+        assert!(matches!(
+            &*ticket.outcome().unwrap(),
+            Outcome::Failed { failure: seen, may_have_been_written: false } if *seen == failure
+        ));
+    }
+}
+
 #[test]
 fn failed_write_and_stdin_error_drain_native_response_before_eof() {
     let shared = shared(Limits::default(), None);

@@ -41,6 +41,7 @@
 //! | `hold` | Pi: a `handled` prompt that Pi answers only once [`RELEASE`] exists |
 //! | `midfail` | ACP: text `partial`, then an error response to the prompt |
 //! | `switch` | Pi: a `handled` prompt whose extension command switched sessions, so every later `get_state` names another one |
+//! | `switchquiet` | Pi: as `switch`, but the prompt's response has no disposition |
 //! | `switchtext` | Pi: as `switch`, but the other session writes the text `other` before Pi answers the prompt, and `more` after it |
 //! | `chatty` | Pi: a `handled` prompt whose extension command writes the text `aside` in the same session before Pi answers the prompt |
 //! | `foreign` | Claude: three results that aren't the message's (one names another message in its list, one names another alone, one has an empty list), then the text `own` and a result that lists the message beside another |
@@ -848,6 +849,10 @@ impl Pi {
             "switch" => {
                 self.switched = true;
                 return pi_response(request, json!({"disposition": "handled"}));
+            }
+            "switchquiet" => {
+                self.switched = true;
+                return pi_response(request, json!({}));
             }
             // The command switches sessions, and the other session writes before and
             // after the command returns.

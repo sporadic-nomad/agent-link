@@ -773,17 +773,11 @@ fn a_switched_session_is_never_named_as_the_bound_one() {
     assert!(none_left(&shared));
 }
 
-/// Only a handled prompt leaves the doubt. A response that says that a run started, that
-/// the prompt was queued or that Pi refused it shows that no command ran, so the events
-/// after it name the session again.
+/// A response that says that a run started, that the prompt was queued or that Pi refused
+/// it shows that no command ran, so the events after it name the session again.
 #[test]
 fn a_prompt_that_ran_no_command_leaves_the_session_named() {
-    for name in [
-        "prompt_started",
-        "prompt_queued",
-        "prompt_refused",
-        "prompt_future",
-    ] {
+    for name in ["prompt_started", "prompt_queued", "prompt_refused"] {
         let shared = shared();
         let (_, bound) = get_state(&shared, 0, "bound", None);
         bound.unwrap();
@@ -816,6 +810,56 @@ fn a_prompt_that_ran_no_command_leaves_the_session_named() {
             "{name}"
         );
     }
+}
+
+/// A successful prompt without a disposition that this adapter knows, or with none, shows
+/// nothing about what ran: it can be a handled prompt's from a Pi that names it otherwise.
+/// So it leaves the same doubt as a handled one. The events after it name no session until
+/// a `get_state` that was written after it matches, and another session ends the session.
+#[test]
+fn a_prompt_without_a_known_disposition_leaves_the_doubt() {
+    let mut missing = answer("prompt_started", "");
+    missing.as_object_mut().unwrap().remove("data");
+    let mut empty = answer("prompt_started", "");
+    empty["data"] = json!({});
+    let future = answer("prompt_future", "");
+    for (case, response) in [("future", future), ("missing", missing), ("empty", empty)] {
+        for switched in [false, true] {
+            let shared = shared();
+            let (_, bound) = get_state(&shared, 0, "bound", None);
+            bound.unwrap();
+            recv(&shared);
+            let prompt = command(&shared, Command::Prompt).unwrap();
+            written(&shared);
+            let mut response = response.clone();
+            response["id"] = json!(prompt.id());
+            let disposition = prompt_disposition(&shared, 1, &response);
+            assert_eq!(disposition, Some(PromptDisposition::Unknown), "{case}");
+            assert_eq!(named(&shared, 2, &text_delta()), None, "{case}");
+            assert_eq!(snapshot(&shared).session_id.as_deref(), Some("bound"));
+            if switched {
+                let (_, other) = get_state(&shared, 3, "other", None);
+                assert_eq!(other, Err(Failure::SessionMismatch), "{case}");
+                assert!(none_left(&shared), "{case}");
+                continue;
+            }
+            let (_, same) = get_state(&shared, 3, "bound", None);
+            same.unwrap();
+            let event = recv(&shared);
+            assert_eq!(event.portable.context.session_id.as_deref(), Some("bound"));
+            assert_eq!(named(&shared, 4, &text_delta()).as_deref(), Some("bound"));
+            assert!(snapshot(&shared).failure.is_none(), "{case}");
+        }
+    }
+}
+
+/// Feeds a prompt's response, and returns its event's disposition after checking that the
+/// event names no session.
+fn prompt_disposition(shared: &Arc<Shared>, seq: u64, record: &Value) -> Option<PromptDisposition> {
+    feed(shared, seq, record).unwrap();
+    let event = recv(shared);
+    assert_eq!(event.portable.context.session_id, None);
+    event.response.unwrap().disposition
 }
 
 #[test]
@@ -935,8 +979,15 @@ fn launch_arguments_that_choose_a_session_are_refused_without_their_value() {
     ] {
         assert!(check_launch(&plain, Some(&bad), limits).is_err());
     }
-    let debug = format!("{:?}", Resume::file("id", "/home/s3cret/s.jsonl"));
-    assert!(!debug.contains("s3cret"), "{debug}");
+    // Both are launch arguments: `Debug` keeps neither.
+    for resume in [
+        Resume::file("s3cret-id", "/home/s3cret/s.jsonl"),
+        Resume::id("s3cret-id"),
+    ] {
+        let debug = format!("{resume:?}");
+        assert!(!debug.contains("s3cret"), "{debug}");
+        assert!(debug.contains("by_file"), "{debug}");
+    }
 }
 
 #[test]
@@ -1646,11 +1697,21 @@ fn each_dialog_takes_its_own_answers_once() {
     }
 
     let cancelled = dialog(&shared, "select");
-    cancelled.cancel().unwrap();
+    let ticket = cancelled.cancel().unwrap();
     let expected =
         json!({"type":"extension_ui_response","id":"fixture-dialog-select","cancelled":true});
     assert_eq!(queued_reply(&shared), expected);
-    assert!(format!("{cancelled:?}").contains("fixture-dialog-select"));
+    // The dialog's ID is Pi's: `Debug` shows the kind and the outcome without it.
+    let debug = format!("{cancelled:?}");
+    assert!(
+        debug.contains("Select") && !debug.contains("fixture-dialog"),
+        "{debug}"
+    );
+    let debug = format!("{ticket:?}");
+    assert!(
+        debug.contains("outcome") && !debug.contains("fixture-dialog"),
+        "{debug}"
+    );
 }
 
 #[test]

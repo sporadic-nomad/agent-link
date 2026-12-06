@@ -19,8 +19,9 @@
 //!   one must repeat it. [`PiSession::spawn_resumed`] adds `--session` and accepts only the
 //!   exact session asked for; nothing else falls back to another session. An extension
 //!   command can switch sessions before Pi answers its prompt, so **events name no session
-//!   while a prompt is unanswered, or after one that Pi answered as handled until a later
-//!   `get_state` matches**: see [`Event::portable`].
+//!   while a prompt is unanswered, or after one that Pi answered as handled or without a
+//!   disposition that this adapter knows, until a later `get_state` matches**: see
+//!   [`Event::portable`].
 //! - **Dialogs.** Each `select`, `confirm`, `input` or `editor` request carries a
 //!   single-use [`Dialog`] with a deadline, after which the adapter cancels it.
 //! - **Failure.** EOF, transport errors, invalid records, unread events and missed
@@ -170,12 +171,15 @@ struct Run {
 /// Whether Pi's session can have changed since a `get_state` last matched the bound one.
 /// An extension command can switch sessions, and Pi answers its prompt as handled only
 /// once the command's handler has returned. So does a prompt that an input handler
-/// consumed, and the response doesn't say which it was.
+/// consumed, and the response doesn't say which it was. A response without a disposition
+/// that this adapter knows can be such a prompt's too, for example from a Pi that names
+/// the disposition otherwise.
 #[derive(Default)]
 struct Doubt {
-    /// Pi answered a prompt as handled, and no `get_state` that was written after that
+    /// Pi answered a prompt as handled, or without a disposition that this adapter knows
+    /// ([`PromptDisposition::Unknown`]), and no `get_state` that was written after that
     /// response was read has matched since.
-    handled: bool,
+    unchecked: bool,
     /// The `get_state` requests that were already on their way when that response was
     /// read. Pi handles commands concurrently and can have answered one of them before
     /// the command switched sessions, so their match confirms nothing. At most the
@@ -199,13 +203,14 @@ impl State {
     /// prompt ([`Doubt`]), and while any prompt is on its way or unanswered, because Pi
     /// can already be running its command. The adapter can't tell an extension command
     /// from any other prompt. A prompt whose response says that a run started, that it was
-    /// queued or that Pi refused it ran no command, and only `handled` leaves the doubt:
-    /// a disposition that this adapter doesn't know doesn't.
+    /// queued or that Pi refused it ran no command. One that Pi answered as handled, or
+    /// without a disposition that this adapter knows, leaves the doubt: nothing shows that
+    /// it ran no command.
     fn identity_unconfirmed(&self) -> bool {
         let unanswered = |p: &Pending| {
             p.action == Action::Command(Command::Prompt) && p.dispatched && !p.responded
         };
-        self.identity.handled || self.pending.iter().any(unanswered)
+        self.identity.unchecked || self.pending.iter().any(unanswered)
     }
 }
 
@@ -1215,17 +1220,20 @@ fn response(shared: &Shared, record: &Record) -> Result<(), Failure> {
             match sent {
                 Command::GetState => {
                     matches = bind(shared, &mut state, &frame["data"])?;
-                    // Written after the last handled prompt's response was read, so Pi
-                    // read it after that command had returned.
+                    // Written after the last doubtful prompt's response was read, so Pi
+                    // read it after that prompt's command, if any, had returned.
                     if matches && !was_early {
-                        state.identity.handled = false;
+                        state.identity.unchecked = false;
                     }
                 }
                 Command::Prompt => {
                     let prompt = PromptDisposition::from_data(&frame["data"]);
                     disposition = Some(prompt);
-                    if prompt == PromptDisposition::Handled {
-                        // The command can have switched sessions: see `Doubt`.
+                    if matches!(
+                        prompt,
+                        PromptDisposition::Handled | PromptDisposition::Unknown
+                    ) {
+                        // A command can have switched sessions: see `Doubt`.
                         let on_its_way = |p: &&Pending| {
                             p.action == Action::Command(Command::GetState)
                                 && p.dispatched
@@ -1234,7 +1242,7 @@ fn response(shared: &Shared, record: &Record) -> Result<(), Failure> {
                         let early = state.pending.iter().filter(on_its_way);
                         let early = early.filter_map(|p| p.id.clone()).collect();
                         state.identity = Doubt {
-                            handled: true,
+                            unchecked: true,
                             early,
                         };
                     }

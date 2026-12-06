@@ -554,17 +554,18 @@ command can switch sessions and write before Pi answers its prompt, so
 
 - while a prompt is on its way or unanswered, because the adapter can't tell an extension
   command from any other prompt;
-- after a prompt that Pi answered as `handled`, until a `get_state` that was sent after
-  that response reports the bound session again.
+- after a prompt that Pi answered as `handled`, or with a disposition that the adapter
+  doesn't know (`PromptDisposition::Unknown`: missing, or a value it doesn't know), until
+  a `get_state` that was sent after that response reports the bound session again.
 
 A response that says `started` or `queued`, or refuses the prompt, shows that no command
-ran, and the events after it name the session again. Pi answers a prompt before its run's
-first record, so a run's own events are named. **After a `handled` prompt, send `get_state`
+ran, and the events after it name the session again. An unknown disposition shows nothing,
+so it is treated as possibly `handled`. Pi answers a prompt before its run's first record,
+so a run's own events are named. **After a `handled` or unknown prompt, send `get_state`
 once its response has arrived, and don't save unnamed events under the bound session's
-ID.** A `get_state` that was already on its way when the handled response arrived settles
+ID.** A `get_state` that was already on its way when that response arrived settles
 nothing: Pi handles commands concurrently and can have answered it before the command
-switched. `Snapshot::session_id` keeps the bound ID throughout. A disposition that the
-adapter doesn't know leaves no doubt.
+switched. `Snapshot::session_id` keeps the bound ID throughout.
 
 `spawn_resumed` appends `--session` with the file or ID last. Prompts and aborts return
 `PiError::InvalidState` until a `get_state` reports exactly that ID (and file). Nothing

@@ -237,7 +237,8 @@ pub enum Failure {
     /// Invalid envelope, duplicate request, or mismatched or missing resume identity.
     #[error("Claude protocol violation")]
     Protocol,
-    /// An operation, approval or check of a resumed ID exceeded its absolute deadline.
+    /// An operation, approval or check of a resumed ID exceeded its absolute deadline,
+    /// also when the transport refused a frame's write for that reason.
     #[error("Claude operation deadline exceeded")]
     Deadline,
     /// A configured queue or approval bound was exceeded.
@@ -1079,7 +1080,19 @@ fn run_loop(
                     draining = true;
                 }
                 Err(_) => {
-                    shared.stop(Failure::Transport);
+                    // A refused admission wrote nothing.
+                    let mut state = lock(&shared.state);
+                    if let Some(p) = state.pending.iter_mut().find(|p| p.id == id) {
+                        p.dispatched = false;
+                    }
+                    drop(state);
+                    // The transport refuses a line whose deadline passed after this
+                    // pass's check: the same failure as when that check sees it.
+                    shared.stop(if deadline <= Instant::now() {
+                        Failure::Deadline
+                    } else {
+                        Failure::Transport
+                    });
                     break;
                 }
             }

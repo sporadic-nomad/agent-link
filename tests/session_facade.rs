@@ -1220,21 +1220,25 @@ fn a_pi_run_ends_only_at_agent_settled() {
     assert_eq!(peer.send_turn("hello"), ("hi".into(), completed()));
 }
 
-/// A prompt that starts no run ends its turn at its response: `Completed` when an extension
+/// A prompt that starts no run ends its turn at a response: `Completed` when an extension
 /// handled it, `Failed` when Pi reported that the extension command's handler threw (Pi
 /// answers that prompt as handled too), `Unknown` when Pi queued it or gave no disposition.
-/// There's nothing to interrupt then.
+/// A queued prompt's turn ends at its own response. The others' end at the identity
+/// check's: a prompt without a disposition can have run a command as well as a handled
+/// one. There's nothing to interrupt then.
 #[test]
 fn a_pi_prompt_without_a_run_ends_at_its_response() {
     let peer = start(RpcProtocol::PiRpc, "session");
     ready(&peer);
-    for (prompt, status) in [
-        ("failed", CompletionStatus::Failed),
+    let checks = || peer.inputs().iter().filter(|i| *i == "get_state").count();
+    for (prompt, status, checked) in [
+        ("failed", CompletionStatus::Failed, true),
         // The command error before it was the earlier prompt's.
-        ("handled", CompletionStatus::Completed),
-        ("queued", CompletionStatus::Unknown),
-        ("unknown", CompletionStatus::Unknown),
+        ("handled", CompletionStatus::Completed, true),
+        ("queued", CompletionStatus::Unknown, false),
+        ("unknown", CompletionStatus::Unknown, true),
     ] {
+        let before = checks();
         peer.session.send(prompt, deadline()).unwrap();
         // No run has started, so no abort is sent.
         assert!(matches!(
@@ -1254,6 +1258,10 @@ fn a_pi_prompt_without_a_run_ends_at_its_response() {
             (status, false, false),
             "{prompt}"
         );
+        // The check's response names the session again; a queued prompt's own names it too.
+        let session = event.portable.context.session_id.as_deref();
+        assert_eq!(session, Some("pi-session"), "{prompt}");
+        assert_eq!(checks() - before, usize::from(checked), "{prompt}");
     }
     assert!(!peer.inputs().contains(&"abort".into()));
     assert_eq!(peer.send_turn("hello"), ("hi".into(), completed()));
@@ -1375,25 +1383,28 @@ fn an_interrupt_never_overtakes_its_prompt() {
     }
 }
 
-/// A handled Pi prompt can be an extension command that switched sessions. The turn ends
-/// only after the identity is checked again, so nothing more is sent to another session.
+/// A handled Pi prompt can be an extension command that switched sessions, and so can one
+/// whose response has no disposition. The turn ends only after the identity is checked
+/// again, so nothing more is sent to another session.
 #[test]
 fn a_pi_session_switch_by_a_handled_command_ends_the_session() {
-    let peer = start(RpcProtocol::PiRpc, "session");
-    ready(&peer);
-    peer.session.send("switch", deadline()).unwrap();
-    assert!(!peer.drain(), "the turn must not end as completed");
-    assert_eq!(peer.session.failure(), Some(SessionFailure::Protocol));
-    assert!(matches!(
-        peer.session.send("hello", deadline()),
-        Err(SessionError::Closed(SessionFailure::Protocol))
-    ));
-    let prompts = peer
-        .inputs()
-        .iter()
-        .filter(|line| *line == "prompt")
-        .count();
-    assert_eq!(prompts, 1, "{:?}", peer.inputs());
+    for scene in ["switch", "switchquiet"] {
+        let peer = start(RpcProtocol::PiRpc, "session");
+        ready(&peer);
+        peer.session.send(scene, deadline()).unwrap();
+        assert!(!peer.drain(), "{scene}: the turn must not end");
+        assert_eq!(peer.session.failure(), Some(SessionFailure::Protocol));
+        assert!(matches!(
+            peer.session.send("hello", deadline()),
+            Err(SessionError::Closed(SessionFailure::Protocol))
+        ));
+        let prompts = peer
+            .inputs()
+            .iter()
+            .filter(|line| *line == "prompt")
+            .count();
+        assert_eq!(prompts, 1, "{scene}: {:?}", peer.inputs());
+    }
 }
 
 /// A Claude approval that its turn left unanswered is stale once the turn's end has been

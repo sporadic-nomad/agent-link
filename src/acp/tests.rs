@@ -1285,3 +1285,40 @@ fn input_closure_keeps_original_request_deadline() {
         }
     ));
 }
+
+/// The transport refuses a line whose deadline passed after the dispatcher's maintenance
+/// and before the admission. That is the request's missed deadline, as when maintenance
+/// sees it, and nothing was sent. Any other refusal of an unexpired line is a failed write.
+#[test]
+fn a_deadline_that_passes_before_admission_is_a_missed_deadline() {
+    for (expire, failure) in [
+        (true, Failure::DeadlineExceeded),
+        (false, Failure::WriteFailed),
+    ] {
+        let (app, _events) = ready(AcpLimits::default());
+        let soon = Instant::now() + Duration::from_millis(20);
+        let prompt = app
+            .prompt("hello", if expire { soon } else { deadline() })
+            .unwrap();
+        let (_wake, wakes) = bounded(1);
+        let mut writes = 0;
+        run_loop(
+            Arc::clone(&app.shared),
+            crossbeam_channel::never(),
+            wakes,
+            |_, deadline| {
+                writes += 1;
+                if expire {
+                    std::thread::sleep(deadline.saturating_duration_since(Instant::now()));
+                }
+                Err(Error::InvalidInput("refused".into()))
+            },
+        );
+        assert_eq!(writes, 1, "{failure:?}");
+        assert_eq!(app.failure(), Some(failure.clone()));
+        assert!(matches!(
+            &*prompt.outcome().unwrap(),
+            RequestOutcome::NotSent(seen) if *seen == failure
+        ));
+    }
+}

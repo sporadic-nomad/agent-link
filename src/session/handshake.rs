@@ -258,7 +258,8 @@ fn pi_handshake(session: &pi::PiSession, plan: &Plan) -> Result<Option<String>, 
     Ok(session.snapshot().session_id)
 }
 
-/// Admits the identity check of a handled Pi prompt that found the request budget full,
+/// Admits the identity check of a Pi prompt that can have run a command (handled, or with a
+/// disposition that the adapter doesn't know) that found the request budget full,
 /// on a thread of its own: the event receive that asked for it must not wait. Each attempt
 /// records the request under the facade lock, so its response can't be mapped before it's
 /// known. It ends with the admission, with the session, or at `deadline` by ending the

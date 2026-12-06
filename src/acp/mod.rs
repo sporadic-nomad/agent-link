@@ -886,6 +886,11 @@ fn run_loop(
                             }
                             if matches!(error, Error::Closed) {
                                 draining = true;
+                            } else if deadline <= Instant::now() {
+                                // The transport refuses a line whose deadline passed after
+                                // this pass's maintenance: the same failure as when
+                                // maintenance sees it.
+                                shared.stop(Failure::DeadlineExceeded);
                             } else {
                                 shared.stop(Failure::WriteFailed);
                             }

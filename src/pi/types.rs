@@ -236,7 +236,9 @@ pub enum PromptDisposition {
     /// An extension command or input handler consumed it. No run started for it. A command
     /// whose handler failed is reported this way too: see [`Response::command_failure`].
     Handled,
-    /// Missing, or a value this adapter doesn't know. Never read as started.
+    /// Missing, or a value this adapter doesn't know. Never read as started, and treated
+    /// as possibly handled: the events after it name no session until a `get_state`
+    /// matches again ([`Event::portable`]).
     Unknown,
 }
 
@@ -313,7 +315,7 @@ pub enum CommandFailure {
 }
 
 /// A request's completion. Dropping it cancels nothing; it settles whether or not events
-/// are read.
+/// are read. `Debug` shows only the outcome: a dialog reply's ID is Pi's.
 #[derive(Clone)]
 pub struct Ticket {
     pub(super) id: String,
@@ -347,9 +349,8 @@ impl Ticket {
 impl fmt::Debug for Ticket {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Ticket")
-            .field("id", &self.id)
             .field("outcome", &self.outcome())
-            .finish()
+            .finish_non_exhaustive()
     }
 }
 
@@ -391,14 +392,15 @@ pub struct Event {
     /// Its context names the bound session ([`Snapshot::session_id`]) only while that's
     /// known to be the session that Pi is in. **It names none while a prompt is on its way
     /// or unanswered, or after a prompt that Pi answered as
-    /// [`Handled`](PromptDisposition::Handled) until a `get_state` that was sent after
-    /// that response matches:** an extension command can switch sessions before Pi
-    /// answers its prompt, and what Pi sends meanwhile, text included, can be the other
-    /// session's. A mismatch then ends the session with [`Failure::SessionMismatch`].
-    /// **Never save such an event under the bound session's ID.** A `get_state` that was
-    /// already on its way when the handled response arrived settles nothing, because Pi
-    /// can have answered it before the command switched. So after a handled prompt, send
-    /// `get_state` once its response has arrived.
+    /// [`Handled`](PromptDisposition::Handled) or with an
+    /// [`Unknown`](PromptDisposition::Unknown) disposition, until a `get_state` that was
+    /// sent after that response matches:** an extension command can switch sessions
+    /// before Pi answers its prompt, and what Pi sends meanwhile, text included, can be the
+    /// other session's. A mismatch then ends the session with
+    /// [`Failure::SessionMismatch`]. **Never save such an event under the bound session's
+    /// ID.** A `get_state` that was already on its way when that response arrived settles
+    /// nothing, because Pi can have answered it before the command switched. So after such
+    /// a prompt, send `get_state` once its response has arrived.
     pub portable: EventV1,
     /// The decoded record, unless [`NativeEvents::Omit`].
     pub native: Option<Arc<Value>>,
@@ -451,6 +453,7 @@ pub enum DialogKind {
 /// Clones share it: the first accepted answer uses it up. Its meaning is the extension's,
 /// so nothing is inferred from its title or options, and it is never answered on the
 /// host's behalf except by [`cancel`](Self::cancel)'s reply when its time runs out.
+/// `Debug` shows only its kind: its ID and request are Pi's.
 #[derive(Clone)]
 pub struct Dialog {
     pub(super) shared: Weak<Shared>,
@@ -520,13 +523,12 @@ impl fmt::Debug for Dialog {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Dialog")
             .field("kind", &self.kind)
-            .field("request_id", &self.id)
             .finish_non_exhaustive()
     }
 }
 
 /// The session to resume, for [`PiSession::spawn_resumed`](super::PiSession::spawn_resumed).
-/// `Debug` leaves out the file's path.
+/// `Debug` leaves out the session ID and the file's path, which are launch arguments.
 #[derive(Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Resume {
@@ -568,8 +570,7 @@ impl Resume {
 impl fmt::Debug for Resume {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Resume")
-            .field("session_id", &self.session_id)
             .field("by_file", &self.session_file.is_some())
-            .finish()
+            .finish_non_exhaustive()
     }
 }

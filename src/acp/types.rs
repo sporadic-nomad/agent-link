@@ -92,9 +92,12 @@ pub enum Failure {
     Transport(RpcTransportError),
     /// A write could not be admitted to the transport. Failed admitted receipts drain
     /// preceding native frames and terminate through EOF, a transport error or deadline.
+    /// Never for a write that the transport refused because its deadline had passed: that
+    /// is [`Self::DeadlineExceeded`].
     #[error("ACP write failed")]
     WriteFailed,
-    /// An admitted request's total deadline expired. Execution may be unknown.
+    /// An admitted request's total deadline expired, also when the transport refused its
+    /// write for that reason. Execution may be unknown.
     #[error("ACP request deadline exceeded")]
     DeadlineExceeded,
     /// A host approval expired. No permission is granted by this outcome.
