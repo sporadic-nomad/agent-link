@@ -23,11 +23,13 @@ automatic policies cancel them, and an unanswered one is cancelled at its deadli
 follow-up requests wait for a slot in an adapter's request budget (`handshake::admit`),
 because adapters release a request only after its ticket settles; `send` never waits. It
 only composes the adapters; their semantics stay theirs, and Codex's `turn/start`
-responses reach it through a crate-private hook. Two more hooks keep its lock and its
+responses reach it through a crate-private hook. Three more hooks keep its lock and its
 facts independent of the host: a Codex approval claim returns the failure that it caused,
 which the facade publishes after releasing its own lock (a task's waker is a host
-callback), and the ACP adapter records the agent's own records while a prompt is
-outstanding as it reads them, so `TurnEnd::rejected` never depends on when events are read.
+callback), the ACP adapter records the agent's own records while a prompt is
+outstanding as it reads them, so `TurnEnd::rejected` never depends on when events are read,
+and the Claude adapter records the result that ends a message's turn as it reads it, under
+the lock that admits interrupts, so an interrupt is never admitted after that turn's end.
 With `tokio`, its tickets and its receiver are awaitable without a thread or a second
 buffer: `protocol`'s completions and event queue wake the task, reached through
 crate-private hooks on the adapters' tickets and receivers.

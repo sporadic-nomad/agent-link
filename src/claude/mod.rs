@@ -306,14 +306,6 @@ pub struct Event {
     pub portable: EventV1,
     /// Present only for supported can_use_tool reverse requests.
     pub approval: Option<Approval>,
-    /// For a `result` that names the user messages that its turn consumed: their UUIDs,
-    /// from `user_message_uuids` and `user_message_uuid`. An empty list names none of
-    /// them. `None` for a result without either field, as older Claude versions write
-    /// every result and newer ones the result of a turn that no client message started,
-    /// and for every other record. The session facade binds a result to its own send
-    /// with it.
-    #[cfg_attr(not(feature = "session"), allow(dead_code))]
-    pub(crate) result_messages: Option<Vec<String>>,
 }
 /// Single-consumer event stream; overflow fails the generation without blocking routing.
 pub struct Events(Arc<Queue<Event>>);
@@ -337,27 +329,62 @@ impl Events {
         &self.0
     }
 }
-/// The last `result` that can't be the answer to one user message, by transport
-/// sequence: the last one read before the message's admission, and every one that the
-/// transport's reader had read when its writer took the message, whenever the dispatcher
-/// comes to route it. Claude can't have read a message of which no byte was written.
-/// A later result can still answer something else, such as a background task: only the
-/// messages that it names tell ([`Event::result_messages`]), and not every result names
-/// any.
+/// The results around one user message, by transport sequence, as the dispatcher routes
+/// them: both are recorded before the result's event is published.
 ///
-/// A lower bound: a result that Claude had sent but the reader hadn't read yet when the
-/// writer took the message, such as one that the pipe still held, isn't told apart.
+/// [`last`](Self::last) is the last `result` that can't be the message's answer: the last
+/// one read before the message's admission, and every one that the transport's reader had
+/// read when its writer took the message, whenever the dispatcher comes to route it.
+/// Claude can't have read a message of which no byte was written. A later result can
+/// still answer something else, such as a background task: only the messages that it
+/// names tell (`result_messages`), and not every result names any. A lower bound: a
+/// result that Claude had sent but the reader hadn't read yet when the writer took the
+/// message, such as one that the pipe still held, isn't told apart.
+///
+/// [`answer`](Self::answer), for a message sent with `ClaudeSession::send_after_results`,
+/// is the first later result that can end its turn: one that names the message's UUID, or
+/// no message at all. It is recorded under the lock that admits frames, so
+/// `ClaudeSession::interrupt_turn` never admits an interrupt after it.
 #[derive(Default)]
-pub(crate) struct ResultsBefore(AtomicU64);
-impl ResultsBefore {
-    // Zero is "none", so a sequence is kept as its successor.
+pub(crate) struct MessageResults {
+    // Zero is "none" in both, so a sequence is kept as its successor.
+    last: AtomicU64,
+    answer: AtomicU64,
+    // The UUID that an answer names, for a message whose answer is recorded.
+    uuid: Option<String>,
+}
+impl MessageResults {
     fn note(&self, seq: u64) {
-        self.0.store(seq.saturating_add(1), Ordering::Release);
+        self.last.store(seq.saturating_add(1), Ordering::Release);
     }
     /// That result's transport sequence, if there was one.
-    #[cfg_attr(not(any(test, feature = "session")), allow(dead_code))]
     pub(crate) fn last(&self) -> Option<u64> {
-        self.0.load(Ordering::Acquire).checked_sub(1)
+        self.last.load(Ordering::Acquire).checked_sub(1)
+    }
+    /// The transport sequence of the result that ends the message's turn, once the
+    /// dispatcher has routed it. Always `None` for a message sent without
+    /// `ClaudeSession::send_after_results`.
+    pub(crate) fn answer(&self) -> Option<u64> {
+        self.answer.load(Ordering::Acquire).checked_sub(1)
+    }
+    /// Records the result `seq`, which names `names`, as the answer if it is the first
+    /// one after [`last`](Self::last) that names this message or none. Under the state
+    /// lock, after the result has been noted for every message that it can't answer.
+    /// Whether the message has its answer now.
+    fn answered_by(&self, seq: u64, names: Option<&[String]>) -> bool {
+        let Some(uuid) = &self.uuid else {
+            return true;
+        };
+        if self.answer().is_some() {
+            return true;
+        }
+        let later = self.last().is_none_or(|last| seq > last);
+        // A UUID's case says nothing.
+        let named = names.is_none_or(|names| names.iter().any(|n| n.eq_ignore_ascii_case(uuid)));
+        if later && named {
+            self.answer.store(seq.saturating_add(1), Ordering::Release);
+        }
+        later && named
     }
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -379,7 +406,7 @@ struct Pending {
     approval_id: Option<String>,
     dispatched: bool,
     // Only a user message has one.
-    results_before: Option<Arc<ResultsBefore>>,
+    results_before: Option<Arc<MessageResults>>,
 }
 struct Permission {
     bytes: usize,
@@ -397,10 +424,13 @@ struct State {
     unchecked_until: Option<Instant>,
     // Transport sequence of the last `result` read. A message admitted after it can't be
     // what that result answers, even while the result's event is still unread: where each
-    // message's `ResultsBefore` starts.
+    // message's `MessageResults::last` starts.
     last_result_seq: Option<u64>,
     // How many of the transport's lines have been routed: the sequence of the next one.
     lines_routed: u64,
+    // The messages whose answer is still to be recorded, while anything holds them: the
+    // session facade's current turn's, and each one's own registration until it's pruned.
+    awaiting_answer: Vec<Weak<MessageResults>>,
     pending: VecDeque<Pending>,
     approvals: HashMap<String, Permission>,
     tasks: HashMap<String, ()>,
@@ -472,18 +502,20 @@ impl Shared {
         deadline: Instant,
         control: bool,
     ) -> crate::Result<Ticket> {
-        self.admit(action, payload, deadline, control)
+        self.admit(action, payload, deadline, control, Bind::None)
             .map(|(ticket, _)| ticket)
     }
-    /// Admits a frame. Also returns its [`ResultsBefore`], which starts at the last
-    /// `result` read before this admission, taken under the same lock.
+    /// Admits a frame. Also returns its [`MessageResults`], whose `last` starts at the
+    /// last `result` read before this admission, taken under the same lock, and which
+    /// `bind` can watch for the message's answer.
     fn admit(
         &self,
         action: Action,
         payload: Value,
         deadline: Instant,
         control: bool,
-    ) -> crate::Result<(Ticket, Arc<ResultsBefore>)> {
+        bind: Bind<'_>,
+    ) -> crate::Result<(Ticket, Arc<MessageResults>)> {
         if deadline <= Instant::now() {
             return Err(Error::InvalidInput("expired Claude deadline".into()));
         }
@@ -506,6 +538,14 @@ impl Shared {
                 return Err(Error::InvalidInput(
                     "Claude initialization/resume identity not established".into(),
                 ));
+            }
+        }
+        // The dispatcher records a turn's end under this lock, before its event is
+        // published: an interrupt admitted after it would stop whichever turn Claude runs
+        // when it reads it, such as a background task's.
+        if let Bind::Turn(message) = bind {
+            if message.answer().is_some() {
+                return Err(Error::InvalidInput("Claude turn already ended".into()));
             }
         }
         prune(&mut state);
@@ -561,9 +601,22 @@ impl Shared {
             state.unchecked_until = Some(deadline);
         }
         let ticket = Completion::new();
-        let results_before = Arc::new(ResultsBefore::default());
+        let results_before = Arc::new(MessageResults {
+            uuid: match bind {
+                Bind::Watch(uuid) => Some(uuid.to_owned()),
+                _ => None,
+            },
+            ..MessageResults::default()
+        });
         if let Some(seq) = state.last_result_seq {
             results_before.note(seq);
+        }
+        if results_before.uuid.is_some() {
+            // Nothing else holds a released one: the registry is as long as what does.
+            state
+                .awaiting_answer
+                .retain(|message| message.strong_count() > 0);
+            state.awaiting_answer.push(Arc::downgrade(&results_before));
         }
         state.pending.push_back(Pending {
             id,
@@ -581,6 +634,17 @@ impl Shared {
         });
         Ok((Ticket(ticket), results_before))
     }
+}
+/// What an admission binds to a user message's turn, under the lock that the dispatcher
+/// records the turn's end under.
+#[derive(Clone, Copy)]
+#[cfg_attr(not(any(test, feature = "session")), allow(dead_code))]
+enum Bind<'a> {
+    None,
+    /// A user message with this UUID, whose answer the dispatcher records.
+    Watch(&'a str),
+    /// An interrupt for this message's turn: refused once its answer is recorded.
+    Turn(&'a MessageResults),
 }
 /// Owned persistent connection. Drop settles tickets immediately; dispatcher then
 /// kills/reaps the isolated process tree. No callback executor or async runtime.
@@ -743,24 +807,12 @@ impl ClaudeSession {
     /// After a resume, [`ResumeCheck`] decides what is accepted before Claude reports its
     /// ID, and whether the first message's deadline also covers that ID.
     pub fn send(&self, text: &str, uuid: Option<&str>, deadline: Instant) -> crate::Result<Ticket> {
-        self.send_after_results(text, uuid, deadline)
+        let message = self.user_message(text, uuid)?;
+        self.shared
+            .admit(Action::Write, message, deadline, false, Bind::None)
             .map(|(ticket, _)| ticket)
     }
-    /// [`send`](Self::send), with the message's [`ResultsBefore`]: the last `result` that
-    /// isn't this message's, because the adapter read it before the admission (under the
-    /// same lock), or the transport's reader had read it when its writer took the
-    /// message. The transport records that count with the writer's claim, so it also
-    /// covers a result that reached the receiver while the dispatcher was busy and is
-    /// routed only after the write. Such a result's event can still be unread, so the
-    /// session facade takes only a later one as the end of this message's turn, and of
-    /// those only one that names `uuid` or no message at all
-    /// ([`Event::result_messages`]).
-    pub(crate) fn send_after_results(
-        &self,
-        text: &str,
-        uuid: Option<&str>,
-        deadline: Instant,
-    ) -> crate::Result<(Ticket, Arc<ResultsBefore>)> {
+    fn user_message(&self, text: &str, uuid: Option<&str>) -> crate::Result<Value> {
         if text.len().saturating_add(uuid.map_or(0, str::len)) >= self.shared.limits.frame_bytes {
             return Err(Error::InvalidInput("Claude message exceeds limit".into()));
         }
@@ -768,7 +820,31 @@ impl ClaudeSession {
         if let Some(uuid) = uuid {
             message["uuid"] = json!(uuid);
         }
-        self.shared.admit(Action::Write, message, deadline, false)
+        Ok(message)
+    }
+    /// [`send`](Self::send) with `uuid`, and the message's [`MessageResults`].
+    ///
+    /// Its `last` is the last `result` that isn't this message's, because the adapter
+    /// read it before the admission (under the same lock), or the transport's reader had
+    /// read it when its writer took the message. The transport records that count with
+    /// the writer's claim, so it also covers a result that reached the receiver while the
+    /// dispatcher was busy and is routed only after the write.
+    ///
+    /// Its `answer` is the first later result that names `uuid` or no message at all
+    /// (`user_message_uuids` and `user_message_uuid`): the end of the message's turn,
+    /// which the session facade takes from it. The dispatcher records it as it routes
+    /// that result, before the result's event is published, so it's known while the event
+    /// is still unread.
+    #[cfg(feature = "session")]
+    pub(crate) fn send_after_results(
+        &self,
+        text: &str,
+        uuid: &str,
+        deadline: Instant,
+    ) -> crate::Result<(Ticket, Arc<MessageResults>)> {
+        let message = self.user_message(text, Some(uuid))?;
+        self.shared
+            .admit(Action::Write, message, deadline, false, Bind::Watch(uuid))
     }
     /// Reserved control admission. A successful response is not turn completion.
     /// After a resume, it's refused until Claude reports the expected ID.
@@ -779,6 +855,34 @@ impl ClaudeSession {
             deadline,
             true,
         )
+    }
+    /// [`interrupt`](Self::interrupt) for the turn of a message sent with
+    /// [`send_after_results`](Self::send_after_results): refused with
+    /// [`Error::InvalidInput`] once the dispatcher has routed that turn's
+    /// [`answer`](MessageResults::answer), whether or not its event has been read. The
+    /// check and the admission share the lock that the answer is recorded under.
+    ///
+    /// Claude's interrupt still names no turn, and one that is admitted before the answer
+    /// is routed is written: Claude stops whichever turn is active when it reads it. If
+    /// the message's turn has ended and another started by then, such as a background
+    /// task's, which the adapter can't see until Claude's records arrive, the other one is
+    /// stopped.
+    #[cfg(feature = "session")]
+    pub(crate) fn interrupt_turn(
+        &self,
+        message: &MessageResults,
+        deadline: Instant,
+    ) -> crate::Result<Ticket> {
+        let interrupt = json!({"subtype":"interrupt"});
+        self.shared
+            .admit(
+                Action::Control,
+                interrupt,
+                deadline,
+                true,
+                Bind::Turn(message),
+            )
+            .map(|(ticket, _)| ticket)
     }
     /// Settle all tickets and asynchronously tear down the owned process tree.
     pub fn close(&self) {
@@ -907,7 +1011,7 @@ impl Approval {
 
 /// Releases settled registrations. A written message stays, and stays charged, while a
 /// line that the reader had read before the writer took it is still to be routed: a
-/// `result` among those lines must still find the message's [`ResultsBefore`]. That is at
+/// `result` among those lines must still find the message's [`MessageResults`]. That is at
 /// most what the transport's receiver held then, which the dispatcher routes at once.
 fn prune(state: &mut State) {
     let routed = state.lines_routed;
@@ -948,7 +1052,7 @@ fn run_loop(
     // never holds a message back; control frames never wait. It isn't what keeps an
     // earlier `result` from ending the message's turn: the reader can add lines while
     // these are routed, so that is the transport's count at the writer's claim
-    // (`ResultsBefore`).
+    // (`MessageResults::last`).
     let mut backlog: Option<(String, usize)> = None;
     loop {
         if lock(&shared.state).snapshot.failure.is_some() {
@@ -966,30 +1070,25 @@ fn run_loop(
                 .then_some(Failure::Deadline);
             let mut complete = Vec::new();
             for p in &mut state.pending {
-                if p.deadline <= now
-                    && (p.committed.is_none()
-                        || !p.receipt.as_ref().is_some_and(|r| {
-                            matches!(
-                                r.status(),
-                                RpcWriteStatus::Finished(RpcWriteOutcome::Written)
-                            )
-                        }))
-                {
-                    failure = Some(Failure::Deadline);
-                }
-                if let Some(receipt) = &p.receipt {
-                    match receipt.status() {
-                        RpcWriteStatus::Finished(RpcWriteOutcome::Written)
-                            if p.action == Action::Write =>
-                        {
-                            p.committed = Some(Outcome::Written);
-                        }
-                        RpcWriteStatus::Finished(RpcWriteOutcome::Written) => {}
-                        RpcWriteStatus::Finished(_) => {
-                            draining = true;
-                        }
-                        _ => {}
+                // The receipt first, read once: `Written` says that the transport's writer
+                // flushed the line before its deadline, which can be just before it while
+                // this pass comes just after it. A write that needs only that is on time.
+                let status = p.receipt.as_ref().map(RpcWriteReceipt::status);
+                let written = status == Some(RpcWriteStatus::Finished(RpcWriteOutcome::Written));
+                match status {
+                    Some(RpcWriteStatus::Finished(RpcWriteOutcome::Written))
+                        if p.action == Action::Write =>
+                    {
+                        p.committed = Some(Outcome::Written);
                     }
+                    Some(RpcWriteStatus::Finished(RpcWriteOutcome::Written)) => {}
+                    Some(RpcWriteStatus::Finished(_)) => {
+                        draining = true;
+                    }
+                    _ => {}
+                }
+                if p.deadline <= now && (p.committed.is_none() || !written) {
+                    failure = Some(Failure::Deadline);
                 }
                 if let Some(outcome) = p.committed.clone() {
                     complete.push((Arc::clone(&p.ticket), outcome));
@@ -1240,6 +1339,14 @@ fn route_line(shared: &Arc<Shared>, seq: u64, line: &str) -> Result<(), Failure>
                         before.note(seq);
                     }
                 }
+                // Then the turn that this result ends, if any, in the step that routes
+                // it: an interrupt admitted after this would come after the turn's end.
+                let names = result_messages.as_deref();
+                state.awaiting_answer.retain(|message| {
+                    message
+                        .upgrade()
+                        .is_some_and(|message| !message.answered_by(seq, names))
+                });
                 projection = EventKind::TurnCompleted {
                     status: match native.get("subtype").and_then(Value::as_str) {
                         Some("success")
@@ -1436,15 +1543,13 @@ fn route_line(shared: &Arc<Shared>, seq: u64, line: &str) -> Result<(), Failure>
         } else {
             0
         })
-        .saturating_add(if approval.is_some() { line.len() } else { 0 })
-        .saturating_add(result_messages.iter().flatten().map(String::len).sum());
+        .saturating_add(if approval.is_some() { line.len() } else { 0 });
     let native = (shared.native_events == NativeEvents::Retain).then_some(native);
     if !shared.events.push(
         Event {
             native,
             portable,
             approval,
-            result_messages,
         },
         bytes,
     ) {
@@ -1456,7 +1561,10 @@ fn route_line(shared: &Arc<Shared>, seq: u64, line: &str) -> Result<(), Failure>
 /// The user messages that a `result` names: every string in `user_message_uuids`, and
 /// `user_message_uuid` beside them. A list names only its members, also when it's empty,
 /// which Claude writes for an interrupted turn whose message it put back for a later
-/// turn. `None` without a list and without a nonempty `user_message_uuid`.
+/// turn. `None` without a list and without a nonempty `user_message_uuid`, as older
+/// Claude versions write every result and newer ones the result of a turn that no client
+/// message started. Read only while the result is routed, to record the answer of each
+/// message that awaits one ([`MessageResults::answer`]); its event doesn't keep them.
 fn result_messages(native: &Value) -> Option<Vec<String>> {
     let list = native.get("user_message_uuids").and_then(Value::as_array);
     let one = native.get("user_message_uuid").and_then(Value::as_str);

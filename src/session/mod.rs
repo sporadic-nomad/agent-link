@@ -247,15 +247,13 @@ enum Turn {
     Acp { request: String },
     /// The next `result` that can be the message's. `sent` settles once the message is
     /// written: an interrupt admitted before that would overtake it on the control lane.
-    /// `before` is the last `result` that the adapter read before it admitted the
-    /// message, or that the transport had read when its writer took the message: a result
-    /// up to it was sent before Claude could read the message and isn't the turn's end.
-    /// `uuid` is the message's own, which the facade made up for it: a result that names
-    /// user messages is the turn's end only if it names this one.
+    /// `results` is the adapter's record of that result, made as it routes the result and
+    /// before it publishes the event: the first one that Claude can have sent after it
+    /// read the message, and that names the message's UUID, which the facade made up for
+    /// it, or no message at all. An interrupt is admitted only until then.
     Claude {
         sent: claude::Ticket,
-        before: Arc<claude::ResultsBefore>,
-        uuid: String,
+        results: Arc<claude::MessageResults>,
     },
     /// The `prompt` request; once its response says that a run started, that run's
     /// `agent_settled`. A handled prompt started no run, but an extension command can have
@@ -703,10 +701,10 @@ impl Session {
             Adapter::Claude(session) => {
                 // Claude names it in the result of the turn that consumes the message.
                 let uuid = message_uuid().map_err(SessionError::Transport)?;
-                let (sent, before) = session
-                    .send_after_results(text, Some(&uuid), deadline)
+                let (sent, results) = session
+                    .send_after_results(text, &uuid, deadline)
                     .map_err(|e| self.claude_error(e))?;
-                Turn::Claude { sent, before, uuid }
+                Turn::Claude { sent, results }
             }
             Adapter::Pi(session) => Turn::Pi {
                 request: session.prompt(text, deadline)?.id().to_owned(),
@@ -753,6 +751,10 @@ impl Session {
     /// ([`PiSession::abort_run`](crate::pi::PiSession::abort_run)). An ACP
     /// or Claude turn needs its prompt to be written first, because those adapters write a
     /// cancel or control request ahead of queued messages: retry until it's admitted.
+    /// **Claude's interrupt names no turn either**, so a Claude turn has none to interrupt
+    /// once its adapter has read the turn's result, even before you receive the event that
+    /// ends it: an interrupt then would stop a later turn, such as a background task's.
+    /// Once one is admitted, Claude stops whichever turn is active when it reads it.
     /// [`SessionError::Busy`] while a Codex interrupt is pending. Otherwise as for
     /// [`send`](Self::send).
     pub fn interrupt(&self, deadline: Instant) -> Result<(), SessionError> {
@@ -783,20 +785,26 @@ impl Session {
             Adapter::Claude(session) => {
                 // Control requests are written ahead of messages: before the message is
                 // on the wire, the interrupt would arrive first and stop nothing.
-                let written = match &state.turn {
-                    Some(Turn::Claude { sent, .. }) => {
-                        matches!(sent.outcome().as_deref(), Some(claude::Outcome::Written))
+                let results = match &state.turn {
+                    Some(Turn::Claude { sent, results })
+                        if matches!(sent.outcome().as_deref(), Some(claude::Outcome::Written)) =>
+                    {
+                        results
                     }
-                    _ => false,
+                    _ => return Err(SessionError::NoActiveTurn),
                 };
-                if !written {
-                    return Err(SessionError::NoActiveTurn);
-                }
-                session.interrupt(deadline).map_err(|e| match e {
-                    // The resumed ID hasn't been checked yet. The deadline was.
-                    crate::Error::InvalidInput(_) => SessionError::NoActiveTurn,
-                    e => self.claude_error(e),
-                })?;
+                // Claude's interrupt names no turn. Once the adapter has read this turn's
+                // result, even if its event is still unread here, it would stop a later
+                // turn, such as a background task's: the adapter refuses it then, under the
+                // lock that it records the result under.
+                session
+                    .interrupt_turn(results, deadline)
+                    .map_err(|e| match e {
+                        // The resumed ID hasn't been checked yet, or the turn has ended. The
+                        // deadline was checked.
+                        crate::Error::InvalidInput(_) => SessionError::NoActiveTurn,
+                        e => self.claude_error(e),
+                    })?;
             }
             Adapter::Pi(session) => {
                 let Some(Turn::Pi { request, .. }) = &state.turn else {
@@ -1139,25 +1147,19 @@ impl SessionEvents {
             _ => None,
         };
         let mut turn_end = None;
-        if let (EventKind::TurnCompleted { status }, Some(Turn::Claude { before, uuid, .. })) =
+        if let (EventKind::TurnCompleted { status }, Some(Turn::Claude { results, .. })) =
             (&event.portable.kind, &state.turn)
         {
-            // A result that the adapter read before it admitted this turn's message, or
-            // that the transport had read before its writer took the message (such as a
-            // background task's, only read here now), can't be this turn's end. The
-            // adapter records that before it publishes the result.
-            let later = before
-                .last()
-                .is_none_or(|before| event.portable.context.seq > before);
-            // Nor can a later one that names other user messages, or none of a list: the
-            // result of a turn that was running when Claude read the message, such as a
-            // background task's, or of one that an interrupt stopped before the message's
-            // own. A result without names is an older Claude's, or a turn's that no
-            // client message started: only its place in the stream is known.
-            let names = event.result_messages.as_ref();
-            let named =
-                names.is_none_or(|names| names.iter().any(|n| n.eq_ignore_ascii_case(uuid)));
-            if later && named {
+            // The adapter decided as it routed the result, before it published it. A
+            // result that it read before it admitted this turn's message, or that the
+            // transport had read before its writer took the message (such as a background
+            // task's, only read here now), isn't this turn's end. Nor is a later one that
+            // names other user messages, or none of a list: the result of a turn that was
+            // running when Claude read the message, such as a background task's, or of one
+            // that an interrupt stopped before the message's own. A result without names is
+            // an older Claude's, or a turn's that no client message started: only its place
+            // in the stream is known.
+            if results.answer() == Some(event.portable.context.seq) {
                 let status = *status;
                 turn_end = Some(state.end_turn(status, false));
             }

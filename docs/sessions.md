@@ -386,6 +386,12 @@ another abort, each answered once the run has settled.
   to be written to the agent first, because
   those adapters write a cancel or control request ahead of queued messages: right after
   `send`, retry `interrupt` until it's admitted.
+  **Claude's interrupt names no turn either.** Once the Claude adapter has read the
+  turn's result, the turn has nothing left to interrupt, even if you haven't received the
+  event that ends it yet: an interrupt then would stop a later turn, such as a background
+  task's. The adapter records that result as it reads it, under the lock that admits the
+  interrupt. An interrupt admitted before then is written, and Claude stops whichever
+  turn is active when it reads it.
 - `SessionError::Busy` while a Codex interrupt is pending. Otherwise, as for `send`.
 
 ---

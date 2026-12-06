@@ -146,9 +146,15 @@ format. Versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
     versions name none, and Claude Code 2.1.337 names none in the result of a turn that
     no client message started, such as a background task's. That naming is read from the
     schema in the 2.1.337 program, and tested only against the fake agent. `send` returns
-    `SessionError::Transport` if the OS gives no randomness. `claude::Event` has a
-    private field for the names, so it can no longer be built or matched without `..`
-    outside the crate.
+    `SessionError::Transport` if the OS gives no randomness.
+  - **A Claude `interrupt` returns `NoActiveTurn` once the adapter has read the turn's
+    result**, also while the host hasn't received the event that ends the turn. Claude's
+    interrupt names no turn, so in that gap it could stop a later one, such as a
+    background task's. The Claude adapter now records the result that ends the facade's
+    message as it routes it, before it publishes the event, under the lock that admits
+    the interrupt; the facade's turn end reads the same record. An interrupt admitted
+    before that is still written, and Claude stops whichever turn is active when it reads
+    it.
   - **Pi events name no session while an extension command can have switched it**, and
     their text is never the root's `reply()`. An extension command can switch sessions
     and write text before Pi answers its prompt as `handled`. The Pi adapter stamped
@@ -257,6 +263,12 @@ format. Versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   default spawn returned `InvalidInput`. A byte budget may now be as large as
   `isize::MAX`; frame limits and counts keep their bounds. No 32-bit target has been
   built or run: the check is a unit test of the validators with a 32-bit bound.
+- A Claude message or approval reply that the transport flushed before its deadline no
+  longer ends the session with `claude::Failure::Deadline` when the dispatcher looks at
+  it only after the deadline. The dispatcher decided that the deadline had passed before
+  it read the write's receipt, then settled the ticket as `Written` and ended the session
+  in the same step. It now reads the receipt first, as the Pi adapter does: `Written`
+  means flushed before the deadline.
 
 ## [0.4.1] — 2026-12-05
 
