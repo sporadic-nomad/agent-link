@@ -240,9 +240,9 @@ enum Turn {
     Acp { request: String },
     /// The next `result`. `sent` settles once the message is written: an interrupt
     /// admitted before that would overtake it on the control lane. `before` is the last
-    /// `result` that the adapter read before it admitted the message or before the
-    /// transport's writer took it: a result up to it was sent before Claude could read
-    /// the message and isn't the turn's end.
+    /// `result` that the adapter read before it admitted the message, or that the
+    /// transport had read when its writer took the message: a result up to it was sent
+    /// before Claude could read the message and isn't the turn's end.
     Claude {
         sent: claude::Ticket,
         before: Arc<claude::ResultsBefore>,
@@ -303,6 +303,28 @@ pub(super) struct Core {
 impl Core {
     fn closed(&self) -> bool {
         lock(&self.state).phase == Phase::Closed
+    }
+
+    /// The handshake succeeded: admits turns and settles readiness with `info`, unless a
+    /// close or failure came first, which settles it instead.
+    ///
+    /// Readiness is decided under the lock that changes the phase. A `send` is admitted
+    /// only once the phase is `Ready`, so a close that follows an admitted turn finds
+    /// readiness already settled and can't report the handshake as failed. Waiting tasks
+    /// are woken once the lock is released.
+    fn make_ready(&self, info: SessionInfo) {
+        let ready = {
+            let mut state = lock(&self.state);
+            let ready = state.phase == Phase::Starting && state.failure.is_none();
+            if ready {
+                state.phase = Phase::Ready;
+                self.ready.set(Ok(info));
+            }
+            ready
+        };
+        if ready {
+            self.ready.wake();
+        }
     }
 
     /// Records the first terminal reason, preferring the adapter's own, then closes the
@@ -1098,9 +1120,10 @@ impl SessionEvents {
             (&event.portable.kind, &state.turn)
         {
             // Claude's results name no message. One that the adapter read before it
-            // admitted this turn's message, or while the message still waited to be
-            // written (such as a background task's, only read here now), can't be this
-            // turn's end. The adapter records that before it publishes the result.
+            // admitted this turn's message, or that the transport had read before its
+            // writer took the message (such as a background task's, only read here now),
+            // can't be this turn's end. The adapter records that before it publishes the
+            // result.
             if before
                 .last()
                 .is_none_or(|before| event.portable.context.seq > before)

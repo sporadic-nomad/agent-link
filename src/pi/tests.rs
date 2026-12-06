@@ -1351,6 +1351,36 @@ fn a_write_that_missed_the_deadline_fails_the_same_whoever_sees_it_first() {
         }
     }
 
+    // The transport's deadline worker gives up on the line that its writer holds, and
+    // its terminal error reaches the dispatcher before the next pass reads the receipt.
+    // Any other transport error keeps its own reason.
+    let invalid = RpcTransportError::InvalidUtf8;
+    let cases = [
+        (
+            RpcTransportError::WriteDeadlineExceeded,
+            Failure::DeadlineExceeded,
+        ),
+        (invalid.clone(), Failure::Transport(invalid)),
+    ];
+    for (error, failure) in cases {
+        let shared = shared();
+        let ticket = command(&shared, Command::GetState).unwrap();
+        let (tx, rx) = crossbeam_channel::bounded(1);
+        let (_wake, wakes) = bounded(1);
+        let id = shared.generation;
+        run_loop(Arc::clone(&shared), rx, wakes, |_, _| {
+            let error = error.clone();
+            tx.send(RpcEvent::Error { id, error }).unwrap();
+            let write = RpcWriteOutcome::PossiblyWritten(timeout);
+            Ok(RpcWriteReceipt::finished_for_test(write))
+        });
+        assert_eq!(lock(&shared.state).snapshot.failure, Some(failure.clone()));
+        assert!(matches!(
+            &*ticket.outcome().unwrap(),
+            Outcome::OutcomeUnknown { failure: seen, .. } if *seen == failure
+        ));
+    }
+
     // The deadline passes after the pass's check and before the transport admits the line.
     let shared = shared();
     let ticket = command(&shared, Command::GetState).unwrap();
@@ -1561,6 +1591,53 @@ fn invalid_duplicate_and_excess_dialogs_end_the_session() {
     };
     let shared = shared_with(small, NativeEvents::Retain, None);
     assert_eq!(feed(&shared, 0, &select), Err(Failure::Overloaded));
+}
+
+/// An ID is kept more than once: a dialog's as the registry's key beside its request,
+/// and in an event's projection and its token; a response's in the projection and the
+/// response. Every copy is charged, so a long ID can't take a queue past its byte budget.
+#[test]
+fn an_id_is_charged_wherever_it_is_kept() {
+    let mut select = fixture()["dialogs"]["select"].clone();
+    let id = "d".repeat(64);
+    select["id"] = json!(id);
+    let record = select.to_string().len();
+    let registered = record + id.len();
+    let event = record + "extension_ui_request".len() + 2 * id.len();
+    let cases = [
+        (registered - 1, event, Err(Failure::Overloaded)),
+        (registered, event - 1, Err(Failure::ConsumerLagged)),
+        (registered, event, Ok(())),
+    ];
+    for (dialog_bytes, event_bytes, expected) in cases {
+        let limits = Limits {
+            dialog_bytes,
+            event_bytes,
+            ..Limits::default()
+        };
+        let shared = shared_with(limits, NativeEvents::Retain, None);
+        assert_eq!(feed(&shared, 0, &select), expected);
+    }
+
+    for spare in [0, 1] {
+        let limits = Limits {
+            event_bytes: 1,
+            ..Limits::default()
+        };
+        let mut shared = shared_with(limits, NativeEvents::Omit, None);
+        let ticket = command(&shared, Command::GetState).unwrap();
+        written(&shared);
+        let state = answer("get_state", ticket.id());
+        let session = state["data"]["sessionId"].as_str().unwrap().len();
+        let event = "response".len() + session + 2 * ticket.id().len();
+        Arc::get_mut(&mut shared).unwrap().events = Queue::new(4, event - 1 + spare);
+        let expected = if spare == 0 {
+            Err(Failure::ConsumerLagged)
+        } else {
+            Ok(())
+        };
+        assert_eq!(feed(&shared, 0, &state), expected);
+    }
 }
 
 #[test]

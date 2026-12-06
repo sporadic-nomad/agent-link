@@ -6,6 +6,7 @@
 //! while it holds a lock of its own.
 
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak};
 use std::time::Instant;
 
@@ -26,6 +27,13 @@ impl Metadata {
     fn status(&self, status: RpcWriteStatus) {
         if let Some(receipt) = &self.receipt {
             receipt.set(status);
+        }
+    }
+
+    /// The writer's claim, after the reader had read `lines_read` stdout lines.
+    fn claim(&self, lines_read: u64) {
+        if let Some(receipt) = &self.receipt {
+            receipt.claim(lines_read);
         }
     }
 
@@ -54,6 +62,9 @@ struct Shared {
     writer_ready: Condvar,
     deadlines_changed: Condvar,
     limits: RpcLimits,
+    /// Stdout lines that the reader has read so far: the `seq` of its next line. A
+    /// receipt records it at the writer's claim ([`ReceiptState::claim`]).
+    lines_read: AtomicU64,
 }
 
 /// Whether the writer owns a new terminal failure or must honor an earlier stop.
@@ -90,7 +101,19 @@ impl Input {
             writer_ready: Condvar::new(),
             deadlines_changed: Condvar::new(),
             limits,
+            lines_read: AtomicU64::new(0),
         }))
+    }
+
+    /// Only the reader calls this, as soon as it has read a whole stdout line and before
+    /// it publishes it: `lines` is how many it has read so far.
+    pub(super) fn note_lines_read(&self, lines: u64) {
+        self.0.lines_read.store(lines, Ordering::Release);
+    }
+
+    #[cfg(test)]
+    pub(super) fn lines_read(&self) -> u64 {
+        self.0.lines_read.load(Ordering::Acquire)
     }
 
     pub(super) fn send(&self, text: &str) -> Result<()> {
@@ -275,7 +298,9 @@ impl Input {
             }
             self.expire_queued(&mut state, Instant::now());
             if let Some(line) = state.queue.pop_front() {
-                line.meta.status(RpcWriteStatus::Writing);
+                // Before any pipe operation: every line counted here left the child
+                // before a byte of this one was written.
+                line.meta.claim(self.0.lines_read.load(Ordering::Acquire));
                 state.active = Some(line.meta);
                 // Claiming only moves a deadline from queued to active; the monitor's
                 // existing timer remains valid and does not need a wakeup.
@@ -414,6 +439,12 @@ impl QueueForTest {
     /// Lines that the writer hasn't claimed.
     pub(crate) fn queued(&self) -> usize {
         lock(&self.0.0.state).queue.len()
+    }
+
+    /// The reader's count of the stdout lines that it has read so far.
+    #[cfg(feature = "claude")]
+    pub(crate) fn read_lines(&self, lines: u64) {
+        self.0.note_lines_read(lines);
     }
 
     /// The writer's claim of the next line, which the pipe then holds up.

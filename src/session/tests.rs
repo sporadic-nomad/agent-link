@@ -695,3 +695,67 @@ fn an_answer_that_ends_the_connection_wakes_the_host_without_the_facades_lock() 
     lock(&core.state).epoch = 1;
     assert!(matches!(approval.deny(), Err(SessionError::StaleApproval)));
 }
+
+fn core(phase: Phase) -> Arc<Core> {
+    Arc::new(Core {
+        state: Mutex::new(State {
+            phase,
+            failure: None,
+            root: None,
+            turn: None,
+            interrupted: false,
+            epoch: 0,
+            acp_load: None,
+            replies: Replies::new(Mode::Blocks),
+        }),
+        ready: Completion::new(),
+        protocol: RpcProtocol::ClaudeStreamJson,
+        approvals: ApprovalPolicy::Surface,
+        resume: None,
+        turn_timeout: Duration::from_secs(60),
+    })
+}
+
+/// `send` is admitted from the moment the phase is `Ready`. If readiness were settled
+/// only after that lock is released, a turn could be admitted and a close could then
+/// settle readiness first, as failed. So nothing may see the phase before readiness is
+/// settled with it.
+#[test]
+fn readiness_is_settled_under_the_lock_that_admits_turns() {
+    let wait = Duration::from_secs(10);
+    let info = || SessionInfo {
+        protocol: RpcProtocol::ClaudeStreamJson,
+        session_id: None,
+    };
+    let core = core(Phase::Starting);
+    // The handshake stops right before it settles readiness.
+    let (paused, resume) = core.ready.pause_next_finish();
+    let worker = Arc::clone(&core);
+    let handshake = std::thread::spawn(move || worker.make_ready(info()));
+    paused.recv_timeout(wait).unwrap();
+    // What `send` and `close` see as soon as they get the facade's lock.
+    let (seen_tx, seen) = std::sync::mpsc::channel();
+    let worker = Arc::clone(&core);
+    let observer = std::thread::spawn(move || {
+        let state = lock(&worker.state);
+        let _ = seen_tx.send((state.phase, worker.ready.get().is_some()));
+    });
+    assert!(
+        seen.recv_timeout(Duration::from_millis(200)).is_err(),
+        "the phase was visible before readiness was settled"
+    );
+    resume.send(()).unwrap();
+    assert_eq!(seen.recv_timeout(wait).unwrap(), (Phase::Ready, true));
+    handshake.join().unwrap();
+    observer.join().unwrap();
+    // A close that follows an admitted turn can't change the handshake's outcome.
+    core.ready.finish(Err(SessionFailure::Closed));
+    assert!(matches!(core.ready.get().as_deref(), Some(Ok(_))));
+
+    // A close that came first settles readiness itself: the handshake changes nothing.
+    let closed = self::core(Phase::Closed);
+    lock(&closed.state).failure = Some(SessionFailure::Closed);
+    closed.make_ready(info());
+    assert_eq!(lock(&closed.state).phase, Phase::Closed);
+    assert!(closed.ready.get().is_none());
+}

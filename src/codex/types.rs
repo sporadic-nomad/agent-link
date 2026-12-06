@@ -366,6 +366,9 @@ impl Approval {
     /// and terminate the connection with [`Failure::ApprovalExpired`], even if
     /// dispatcher maintenance has not run. Observed input closure instead refuses
     /// the reply as stale without consuming its token or changing terminal state.
+    /// **A reply that doesn't fit in the control budget can't be retried:** it consumes
+    /// the token, terminates the connection with [`Failure::Overloaded`] and returns
+    /// [`CodexError::Closed`] with that failure.
     pub fn respond(&self, decision: Value) -> Result<ReplyTicket, CodexError> {
         super::approval_reply(self, decision)
     }

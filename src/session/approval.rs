@@ -196,9 +196,16 @@ impl SessionApproval {
     ///
     /// [`SessionError::DecisionNotOffered`] without using the token, and
     /// [`SessionError::StaleApproval`] for a token that can't be used any more.
-    /// [`SessionError::Closed`] and [`SessionError::Transport`] come from the adapter; a
-    /// full reply queue (`Transport(Error::QueueFull)`) leaves the token usable. An expired
-    /// Codex token also ends its connection, as the adapter does.
+    /// [`SessionError::Closed`] and [`SessionError::Transport`] come from the adapter. An
+    /// expired Codex token also ends its connection, as the adapter does.
+    ///
+    /// **A full reply queue depends on the protocol.** ACP and Claude return
+    /// `Transport(Error::QueueFull)` and leave the token usable, so the answer can be
+    /// repeated once earlier replies are written. Codex can't retry: its adapter uses the
+    /// token up and ends the connection with [`SessionFailure::Overloaded`], and this
+    /// returns [`SessionError::Closed`] with that failure. Its replies share
+    /// [`CodexLimits::control_capacity`](crate::codex::CodexLimits::control_capacity) and
+    /// `control_bytes` with interrupts and the adapter's own replies until each is written.
     pub fn answer(&self, decision: Decision) -> Result<ReplyTicket, SessionError> {
         let (reply, ended) = self.claim(decision);
         // With the facade's lock released: publishing a failure settles tickets and closes

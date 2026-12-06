@@ -65,18 +65,7 @@ pub(super) fn run(core: Arc<Core>, adapter: Arc<Adapter>, plan: Plan) {
                 protocol: core.protocol,
                 session_id,
             };
-            let ready = {
-                let mut state = lock(&core.state);
-                // A concurrent close or failure has already settled readiness.
-                let ready = state.phase == Phase::Starting && state.failure.is_none();
-                if ready {
-                    state.phase = Phase::Ready;
-                }
-                ready
-            };
-            if ready {
-                core.ready.finish(Ok(info));
-            }
+            core.make_ready(info);
         }
         Err(failure) => core.fail(&adapter, failure),
     }

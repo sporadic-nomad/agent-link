@@ -56,8 +56,8 @@ use crate::portable::{
 };
 use crate::protocol::{Completion, Queue, lock};
 use crate::rpc::{
-    RpcChild, RpcEvent, RpcSpawn, RpcUtf8Mode, RpcWriteFailure, RpcWriteOutcome, RpcWriteReceipt,
-    RpcWriteStatus,
+    RpcChild, RpcEvent, RpcSpawn, RpcTransportError, RpcUtf8Mode, RpcWriteFailure, RpcWriteOutcome,
+    RpcWriteReceipt, RpcWriteStatus,
 };
 use crate::{Error, SessionId};
 
@@ -837,6 +837,14 @@ fn run_loop(
                         draining = true;
                         Ok(())
                     }
+                    // The transport's deadline worker reports a write that missed its
+                    // deadline, which is the request's. This thread can read that before
+                    // its own pass sees the receipt or the deadline: the same failure
+                    // either way.
+                    Ok(RpcEvent::Error {
+                        error: RpcTransportError::WriteDeadlineExceeded,
+                        ..
+                    }) => Err(Failure::DeadlineExceeded),
                     Ok(RpcEvent::Error { error, .. }) => Err(Failure::Transport(error)),
                     Ok(RpcEvent::Exit { .. }) | Err(_) => Err(Failure::Eof),
                 };
@@ -1273,14 +1281,15 @@ fn dialog(shared: &Arc<Shared>, record: &Record) -> Result<(), Failure> {
         _ => (now + limits.dialog_timeout, true),
     };
     let nonce = shared.next();
+    // The request, and the ID that the registry keeps beside it as its key.
+    let bytes = record.bytes.saturating_add(id.len());
     {
         let mut state = lock(&shared.state);
         if state.dialogs.contains_key(&id) {
             return Err(Failure::Protocol);
         }
         let used: usize = state.dialogs.values().map(|d| d.bytes).sum();
-        if state.dialogs.len() >= limits.dialogs
-            || record.bytes > limits.dialog_bytes.saturating_sub(used)
+        if state.dialogs.len() >= limits.dialogs || bytes > limits.dialog_bytes.saturating_sub(used)
         {
             return Err(Failure::Overloaded);
         }
@@ -1291,7 +1300,7 @@ fn dialog(shared: &Arc<Shared>, record: &Record) -> Result<(), Failure> {
                 kind,
                 deadline,
                 cancel_at_deadline,
-                bytes: record.bytes,
+                bytes,
                 request: Arc::clone(frame),
             },
         );
@@ -1467,7 +1476,12 @@ fn publish(
     } else {
         0
     };
-    let bytes = kept.saturating_add(portable.retained_bytes());
+    // The IDs that a response and a dialog token own, beside the projection's copy.
+    let ids =
+        response.as_ref().map_or(0, |r| r.id.len()) + dialog.as_ref().map_or(0, |d| d.id.len());
+    let bytes = kept
+        .saturating_add(portable.retained_bytes())
+        .saturating_add(ids);
     let event = Event {
         portable,
         native: retain.then(|| Arc::clone(&record.frame)),

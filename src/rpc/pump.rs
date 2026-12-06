@@ -218,6 +218,9 @@ pub(super) fn spawn_reader(
                         return;
                     }
                 }
+                // Before publication, which can wait for the consumer: a write that the
+                // writer claims from here on began after the child sent this line.
+                cfg.publisher.input.note_lines_read(seq.wrapping_add(1));
                 if cfg.publisher.stopped() {
                     return;
                 }
@@ -420,6 +423,56 @@ mod tests {
             }
         );
         assert!(events.recv_deadline(deadline).is_err());
+    }
+
+    /// The reader counts a line as soon as it has read it, so a write that the writer
+    /// claims while the line still waits for the consumer knows that the line came first.
+    #[test]
+    fn a_line_is_counted_as_read_before_its_publication() {
+        let limit = Instant::now() + Duration::from_secs(5);
+        let input = Input::new(RpcLimits::default());
+        let early = input.send_tracked("early", limit, || Ok(())).unwrap();
+        assert_eq!(input.next().as_deref(), Some("early"));
+        assert_eq!(early.lines_read_before_claim(), Some(0));
+        input.finish("early".into(), Ok(()), Instant::now());
+        let late = input.send_tracked("late", limit, || Ok(())).unwrap();
+        assert_eq!(late.lines_read_before_claim(), None, "still queued");
+        // The consumer hasn't made room, so the reader's first line can't be published.
+        let (publisher, events) = Publisher::new(1, input.clone());
+        publisher.publish(RpcEvent::Line {
+            id: SessionId(1),
+            seq: 7,
+            line: "full".into(),
+        });
+        let cfg = Config {
+            id: SessionId(1),
+            tag: "test".into(),
+            publisher,
+            trace: false,
+            trace_stderr: false,
+            limits: RpcLimits::default(),
+            max_stdout_bytes: None,
+            stdout_utf8: RpcUtf8Mode::Strict,
+        };
+        let (stderr_done, stderr_done_rx) = bounded(0);
+        drop(stderr_done);
+        let stdout = std::io::Cursor::new(b"first\nsecond\n".to_vec());
+        let reader = spawn_reader(cfg, stdout, StderrRing::default(), stderr_done_rx).unwrap();
+        while input.lines_read() == 0 {
+            assert!(Instant::now() < limit, "the reader never counted its line");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(input.next().as_deref(), Some("late"));
+        assert_eq!(late.lines_read_before_claim(), Some(1));
+        let mut lines = Vec::new();
+        while let Ok(RpcEvent::Line { seq, line, .. }) = events.recv_deadline(limit) {
+            lines.push((seq, line));
+        }
+        reader.join().unwrap();
+        let expected = [(7, "full"), (0, "first"), (1, "second")];
+        let expected = expected.map(|(seq, line)| (seq, line.to_owned()));
+        assert_eq!(lines, expected);
+        assert_eq!(input.lines_read(), 2);
     }
 
     #[test]

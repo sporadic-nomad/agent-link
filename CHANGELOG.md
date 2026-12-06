@@ -68,7 +68,10 @@ format. Versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   documents and type definitions (`pi::PROTOCOL_REVISION`) and tested against a fake
   peer; no Pi process was run. A command whose write misses its deadline ends the session
   with `Failure::DeadlineExceeded` whether the transport's deadline worker or the adapter
-  notices first; `WriteFailed` is only for other write failures.
+  notices first, also when the transport's `WriteDeadlineExceeded` error is read first;
+  `WriteFailed` is only for other write failures. `dialog_bytes` and `event_bytes` count
+  every copy of an ID that the adapter keeps, such as a dialog's in its registry key and
+  in its token.
 - `session` hardening: `SessionEvents::recv_until` takes `&mut self`, like the async
   receives, so events reach the turn state in order. `interrupt` returns `NoActiveTurn`
   until an ACP or Claude prompt has been written, so it can't arrive before the prompt.
@@ -121,12 +124,20 @@ format. Versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
     result that was queued while the session was idle, such as a background task's, and
     read only after `send`, ended the new turn at once and admitted another `send` while
     the prompt was still running. So did a result that still waited in the adapter's
-    receiver, or arrived while the message waited to be written. The Claude adapter now
-    routes the lines that already wait in its receiver before it writes a message, and
-    notes the last result that it read before the transport's writer took the message;
-    the facade takes only a later one. **A line that waits there when a message is sent is
-    now handled before the message is written**, also for `claude::ClaudeSession::send`:
-    a wrong session ID among them ends the session with the message unwritten.
+    receiver, or arrived while the message waited to be written. The transport now
+    records how many lines its reader had read when its writer takes a line, and the
+    Claude adapter notes the last result among them for the message, also one that
+    reached the receiver while the adapter was busy and is routed only after the write;
+    the facade takes only a later one. A written message keeps its place in
+    `claude::Limits::pending` until those lines are routed. A result that Claude had sent
+    but the transport hadn't read yet when the write began still can't be told apart.
+    **A line that waits in the receiver when a message is sent is now handled before the
+    message is written**, also for `claude::ClaudeSession::send`: a wrong session ID
+    among them ends the session with the message unwritten.
+  - **Readiness can't report a failure after a turn was admitted.** The handshake made
+    the session ready and settled the `ReadyTicket` in two steps, so a `send` and a
+    `close` on other threads could come between them: the turn was admitted and every
+    readiness waiter got `Err(Closed)`. Both now happen under one lock.
   - **An ACP agent's own request no longer ends a turn or a history replay.** The facade
     matched the `session/prompt` and `session/load` responses by method and request ID
     only, and an agent's request can carry both: the two directions number their requests

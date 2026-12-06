@@ -60,7 +60,8 @@ pub struct Limits {
     /// Unanswered dialogs. Another one fails the session with [`Failure::Overloaded`].
     /// Default: 8.
     pub dialogs: usize,
-    /// Serialized bytes of unanswered dialog requests. Default: 16 MiB.
+    /// Serialized bytes of unanswered dialog requests, and of their IDs once more.
+    /// Default: 16 MiB.
     pub dialog_bytes: usize,
     /// How long the host has to answer a dialog, from its arrival; Pi's own shorter
     /// `timeout` wins. After it, the adapter cancels the dialog. Default: 5 minutes.
@@ -70,7 +71,8 @@ pub struct Limits {
     pub control_timeout: Duration,
     /// Unread events. Pi sends one record per streamed text fragment. Default: 256.
     pub events: usize,
-    /// Serialized bytes of unread events, including projected text and IDs. At least
+    /// Serialized bytes of unread events, including projected text and every copy of an
+    /// ID that an event holds, such as a dialog's in its token. At least
     /// [`max_frame_bytes`](Self::max_frame_bytes). Default: 64 MiB.
     pub event_bytes: usize,
 }
@@ -105,13 +107,16 @@ pub enum Failure {
     /// Pi ended its output or exited.
     #[error("Pi connection reached EOF")]
     Eof,
-    /// The transport failed, for example on an oversized or invalid UTF-8 record.
+    /// The transport failed, for example on an oversized or invalid UTF-8 record. Never
+    /// [`RpcTransportError::WriteDeadlineExceeded`]: a write that missed its deadline is
+    /// [`Self::DeadlineExceeded`].
     #[error("Pi transport failed: {0}")]
     Transport(RpcTransportError),
     /// A write couldn't be handed to the transport.
     #[error("Pi write failed")]
     WriteFailed,
-    /// A request wasn't written and answered by its absolute deadline. Whether Pi acted on
+    /// A request wasn't written and answered by its absolute deadline, whether the
+    /// adapter or the transport's own deadline worker noticed first. Whether Pi acted on
     /// it is unknown.
     #[error("Pi request deadline exceeded")]
     DeadlineExceeded,

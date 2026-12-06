@@ -320,6 +320,97 @@ fn a_result_read_while_the_message_waits_for_the_writer_is_not_its_answer() {
     shared.stop(Failure::Closed);
 }
 
+/// The transport's reader works while the dispatcher is busy: a result can reach the
+/// receiver after the dispatcher looked at it and be routed only once the writer has the
+/// message. The reader had it before the writer's claim, so it isn't the message's
+/// answer; one that the reader gets afterwards can be.
+#[test]
+fn a_result_that_the_reader_had_before_the_writers_claim_is_not_the_messages_answer() {
+    use crate::rpc::QueueForTest;
+
+    let shared = shared(Limits::default(), None);
+    lock(&shared.state).snapshot.initialized = true;
+    let user = json!({"type":"user"});
+    let (ticket, before) = shared
+        .admit(Action::Write, user, deadline(), false)
+        .unwrap();
+    let (tx, rx) = crossbeam_channel::bounded(8);
+    let queue = QueueForTest::new(2);
+    let worker = Arc::clone(&shared);
+    run_loop(Arc::clone(&shared), rx, |line, deadline| {
+        // Nothing waited when the dispatcher looked. Since then the reader has read
+        // three lines, the last a background task's result; then the writer takes the
+        // message, and its own result follows.
+        let status = json!({"type":"system","subtype":"status"}).to_string();
+        for seq in 0..2 {
+            let line = status.clone();
+            let id = worker.generation;
+            tx.send(RpcEvent::Line { id, seq, line }).unwrap();
+        }
+        tx.send(result_line(&worker, 2)).unwrap();
+        queue.read_lines(3);
+        let receipt = queue.send(line, deadline)?;
+        assert!(queue.write().is_some());
+        tx.send(result_line(&worker, 3)).unwrap();
+        tx.send(RpcEvent::Exit {
+            id: worker.generation,
+            stderr_tail: String::new(),
+        })
+        .unwrap();
+        Ok(receipt)
+    });
+    assert!(matches!(&*ticket.outcome().unwrap(), Outcome::Written));
+    assert_eq!(lock(&shared.state).last_result_seq, Some(3));
+    assert_eq!(before.last(), Some(2), "the fourth can be this message's");
+}
+
+/// A written message keeps its place in the budget until every line that the reader had
+/// before the writer's claim is routed: only then is no earlier result left to record.
+#[test]
+fn a_written_message_stays_registered_until_the_lines_read_before_it_are_routed() {
+    use crate::rpc::QueueForTest;
+
+    let limits = Limits {
+        pending: 1,
+        ..Limits::default()
+    };
+    let shared = shared(limits, None);
+    lock(&shared.state).snapshot.initialized = true;
+    let user = json!({"type":"user"});
+    let (ticket, before) = shared
+        .admit(Action::Write, user, deadline(), false)
+        .unwrap();
+    // Written after the reader has read two lines, and settled as the dispatcher does.
+    let queue = QueueForTest::new(2);
+    queue.read_lines(2);
+    {
+        let mut state = lock(&shared.state);
+        let p = &mut state.pending[0];
+        let line = p.line.take().unwrap();
+        p.dispatched = true;
+        p.receipt = Some(queue.send(&line, deadline()).unwrap());
+        assert!(queue.write().is_some());
+        p.committed = Some(Outcome::Written);
+        p.ticket.finish(Outcome::Written);
+    }
+    assert!(matches!(&*ticket.outcome().unwrap(), Outcome::Written));
+    assert!(
+        matches!(message(&shared), Err(Error::QueueFull)),
+        "two lines still to route"
+    );
+    let result = json!({"type":"result","subtype":"success"}).to_string();
+    route(&shared, 0, &result).unwrap();
+    assert_eq!(before.last(), Some(0));
+    assert!(matches!(message(&shared), Err(Error::QueueFull)));
+    route(&shared, 1, &result).unwrap();
+    assert_eq!(before.last(), Some(1));
+    // Both are routed: the place is free, and a later result can be the message's.
+    message(&shared).unwrap();
+    route(&shared, 2, &result).unwrap();
+    assert_eq!(before.last(), Some(1));
+    shared.stop(Failure::Closed);
+}
+
 #[test]
 fn refused_write_drains_already_queued_response_before_eof() {
     let shared = shared(Limits::default(), None);

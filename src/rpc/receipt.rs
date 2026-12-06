@@ -1,6 +1,6 @@
 //! Per-admission observations. No history is retained by the transport.
 
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::Instant;
 
 use super::input::QueuedInput;
@@ -54,6 +54,9 @@ pub enum RpcWriteStatus {
 pub(super) struct ReceiptState {
     status: Mutex<RpcWriteStatus>,
     changed: Condvar,
+    /// How many stdout lines the reader had read when the writer claimed the line. Set
+    /// before the status leaves `Queued`.
+    lines_read: OnceLock<u64>,
 }
 
 impl ReceiptState {
@@ -61,7 +64,14 @@ impl ReceiptState {
         Arc::new(Self {
             status: Mutex::new(RpcWriteStatus::Queued),
             changed: Condvar::new(),
+            lines_read: OnceLock::new(),
         })
+    }
+
+    /// The writer's claim, after the reader had read `lines_read` stdout lines.
+    pub(super) fn claim(&self, lines_read: u64) {
+        let _ = self.lines_read.set(lines_read);
+        self.set(RpcWriteStatus::Writing);
     }
 
     pub(super) fn set(&self, status: RpcWriteStatus) {
@@ -101,6 +111,19 @@ impl RpcWriteReceipt {
     /// Reads the current status without waiting for child I/O.
     pub fn status(&self) -> RpcWriteStatus {
         *lock(&self.state.status)
+    }
+
+    /// How many stdout lines the transport's reader had read when the writer claimed
+    /// this line, once it has: the lines with a smaller `seq`. The child sent each of
+    /// them before any byte of this line was written, so none of them can answer it,
+    /// even one that is still waiting in the event receiver. `None` while the line is
+    /// queued, and for a line that the writer never claimed.
+    ///
+    /// A lower bound only: output that the reader hadn't read yet, such as what the pipe
+    /// still held, isn't counted.
+    #[cfg(any(test, feature = "claude"))]
+    pub(crate) fn lines_read_before_claim(&self) -> Option<u64> {
+        self.state.lines_read.get().copied()
     }
 
     /// Withdraws the line if the writer hasn't claimed it yet. Never waits for child I/O.

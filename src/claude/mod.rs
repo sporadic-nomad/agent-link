@@ -330,10 +330,14 @@ impl Events {
     }
 }
 /// The last `result` that can't be the answer to one user message, by transport
-/// sequence: the last one read before the message's admission, and every one read while
-/// the transport's writer hadn't taken the message yet. Claude can't have read a message
-/// of which no byte was written. Results name no message, so this is all that tells them
-/// apart; a later result can still answer something else, such as a background task.
+/// sequence: the last one read before the message's admission, and every one that the
+/// transport's reader had read when its writer took the message, whenever the dispatcher
+/// comes to route it. Claude can't have read a message of which no byte was written.
+/// Results name no message, so this is all that tells them apart; a later result can
+/// still answer something else, such as a background task.
+///
+/// A lower bound: a result that Claude had sent but the reader hadn't read yet when the
+/// writer took the message, such as one that the pipe still held, isn't told apart.
 #[derive(Default)]
 pub(crate) struct ResultsBefore(AtomicU64);
 impl ResultsBefore {
@@ -392,6 +396,8 @@ struct State {
     // what that result answers, even while the result's event is still unread: where each
     // message's `ResultsBefore` starts.
     last_result_seq: Option<u64>,
+    // How many of the transport's lines have been routed: the sequence of the next one.
+    lines_routed: u64,
     pending: VecDeque<Pending>,
     approvals: HashMap<String, Permission>,
     tasks: HashMap<String, ()>,
@@ -730,11 +736,12 @@ impl ClaudeSession {
     }
     /// [`send`](Self::send), with the message's [`ResultsBefore`]: the last `result` that
     /// isn't this message's, because the adapter read it before the admission (under the
-    /// same lock) or before the transport's writer took the message. The dispatcher
-    /// routes what its receiver already holds before it hands a message to the writer, so
-    /// that covers every result that was waiting there. Such a result's event can still be
-    /// unread: results name no message, so the session facade takes only a later one as
-    /// the end of this message's turn.
+    /// same lock), or the transport's reader had read it when its writer took the
+    /// message. The transport records that count with the writer's claim, so it also
+    /// covers a result that reached the receiver while the dispatcher was busy and is
+    /// routed only after the write. Such a result's event can still be unread: results
+    /// name no message, so the session facade takes only a later one as the end of this
+    /// message's turn.
     pub(crate) fn send_after_results(
         &self,
         text: &str,
@@ -878,14 +885,27 @@ impl Approval {
     }
 }
 
+/// Releases settled registrations. A written message stays, and stays charged, while a
+/// line that the reader had read before the writer took it is still to be routed: a
+/// `result` among those lines must still find the message's [`ResultsBefore`]. That is at
+/// most what the transport's receiver held then, which the dispatcher routes at once.
 fn prune(state: &mut State) {
+    let routed = state.lines_routed;
     state.pending.retain(|p| {
         p.ticket.get().is_none()
             || !p
                 .receipt
                 .as_ref()
                 .is_some_and(|r| matches!(r.status(), RpcWriteStatus::Finished(_)))
+            || p.results_before.is_some() && read_before_claim(p).is_some_and(|read| read > routed)
     });
+}
+
+/// How many lines the transport's reader had read when its writer took this frame.
+fn read_before_claim(p: &Pending) -> Option<u64> {
+    p.receipt
+        .as_ref()
+        .and_then(RpcWriteReceipt::lines_read_before_claim)
 }
 
 fn run(shared: Arc<Shared>, child: RpcChild, incoming: crossbeam_channel::Receiver<RpcEvent>) {
@@ -902,11 +922,13 @@ fn run_loop(
 ) {
     let mut draining = false;
     // The user message that is next to write, by ID, and how many of the lines that the
-    // receiver already held when it became so are still to be routed. They go first: a
-    // `result` among them was sent before Claude could read the message, and only one
-    // that is routed while the message is still here is known not to answer it
-    // (`ResultsBefore`). Bounded by the receiver's length then, so later output never
-    // holds a message back; control frames never wait.
+    // receiver already held when it became so are still to be routed. They go first, so
+    // that what Claude had already said, such as another session's ID, is acted on before
+    // the message is written. Bounded by the receiver's length then, so later output
+    // never holds a message back; control frames never wait. It isn't what keeps an
+    // earlier `result` from ending the message's turn: the reader can add lines while
+    // these are routed, so that is the transport's count at the writer's claim
+    // (`ResultsBefore`).
     let mut backlog: Option<(String, usize)> = None;
     loop {
         if lock(&shared.state).snapshot.failure.is_some() {
@@ -957,13 +979,7 @@ fn run_loop(
                 state.draining = true;
             }
             // Registration remains charged until publication on the next pass.
-            state.pending.retain(|p| {
-                p.ticket.get().is_none()
-                    || !p
-                        .receipt
-                        .as_ref()
-                        .is_some_and(|r| matches!(r.status(), RpcWriteStatus::Finished(_)))
-            });
+            prune(&mut state);
             let ordinary_active = state.pending.iter().any(|p| {
                 !p.control
                     && p.line.is_none()
@@ -1071,7 +1087,13 @@ fn run_loop(
         }
     }
 }
+/// Routes one line, then counts it as routed, whatever came of it.
 fn route(shared: &Arc<Shared>, seq: u64, line: &str) -> Result<(), Failure> {
+    let routed = route_line(shared, seq, line);
+    lock(&shared.state).lines_routed = seq.saturating_add(1);
+    routed
+}
+fn route_line(shared: &Arc<Shared>, seq: u64, line: &str) -> Result<(), Failure> {
     let native: Value = serde_json::from_str(line).map_err(|_| Failure::Protocol)?;
     let kind = native
         .get("type")
@@ -1178,13 +1200,18 @@ fn route(shared: &Arc<Shared>, seq: u64, line: &str) -> Result<(), Failure> {
                 state.snapshot.last_result = Some(Arc::new(native.clone()));
                 state.last_result_seq = Some(seq);
                 // No byte of a message that the transport's writer hasn't taken has
-                // reached Claude, so this result can't answer it.
+                // reached Claude, so this result can't answer it. Nor can a result that
+                // the reader already had when the writer took the message, however long
+                // it then waited in the receiver.
                 for p in &state.pending {
-                    let unwritten = match &p.receipt {
+                    let earlier = match &p.receipt {
                         None => !p.dispatched,
-                        Some(receipt) => receipt.status() == RpcWriteStatus::Queued,
+                        Some(receipt) => {
+                            receipt.status() == RpcWriteStatus::Queued
+                                || read_before_claim(p).is_some_and(|read| seq < read)
+                        }
                     };
-                    if let Some(before) = p.results_before.as_ref().filter(|_| unwritten) {
+                    if let Some(before) = p.results_before.as_ref().filter(|_| earlier) {
                         before.note(seq);
                     }
                 }

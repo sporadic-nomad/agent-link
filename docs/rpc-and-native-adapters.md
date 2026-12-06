@@ -583,7 +583,9 @@ an abort.
 `Limits` defaults: `max_frame_bytes` 16 MiB (Pi's `agent_end` carries every message of its
 run), `pending_requests` 16 / 32 MiB, `control_capacity` 8 / 32 MiB, `dialogs` 8 / 16 MiB,
 `dialog_timeout` 5 min, `control_timeout` 10 s (dialog reply writes), `events` 256 / 64 MiB.
-All of them are checked before spawning.
+All of them are checked before spawning. The byte budgets count every copy of an ID that
+the adapter keeps beside a record: a dialog's ID counts twice against `dialog_bytes` (in
+its request and as the registry's key), and against `event_bytes` once more for its token.
 
 `Failure` is sticky and readable without events: `Closed`, `Eof`, `Transport(detail)` (an
 oversized or invalid UTF-8 record, for example), `WriteFailed` (a write that failed for

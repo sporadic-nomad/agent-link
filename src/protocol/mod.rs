@@ -49,6 +49,16 @@ impl<T> Completion<T> {
     }
 
     pub(crate) fn finish(&self, value: T) {
+        if self.set(value) {
+            self.wake();
+        }
+    }
+
+    /// Sets the value unless there is one, and tells whether it did. Blocked waiters see
+    /// it at once; waiting tasks only after [`wake`](Self::wake). For a caller that
+    /// decides the value under a lock of its own, where no task may be woken:
+    /// [`finish`](Self::finish) is both steps.
+    pub(crate) fn set(&self, value: T) -> bool {
         #[cfg(test)]
         {
             let pause = lock(&self.before_finish).take();
@@ -66,11 +76,16 @@ impl<T> Completion<T> {
         }
         let mut slot = lock(&self.value);
         if slot.is_some() {
-            return;
+            return false;
         }
         *slot = Some(Arc::new(value));
         self.changed.notify_all();
-        drop(slot);
+        true
+    }
+
+    /// Wakes the tasks that wait for a value that [`set`](Self::set) has set. Never under
+    /// a lock: a waker is the host's code.
+    pub(crate) fn wake(&self) {
         #[cfg(all(feature = "session", feature = "tokio"))]
         self.tasks.notify_waiters();
     }

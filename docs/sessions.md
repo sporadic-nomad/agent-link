@@ -249,10 +249,11 @@ receives that event**, so `send` stays `Busy` until then.
   send as that turn's end. **A `result` that Claude sent before the `send` never ends
   it**, even if you read it only afterwards, such as the result of a background task that
   arrived while the session was idle. The same holds for a result that Claude sent while
-  the message still waited to be written. The Claude adapter routes the lines that
-  already wait in its receiver before it writes a message, and notes the last result that
-  it read before the transport's writer took the message; the facade takes only a later
-  one.
+  the message still waited to be written. The transport records how many of Claude's
+  lines it had read when its writer took the message, so the Claude adapter notes the
+  last result among them even if it comes to it only after the write; the facade takes
+  only a later one. A result that Claude had sent but the transport hadn't read yet at
+  that moment can't be told apart.
 - **Pi's `agent_end` isn't the end.** Pi can retry or continue in the same run after it
   (`willRetry`), and a later `agent_start` in that run isn't a new turn. Only
   `agent_settled` ends the run.
@@ -513,7 +514,15 @@ approvals: its extensions' questions are [dialogs](#dialogs-pi).
   like any unanswered request. Only the native token (`approval.native()`) can still
   answer it, because the adapters don't check the turn.
 - **Dropping a token sends nothing.** The request stays pending until it expires.
-- A full reply queue returns `Transport(Error::QueueFull)` and leaves the token usable.
+- **A full reply queue depends on the protocol.** ACP and Claude return
+  `Transport(Error::QueueFull)` and leave the token usable, so you can answer again once
+  earlier replies are written. **Codex can't retry:** its adapter uses the token up and
+  ends the connection with `SessionFailure::Overloaded`, so the answer returns
+  `SessionError::Closed(SessionFailure::Overloaded)` and the request is lost with the
+  session. Codex's replies share `CodexLimits::control_capacity` (8 by default) and
+  `control_bytes` with its interrupts and the adapter's own replies until each is written,
+  so set them with `SessionSpec::with_codex_limits` for the answers that you can have
+  outstanding at once.
 - `request()` returns the native request's parameters: Codex's `params`, ACP's `params`
   and Claude's `request` object (`subtype`, `tool_name`, `input`, …). **They can hold
   commands, paths and file contents, so treat them as sensitive.** `deadline()` is when the
@@ -849,9 +858,10 @@ rest of its limits.
   Claude's subagent messages (`parent_tool_use_id`) are `Root`, so their text is part of
   `reply()`.
 - Claude's turns end at the next `result`, which carries no turn identity. A result that
-  Claude sent before the `send`, or before the message's write began, is never taken, but
-  one that it sends afterwards for something else, such as a background task that ends
-  just then, still ends the turn.
+  the library had read before the `send`, or before the message's write began, is never
+  taken, but one that Claude sends afterwards for something else, such as a background
+  task that ends just then, still ends the turn. So does one that Claude sent just before
+  the write and that was still in the pipe when the write began.
   Claude never reports `Interrupted` (check `interrupt_requested`) and never sets
   `rejected`.
 - A resumed Claude session can send its first message before its ID is confirmed.
