@@ -234,22 +234,22 @@ enum Turn {
         request: String,
         turn: Option<String>,
     },
-    /// The `session/prompt` request, whose response ends the turn. `active` once the
-    /// agent has sent anything of its own since: an error response after that isn't a
-    /// refusal.
-    Acp { request: String, active: bool },
+    /// The `session/prompt` request, whose response ends the turn. An error response is a
+    /// refusal only if the agent sent nothing of its own while the request was
+    /// outstanding, which the adapter records as it reads the agent's records.
+    Acp { request: String },
     /// The next `result`. `sent` settles once the message is written: an interrupt
     /// admitted before that would overtake it on the control lane.
     Claude { sent: claude::Ticket },
     /// The `prompt` request; once its response says that a run started, that run's
     /// `agent_settled`. A handled prompt started no run, but an extension command can have
     /// switched sessions: `recheck` is then the `get_state` request whose response ends
-    /// the turn, after the adapter has compared the identity. `failed` if Pi reported that
-    /// the command's handler failed.
+    /// the turn, after the adapter has compared the identity. `failure` says whether Pi
+    /// reported that the command's handler failed.
     Pi {
         request: String,
         started: bool,
-        failed: bool,
+        failure: pi::CommandFailure,
         recheck: Option<String>,
     },
 }
@@ -649,7 +649,6 @@ impl Session {
                     .ok_or_else(|| invalid("session turn timeout is too long"))?;
                 Turn::Acp {
                     request: client.prompt(text, turn_deadline)?.id().to_owned(),
-                    active: false,
                 }
             }
             Adapter::Claude(session) => {
@@ -661,7 +660,7 @@ impl Session {
             Adapter::Pi(session) => Turn::Pi {
                 request: session.prompt(text, deadline)?.id().to_owned(),
                 started: false,
-                failed: false,
+                failure: pi::CommandFailure::None,
                 recheck: None,
             },
         };
@@ -696,7 +695,11 @@ impl Session {
     /// Claude session needs Claude to have reported its ID, and a Pi turn needs the run
     /// that its prompt started to be active (Pi's `started` response, then `agent_start`),
     /// so that the abort can't arrive before the run or stop a run that isn't this turn's,
-    /// such as one that an extension started. An ACP
+    /// such as one that an extension started. The Pi adapter checks the run again before
+    /// it writes the abort, and sends nothing if the run has ended meanwhile; **once the
+    /// abort is written, Pi stops whichever run is active when it reads it**, which can be
+    /// an extension's if this turn's run settled in that time
+    /// ([`PiSession::abort_run`](crate::pi::PiSession::abort_run)). An ACP
     /// or Claude turn needs its prompt to be written first, because those adapters write a
     /// cancel or control request ahead of queued messages: retry until it's admitted.
     /// [`SessionError::Busy`] while a Codex interrupt is pending. Otherwise as for
@@ -745,25 +748,23 @@ impl Session {
                 })?;
             }
             Adapter::Pi(session) => {
-                // Only the run that this turn's prompt started. Pi's abort names no run,
-                // so it would stop one that an extension started while this prompt is
-                // still unanswered or refused; and before the run's `agent_start`, it
-                // would be answered at once and the run would start anyway.
-                let own = match &state.turn {
-                    Some(Turn::Pi { request, .. }) => {
-                        session.snapshot().run_prompt.as_deref() == Some(request.as_str())
-                    }
-                    _ => false,
-                };
-                if !own {
+                let Some(Turn::Pi { request, .. }) = &state.turn else {
                     return Err(SessionError::NoActiveTurn);
-                }
+                };
                 // Pi answers only once the run has settled, so `deadline` can't bound it
                 // without ending a run that is stopping normally.
                 let settled = Instant::now()
                     .checked_add(self.core.turn_timeout)
                     .ok_or_else(|| invalid("session turn timeout is too long"))?;
-                session.abort(settled)?;
+                // Only the run that this turn's prompt started. Pi's abort names no run,
+                // so it would stop one that an extension started while this prompt is
+                // still unanswered or refused; and before the run's `agent_start`, it
+                // would be answered at once and the run would start anyway. The adapter
+                // checks the run with the admission, and again before it writes the abort.
+                session.abort_run(request, settled).map_err(|e| match e {
+                    pi::PiError::InvalidState => SessionError::NoActiveTurn,
+                    e => e.into(),
+                })?;
             }
         }
         // Only for a turn that `send` started; a resumed Codex thread's isn't one.
@@ -1034,17 +1035,17 @@ impl SessionEvents {
             state.acp_load = None;
         }
         let mut end = None;
-        if let Some(Turn::Acp { request, active }) = &mut state.turn {
+        if let (Some(Turn::Acp { request }), Adapter::Acp(client)) = (&state.turn, &*self.adapter) {
             if method == "session/prompt" && is_request(&event.portable, request) {
                 end = Some(match &event.portable.kind {
                     EventKind::TurnCompleted { status } => (*status, false),
                     // Only a native error response has no stop reason. The request stays
                     // open for the whole turn, so the error refused the turn only if the
-                    // agent sent nothing of its own first.
-                    _ => (CompletionStatus::Failed, !*active),
+                    // agent sent nothing of its own first. The adapter recorded that as
+                    // it read the agent's records: an update that was already queued when
+                    // the turn was sent, and is only read now, isn't the turn's.
+                    _ => (CompletionStatus::Failed, !client.prompt_was_active(request)),
                 });
-            } else if !replayed && !acp_response(method) {
-                *active = true;
             }
         }
         let reply = match (scope, known && !replayed, &event.portable.kind) {
@@ -1141,7 +1142,7 @@ impl SessionEvents {
                 Some(Turn::Pi {
                     request,
                     started,
-                    failed,
+                    failure,
                     recheck,
                 }),
                 Some(response),
@@ -1156,7 +1157,7 @@ impl SessionEvents {
                     // The command can also have switched sessions, so the turn ends only
                     // once `get_state` has shown the same identity.
                     (true, Some(PromptDisposition::Handled)) => {
-                        *failed = response.command_failed;
+                        *failure = response.command_failure;
                         match self.pi_identity_check() {
                             Recheck::Admitted(id) => *recheck = Some(id),
                             Recheck::Full(deadline) => later = Some(deadline),
@@ -1172,17 +1173,20 @@ impl SessionEvents {
             (
                 Some(Turn::Pi {
                     recheck: Some(check),
-                    failed,
+                    failure,
                     ..
                 }),
                 Some(response),
             ) if response.id == *check => {
                 // A changed identity never gets here: the adapter fails the session first.
                 if response.success {
-                    // Pi answers a command whose handler failed as handled too.
-                    let status = match *failed {
-                        true => CompletionStatus::Failed,
-                        false => CompletionStatus::Completed,
+                    // Pi answers a command whose handler failed as handled too. A failure
+                    // that can be another prompt's leaves the status unknown; that needs
+                    // a prompt sent beside this turn's, through the native adapter.
+                    let status = match *failure {
+                        pi::CommandFailure::Reported => CompletionStatus::Failed,
+                        pi::CommandFailure::Indeterminate => CompletionStatus::Unknown,
+                        _ => CompletionStatus::Completed,
                     };
                     end = Some((status, false));
                 } else {
@@ -1279,22 +1283,6 @@ enum Recheck {
     /// The request budget is full: ask again until this deadline.
     Full(Instant),
     Refused,
-}
-
-/// Whether an ACP event is the response to one of this client's requests, by the name
-/// that the adapter gives it. Everything else is the agent's own: an update or a request.
-fn acp_response(method: &str) -> bool {
-    matches!(
-        method,
-        "initialize"
-            | "session/new"
-            | "session/load"
-            | "session/resume"
-            | "session/set_mode"
-            | "session/set_config_option"
-            | "session/prompt"
-            | "control"
-    )
 }
 
 /// What a root, live text event adds to its reply item.

@@ -145,7 +145,8 @@ pub enum PiError {
     /// The session has ended, for this reason.
     #[error("Pi session is closed: {0}")]
     Closed(Failure),
-    /// A resumed session's identity hasn't been confirmed by `get_state` yet.
+    /// A resumed session's identity hasn't been confirmed by `get_state` yet, or the run
+    /// that [`abort_run`](super::PiSession::abort_run) names isn't active.
     #[error("operation is invalid in the current Pi state")]
     InvalidState,
     /// The dialog was answered, cancelled, expired, or belongs to an ended session.
@@ -174,6 +175,9 @@ pub enum Outcome {
     Written,
     /// No byte of the request was written.
     NotSent(Failure),
+    /// An [`abort_run`](super::PiSession::abort_run) whose run had ended before the abort
+    /// was written. Nothing was sent, and the session goes on.
+    RunEnded,
     /// No response arrived. Pi may have received and acted on the request.
     OutcomeUnknown {
         /// Why observation ended.
@@ -202,6 +206,7 @@ impl fmt::Debug for Outcome {
             Self::Response(_) => f.write_str("Response(<redacted>)"),
             Self::CommandError(_) => f.write_str("CommandError(<redacted>)"),
             Self::Written => f.write_str("Written"),
+            Self::RunEnded => f.write_str("RunEnded"),
             Self::NotSent(failure) => f.debug_tuple("NotSent").field(failure).finish(),
             Self::OutcomeUnknown { failure, write } => f
                 .debug_struct("OutcomeUnknown")
@@ -221,7 +226,7 @@ pub enum PromptDisposition {
     /// Queued into a running run. This adapter never asks for that, so Pi shouldn't report it.
     Queued,
     /// An extension command or input handler consumed it. No run started for it. A command
-    /// whose handler failed is reported this way too: see [`Response::command_failed`].
+    /// whose handler failed is reported this way too: see [`Response::command_failure`].
     Handled,
     /// Missing, or a value this adapter doesn't know. Never read as started.
     Unknown,
@@ -274,12 +279,29 @@ pub struct Response {
     pub success: bool,
     /// For a successful prompt, what Pi did with it.
     pub disposition: Option<PromptDisposition>,
-    /// For a prompt that an extension command handled
-    /// ([`PromptDisposition::Handled`]): Pi reported that the command's handler failed, with
-    /// an `extension_error` record for `command` between this prompt's admission and its
-    /// response. Pi 1.8.0 still answers such a prompt as handled. `false` doesn't prove
-    /// that the command did what it should.
-    pub command_failed: bool,
+    /// For a prompt that an extension command handled ([`PromptDisposition::Handled`]):
+    /// whether Pi reported that the command's handler failed. Pi 1.8.0 still answers such a
+    /// prompt as handled. [`CommandFailure::None`] for every other response.
+    pub command_failure: CommandFailure,
+}
+
+/// Whether Pi reported a failed extension command for a handled prompt.
+///
+/// Pi reports the failure in an `extension_error` record for `command`, before the
+/// prompt's response. That record names no request, so it is attributed by what was on the
+/// wire when it arrived: the prompts that were written and not yet answered.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum CommandFailure {
+    /// No such record arrived while this prompt was unanswered. It doesn't prove that the
+    /// command did what it should.
+    #[default]
+    None,
+    /// One arrived while this was the only unanswered prompt, so it was this prompt's.
+    Reported,
+    /// One arrived while several prompts were unanswered, this one among them: the failed
+    /// command can be this prompt's or another's. Send one prompt at a time to avoid it.
+    Indeterminate,
 }
 
 /// A request's completion. Dropping it cancels nothing; it settles whether or not events

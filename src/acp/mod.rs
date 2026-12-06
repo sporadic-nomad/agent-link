@@ -79,6 +79,11 @@ struct State {
     mutation: bool,
     pending: VecDeque<Pending>,
     permissions: HashMap<String, Offered>,
+    /// The last admitted prompt's request ID, and whether the agent has sent a
+    /// notification or a request of its own while that prompt was on its way or awaiting
+    /// its response. Recorded as each record is read, never as its event is.
+    #[cfg_attr(not(feature = "session"), allow(dead_code))]
+    prompt_activity: Option<(String, bool)>,
 }
 struct Shared {
     generation: SessionId,
@@ -345,6 +350,19 @@ impl AcpClient {
                 )
             })
     }
+    /// Whether the agent sent anything of its own (a notification or a request) from the
+    /// moment the prompt request `id` was handed to the writer until its response. `true`
+    /// too for a request that isn't the last prompt, about which nothing is known. For the
+    /// session facade, which tells a refused turn from a failed one by it: it depends only
+    /// on the order of the agent's records and that write, never on when events are read.
+    #[cfg(feature = "session")]
+    pub(crate) fn prompt_was_active(&self, id: &str) -> bool {
+        let state = lock(&self.shared.state);
+        let prompt = state.prompt_activity.as_ref();
+        prompt
+            .filter(|(prompt, _)| prompt == id)
+            .is_none_or(|(_, active)| *active)
+    }
     fn check_text(&self, text: &str) -> Result<(), AcpError> {
         if text.len() > self.shared.limits.max_frame_bytes {
             return Err(Error::InputTooLarge {
@@ -468,7 +486,10 @@ impl AcpClient {
                 state.mutation = true;
                 state.snapshot.session_id = Some(id);
             }
-            Action::Prompt => state.snapshot.prompting = true,
+            Action::Prompt => {
+                state.snapshot.prompting = true;
+                state.prompt_activity = Some((id, false));
+            }
             Action::Control => {}
         }
         drop(state);
@@ -973,6 +994,7 @@ fn ingress(shared: &Arc<Shared>, seq: u64, line: &str) -> Result<(), Failure> {
         {
             return Err(Failure::Protocol);
         }
+        note_prompt_activity(&mut lock(&shared.state));
         let mut permission = None;
         let mut kind = EventKind::Other;
         if let Some(id) = frame.get("id") {
@@ -1227,6 +1249,18 @@ fn ingress(shared: &Arc<Shared>, seq: u64, line: &str) -> Result<(), Failure> {
         return Err(Failure::Overloaded);
     }
     publish(shared, seq, method, &frame, kind, None)
+}
+/// Records that the agent sent something of its own while a prompt was outstanding. The
+/// prompt counts from the moment its frame is handed to the writer: the agent can answer
+/// before the write is known to have finished, and only an agent that is known to have
+/// sent nothing may be said to have refused the turn.
+fn note_prompt_activity(state: &mut State) {
+    let outstanding = |p: &Pending| matches!(p.action, Action::Prompt) && p.dispatched;
+    if state.pending.iter().any(|p| outstanding(p) && !p.responded) {
+        if let Some((_, active)) = &mut state.prompt_activity {
+            *active = true;
+        }
+    }
 }
 fn request_key(id: &Value) -> Result<String, Failure> {
     match id {

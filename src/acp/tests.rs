@@ -899,6 +899,69 @@ fn response_publication_retains_admission_and_close_preserves_observed_result() 
     assert!(app.snapshot().last_prompt.is_some());
 }
 
+/// The session facade tells a refused turn from a failed one by whether the agent sent
+/// anything of its own while the prompt was outstanding. That is recorded as the agent's
+/// records are read, so it never depends on when their events are.
+#[cfg(feature = "session")]
+#[test]
+fn prompt_activity_counts_only_the_agents_records_while_the_prompt_is_outstanding() {
+    let chunk =
+        || json!({"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"x"}});
+    let written = |app: &AcpClient, ticket: &RequestTicket| {
+        let mut state = lock(&app.shared.state);
+        let mut pending = state.pending.iter_mut();
+        let p = pending.find(|p| p.id.as_deref() == Some(ticket.id()));
+        p.unwrap().dispatched = true;
+    };
+    let refuse = |app: &AcpClient, ticket: &RequestTicket| {
+        let error = json!({"code":-32602,"message":"synthetic refusal"});
+        input(app, json!({"jsonrpc":"2.0","id":ticket.id(),"error":error}));
+        assert!(matches!(
+            &*ticket.outcome().unwrap(),
+            RequestOutcome::RemoteError(_)
+        ));
+    };
+    // (the agent's own record while the prompt is outstanding, whether it counts)
+    let own: [(Value, bool); 3] = [
+        (Value::Null, false),
+        (
+            json!({"jsonrpc":"2.0","method":"session/update",
+                "params":{"sessionId":"s","update":chunk()}}),
+            true,
+        ),
+        // A request of the agent's own, here one that this client doesn't support.
+        (
+            json!({"jsonrpc":"2.0","id":9,"method":"fs/read_text_file","params":{}}),
+            true,
+        ),
+    ];
+    for (record, active) in own {
+        let (app, _events) = ready(AcpLimits::default());
+        // Nothing is known about a request that isn't the last prompt.
+        assert!(app.prompt_was_active("unknown"));
+        // An update while the session is idle, and one while the prompt is only queued:
+        // the agent can't have seen the prompt yet.
+        session_update(&app, chunk());
+        let prompt = app.prompt("hello", deadline()).unwrap();
+        session_update(&app, chunk());
+        assert!(!app.prompt_was_active(prompt.id()));
+        written(&app, &prompt);
+        if !record.is_null() {
+            input(&app, record);
+        }
+        assert_eq!(app.prompt_was_active(prompt.id()), active);
+        refuse(&app, &prompt);
+        // What follows the response isn't the prompt's any more.
+        session_update(&app, chunk());
+        assert_eq!(app.prompt_was_active(prompt.id()), active);
+        assert_eq!(app.failure(), None);
+        // The next prompt starts from nothing.
+        let next = app.prompt("again", deadline()).unwrap();
+        assert!(!app.prompt_was_active(next.id()));
+        assert!(app.prompt_was_active(prompt.id()));
+    }
+}
+
 #[test]
 fn extension_notifications_without_params_remain_unscoped_other_events() {
     let (app, events) = ready(AcpLimits::default());

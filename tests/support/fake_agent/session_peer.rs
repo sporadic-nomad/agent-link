@@ -355,6 +355,15 @@ fn acp_turn(input: &mut Input, request: &Value, text: &str) {
             acp_update("partial");
             return refuse(request);
         }
+        // An update after the turn's end, which belongs to no prompt.
+        "trail" => {
+            acp_update("hi");
+            respond(request, json!({"stopReason": stop}));
+            return emit(
+                &json!({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": "s",
+                "update": {"sessionUpdate": "config_option_update", "configOptions": []}}}),
+            );
+        }
         "approve" | "narrow" => {
             let mut options = vec![
                 json!({"optionId": "always", "name": "Always allow", "kind": "allow_always"}),

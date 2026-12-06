@@ -259,8 +259,8 @@ fn pi_handshake(session: &pi::PiSession, plan: &Plan) -> Result<Option<String>, 
             // Another session's identity: the adapter's failure says so.
             pi::Outcome::Response(_) => Err(failure().unwrap_or(SessionFailure::Protocol)),
             pi::Outcome::CommandError(_) => Err(SessionFailure::Rejected),
-            // Only dialog replies settle as written.
-            pi::Outcome::Written => Err(SessionFailure::Protocol),
+            // Only dialog replies settle as written, and only aborts as run-ended.
+            pi::Outcome::Written | pi::Outcome::RunEnded => Err(SessionFailure::Protocol),
             pi::Outcome::NotSent(failure) | pi::Outcome::OutcomeUnknown { failure, .. } => {
                 Err(failure.clone().into())
             }

@@ -369,6 +369,17 @@ impl Approval {
     pub fn respond(&self, decision: Value) -> Result<ReplyTicket, CodexError> {
         super::approval_reply(self, decision)
     }
+
+    /// [`respond`](Self::respond) for the session facade, which answers under its own
+    /// lock: the claim and the connection's failure are made here, but a failure isn't
+    /// published. The caller publishes it once it holds no lock.
+    #[cfg(feature = "session")]
+    pub(crate) fn claim(
+        &self,
+        decision: Value,
+    ) -> (Result<ReplyTicket, CodexError>, Option<super::Ended>) {
+        super::approval_claim(self, decision)
+    }
 }
 
 /// Write observation for an approval reply, not provider acceptance or execution.

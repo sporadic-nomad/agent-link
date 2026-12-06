@@ -65,8 +65,9 @@ pub const COMPATIBILITY_EVIDENCE: &[crate::agent::compatibility::Evidence] = &[
 mod driver;
 mod models;
 mod projection;
+// Visible in the crate for the session facade's tests, which need a controlled connection.
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 mod types;
 
 pub(crate) use models::ModelPage;
@@ -814,18 +815,48 @@ impl Shared {
     }
 }
 
+/// A terminal failure that an approval claim caused and recorded, still to be published.
+/// Publishing settles tickets and closes the event stream, which wakes their waiters, so
+/// it must not happen under a caller's lock.
+pub(crate) struct Ended {
+    shared: Arc<Shared>,
+    failure: Failure,
+}
+
+impl Ended {
+    /// Settles every ticket and closes the event stream.
+    pub(crate) fn publish(self) {
+        self.shared.stop(self.failure);
+    }
+}
+
 fn approval_reply(token: &Approval, decision: Value) -> Result<ReplyTicket, CodexError> {
-    let shared = token.shared.upgrade().ok_or(CodexError::StaleApproval)?;
+    let (result, ended) = approval_claim(token, decision);
+    if let Some(ended) = ended {
+        ended.publish();
+    }
+    result
+}
+
+/// Claims the approval and admits its reply, without waking anything but the dispatcher.
+/// A claim that ends the connection records the failure, so nothing more is admitted, and
+/// returns it to be published.
+fn approval_claim(
+    token: &Approval,
+    decision: Value,
+) -> (Result<ReplyTicket, CodexError>, Option<Ended>) {
+    let Some(shared) = token.shared.upgrade() else {
+        return (Err(CodexError::StaleApproval), None);
+    };
     let mut state = lock(&shared.state);
     if state.snapshot.failure.is_some() || state.input_closed {
-        return Err(CodexError::StaleApproval);
+        return (Err(CodexError::StaleApproval), None);
     }
-    let approval = &state
-        .approvals
-        .get(&token.key)
-        .filter(|a| a.nonce == token.nonce)
-        .ok_or(CodexError::StaleApproval)?
-        .request;
+    let live = state.approvals.get(&token.key);
+    let Some(approval) = live.filter(|a| a.nonce == token.nonce) else {
+        return (Err(CodexError::StaleApproval), None);
+    };
+    let approval = &approval.request;
     let refusal = if approval.deadline <= Instant::now() {
         Some((Failure::ApprovalExpired, CodexError::StaleApproval))
     } else if !driver::decision_allowed(approval, &decision) {
@@ -833,11 +864,16 @@ fn approval_reply(token: &Approval, decision: Value) -> Result<ReplyTicket, Code
     } else {
         None
     };
+    let ended = |state: &mut State, failure: Failure| {
+        // Another failure can't have come first: this lock has been held since the check.
+        let failure = state.snapshot.failure.get_or_insert(failure).clone();
+        let shared = Arc::clone(&shared);
+        Some(Ended { shared, failure })
+    };
     if let Some((failure, error)) = refusal {
         state.approvals.remove(&token.key); // consume before releasing the claim lock
-        drop(state);
-        shared.stop(failure);
-        return Err(error);
+        let ended = ended(&mut state, failure);
+        return (Err(error), ended);
     }
     let id = approval.id.clone();
     let completion = Completion::new();
@@ -848,11 +884,11 @@ fn approval_reply(token: &Approval, decision: Value) -> Result<ReplyTicket, Code
     );
     // All token clones are consumed together. No retargeting, even on write failure.
     state.approvals.remove(&token.key);
-    drop(state);
     if let Err(failure) = result {
-        shared.stop(failure.clone());
-        return Err(CodexError::Closed(failure));
+        let ended = ended(&mut state, failure.clone());
+        return (Err(CodexError::Closed(failure)), ended);
     }
+    drop(state);
     let _ = shared.wake.try_send(());
-    Ok(ReplyTicket(completion))
+    (Ok(ReplyTicket(completion)), None)
 }

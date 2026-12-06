@@ -17,7 +17,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::task::{Context, Poll, Waker};
 use std::time::Instant;
 
-#[cfg(all(test, any(feature = "codex", feature = "acp")))]
+#[cfg(all(test, any(feature = "codex", feature = "acp", feature = "pi")))]
 use crossbeam_channel::bounded;
 #[cfg(test)]
 use crossbeam_channel::{Receiver, RecvTimeoutError, Sender};
@@ -90,7 +90,7 @@ impl<T> Completion<T> {
         }
     }
 
-    #[cfg(all(test, any(feature = "codex", feature = "acp")))]
+    #[cfg(all(test, any(feature = "codex", feature = "acp", feature = "pi")))]
     pub(crate) fn pause_next_finish(&self) -> (Receiver<()>, Sender<()>) {
         let (entered, paused) = bounded(1);
         let (resume, released) = bounded(1);

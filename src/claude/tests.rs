@@ -704,3 +704,49 @@ fn a_wrong_id_reports_whether_the_first_message_was_possibly_sent() {
         assert!(matches!(message(&shared), Err(Error::Closed)));
     }
 }
+
+/// The defaults fit a 32-bit target too. A byte budget may be as large as an allocation,
+/// because nothing multiplies it; the frame, which is doubled, and the counts may not.
+#[test]
+fn default_limits_fit_a_32_bit_address_space() {
+    assert!(limits_fit(Limits::default(), isize::MAX as usize));
+    let address = i32::MAX as usize;
+    assert!(limits_fit(Limits::default(), address));
+    let all = Limits {
+        pending_bytes: address,
+        control_bytes: address,
+        event_bytes: address,
+        approval_bytes: address,
+        task_bytes: address,
+        ..Limits::default()
+    };
+    assert!(limits_fit(all, address));
+    for limits in [
+        Limits {
+            event_bytes: address + 1,
+            ..all
+        },
+        Limits {
+            frame_bytes: address / 64 + 1,
+            ..all
+        },
+        Limits {
+            events: address / 64 + 1,
+            ..all
+        },
+        Limits {
+            pending_bytes: 0,
+            ..all
+        },
+        Limits {
+            control_bytes: all.frame_bytes * 2 - 1,
+            ..all
+        },
+        Limits {
+            approval_timeout: Duration::ZERO,
+            ..all
+        },
+    ] {
+        assert!(!limits_fit(limits, address));
+    }
+}

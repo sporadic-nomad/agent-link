@@ -195,7 +195,10 @@ stop a turn. Event receivers never keep the session alive.
 `Session` and `SessionEvents` are `Send + Sync` and need no async runtime. Each adapter
 keeps its dispatcher thread, and the facade adds only the helper thread above. The facade's
 own lock is taken before an adapter's, never during blocking I/O, a wait or a host
-callback, and adapters never take it. Events are mapped as they are received, so their
+callback, and adapters never take it. A task's waker counts as a host callback: an
+approval answer that ends the connection, such as an expired Codex one, settles the
+tickets and closes the event stream only after the facade's lock is released, so a waker
+may call back into the session. Events are mapped as they are received, so their
 order and bounds are the adapter's.
 
 **A request budget of one is enough for the facade's own requests.** An adapter keeps a
@@ -232,7 +235,7 @@ receives that event**, so `send` stays `Busy` until then.
 | Codex | The root `turn/completed` for the turn that the `turn/start` response named. If that response is a native error, or the turn had already ended when it arrived, the `turn/start` response itself (`native_method` `"turn/start"`, kind `Other`) | Codex's turn status: `completed`, `interrupted` and `failed` map to `Completed`, `Interrupted` and `Failed`, anything else to `Unknown`. A response that ends a turn whose status the adapter didn't record gives `Unknown` | `true` for an error response to `turn/start` |
 | ACP | The `session/prompt` response | `end_turn` is `Completed`, `cancelled` is `Interrupted`, any other stop reason is `Unknown`. An error response is `Failed` | `true` for an error response that arrives before any update or request from the agent in that turn. An error after one is a failed turn, not a refusal |
 | Claude | The next `result` after the send | `success` with `is_error: false` is `Completed`; `error_during_execution`, `error_max_turns`, `error_max_budget_usd` and `error_max_structured_output_retries` are `Failed`; anything else is `Unknown` | Never: Claude's refusals arrive as an error result |
-| Pi | The `agent_settled` that ends the run that the `prompt` started (its response's disposition `started`). A prompt that started no run ends at its response (`native_method` `"response"`, kind `Other`) | `aborted: true` is `Interrupted`; otherwise Pi's own rule, the run's last assistant stop reason: `stop` and `length` are `Completed`, `error` is `Failed`, `aborted` is `Interrupted`, anything else `Unknown`. A prompt without a run: `Completed` for disposition `handled` (an extension consumed it), or `Failed` if Pi reported that the extension command's handler failed, at the response to a `get_state` that the facade then sends, because an extension command can switch sessions: another identity ends the session with `SessionFailure::Protocol` instead of the turn; `Unknown` for `queued` or a disposition the adapter doesn't know | `true` for a `success: false` response, with status `Failed` |
+| Pi | The `agent_settled` that ends the run that the `prompt` started (its response's disposition `started`). A prompt that started no run ends at its response (`native_method` `"response"`, kind `Other`) | `aborted: true` is `Interrupted`; otherwise Pi's own rule, the run's last assistant stop reason: `stop` and `length` are `Completed`, `error` is `Failed`, `aborted` is `Interrupted`, anything else `Unknown`. A prompt without a run: `Completed` for disposition `handled` (an extension consumed it), or `Failed` if Pi reported that the extension command's handler failed (`Unknown` if that report can also be for a prompt that was sent beside the turn's through the native adapter), at the response to a `get_state` that the facade then sends, because an extension command can switch sessions: another identity ends the session with `SessionFailure::Protocol` instead of the turn; `Unknown` for `queued` or a disposition the adapter doesn't know | `true` for a `success: false` response, with status `Failed` |
 
 **Use `turn_end`, not `EventKind::TurnCompleted`:**
 
@@ -262,6 +265,10 @@ receives that event**, so `send` stays `Busy` until then.
   `Failed` with `rejected: false`, so don't send it again as if nothing had happened. ACP
   has no stronger proof of a refusal than that silence: an agent that works without
   reporting anything and then answers with an error looks the same as one that refused.
+  The ACP adapter records that silence as it reads the agent's records, from the moment it
+  hands the prompt to the writer until the response. **It doesn't depend on when you read
+  events:** an update that the agent sent while idle is never the next turn's, even if you
+  read it after `send`.
 
 Codex `turn/start` responses that end nothing are hidden, as the Codex adapter hides every
 response.
@@ -319,7 +326,13 @@ another abort, each answered once the run has settled.
   `agent_start`. Before that, Pi would answer an abort at once, and the run would start
   anyway. **Pi's abort names no run**, so the facade never sends one while the active run
   isn't this turn's, such as a run that an extension started: that prompt is refused, and
-  an abort would stop the extension's run instead. An ACP or Claude turn needs its prompt to be written to the agent first, because
+  an abort would stop the extension's run instead. The facade sends the abort with the Pi
+  adapter's `abort_run`, which checks the run together with the admission and again before
+  it writes the abort. If the turn's run has ended by then, nothing is written.
+  **Once the abort is written, Pi stops whichever run is active when it reads it.** If
+  the turn's run settles and an extension starts another in that time, that run is
+  aborted, and nothing sent to Pi can prevent it. An ACP or Claude turn needs its prompt
+  to be written to the agent first, because
   those adapters write a cancel or control request ahead of queued messages: right after
   `send`, retry `interrupt` until it's admitted.
 - `SessionError::Busy` while a Codex interrupt is pending. Otherwise, as for `send`.

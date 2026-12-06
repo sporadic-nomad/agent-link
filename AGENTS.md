@@ -9,8 +9,9 @@ completion, request-admission and event-queue machinery without sharing wire sem
 The public `portable` module exposes versioned native-event projections (currently with
 `codex`, `acp`, `claude` and `pi`); provider mappings and approval capabilities remain adapter-specific.
 `pi::PiSession` speaks Pi's RPC mode: commands correlated by ID, runs that end at
-`agent_settled`, an identity bound by `get_state` and checked exactly on resume, and
-single-use extension dialog answers. The Pi profile declares `RpcProtocol::PiRpc`.
+`agent_settled`, an identity bound by `get_state` and checked exactly on resume,
+single-use extension dialog answers, and run-scoped aborts (`abort_run`) that are never
+written once their run has ended. The Pi profile declares `RpcProtocol::PiRpc`.
 The optional `session` facade (`session::Session`) gives one code path over those four
 adapters, chosen by `AgentProfile::rpc_protocol`: a handshake helper thread, one
 readiness ticket, one turn-end event per send, scope and replay facts, and single-use
@@ -20,7 +21,11 @@ automatic policies cancel them, and an unanswered one is cancelled at its deadli
 follow-up requests wait for a slot in an adapter's request budget (`handshake::admit`),
 because adapters release a request only after its ticket settles; `send` never waits. It
 only composes the adapters; their semantics stay theirs, and Codex's `turn/start`
-responses reach it through a crate-private hook.
+responses reach it through a crate-private hook. Two more hooks keep its lock and its
+facts independent of the host: a Codex approval claim returns the failure that it caused,
+which the facade publishes after releasing its own lock (a task's waker is a host
+callback), and the ACP adapter records the agent's own records while a prompt is
+outstanding as it reads them, so `TurnEnd::rejected` never depends on when events are read.
 With `tokio`, its tickets and its receiver are awaitable without a thread or a second
 buffer: `protocol`'s completions and event queue wake the task, reached through
 crate-private hooks on the adapters' tickets and receivers.

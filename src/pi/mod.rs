@@ -8,9 +8,10 @@
 //! as [`Event`]s.
 //!
 //! - **Subset.** [`get_state`](PiSession::get_state) (the session's identity),
-//!   [`prompt`](PiSession::prompt) (text only) and [`abort`](PiSession::abort), plus
-//!   answers to extension dialogs. Commands that change the session's identity, queue
-//!   messages into a run, or return model lists aren't sent.
+//!   [`prompt`](PiSession::prompt) (text only), [`abort`](PiSession::abort) and
+//!   [`abort_run`](PiSession::abort_run), plus answers to extension dialogs. Commands
+//!   that change the session's identity, queue messages into a run, or return model
+//!   lists aren't sent.
 //! - **Turns.** A prompt's response means accepted, not finished: see
 //!   [`PromptDisposition`]. A run ends at `agent_settled`, projected as
 //!   [`TurnCompleted`](crate::portable::EventKind::TurnCompleted), never at `agent_end`.
@@ -108,8 +109,22 @@ pub fn launch_with_options(options: &RpcLaunchOptions) -> crate::Result<RpcLaunc
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Action {
     Command(Command),
+    /// An abort for one run only: [`Run::count`] at its admission. It isn't written once
+    /// that run has ended.
+    AbortRun(u64),
     /// A dialog reply, which Pi doesn't answer.
     Reply,
+}
+
+impl Action {
+    /// The command that the response must name. `None` for a frame that Pi doesn't answer.
+    fn command(self) -> Option<Command> {
+        match self {
+            Self::Command(command) => Some(command),
+            Self::AbortRun(_) => Some(Command::Abort),
+            Self::Reply => None,
+        }
+    }
 }
 
 type Pending = crate::protocol::Pending<Action, Outcome, Outcome>;
@@ -130,6 +145,8 @@ struct Offered {
 struct Run {
     /// Between `agent_start` and `agent_settled`.
     running: bool,
+    /// Runs started so far, which tells the active run from every other one.
+    count: u64,
     /// The last assistant message's `stopReason` in this run.
     stop_reason: Option<String>,
     /// Assistant messages so far, for text item IDs.
@@ -139,9 +156,11 @@ struct Run {
     /// The prompt request whose response said that a run started for it, until that run's
     /// `agent_start`. Pi sends that response before the run's first record.
     announced: Option<String>,
-    /// Pi reported a failed extension command (`extension_error` with `event: "command"`)
-    /// since the last prompt was admitted. Pi sends it before that prompt's response.
-    command_failed: bool,
+    /// The unanswered prompts that a failed extension command (`extension_error` with
+    /// `event: "command"`) can be for, by request ID. Pi sends that record before the
+    /// prompt's response and names no request in it, so it is `true` only for a prompt that
+    /// was the only one on the wire then. An entry lasts until its prompt's response.
+    command_errors: Vec<(String, bool)>,
 }
 
 #[derive(Default)]
@@ -361,7 +380,8 @@ impl PiSession {
 
     /// Asks Pi to abort the active run, retry or compaction. Sent ahead of queued prompts.
     /// Pi's abort names no run: it stops whichever is active, including one that an
-    /// extension started. [`Snapshot::run_prompt`] tells whose the active run is.
+    /// extension started. [`Snapshot::run_prompt`] tells whose the active run is, and
+    /// [`abort_run`](Self::abort_run) aborts only a prompt's own.
     ///
     /// **Pi answers only once the session is idle**, after the run's `agent_settled`, so
     /// `deadline` must leave time for the run to stop: missing it ends the session with
@@ -373,6 +393,30 @@ impl PiSession {
     /// confirmed.
     pub fn abort(&self, deadline: Instant) -> Result<Ticket, PiError> {
         self.shared.command(Command::Abort, None, deadline)
+    }
+
+    /// [`abort`](Self::abort) for one run only: the run that the prompt request `prompt`
+    /// ([`Ticket::id`]) started, as [`Snapshot::run_prompt`] names it.
+    ///
+    /// The run is checked together with the admission, and again when the abort's turn to
+    /// be written comes: if the run has ended by then, nothing is sent, and the ticket
+    /// settles with [`Outcome::RunEnded`]. So an abort that waited for the pipe never
+    /// stops a later run, such as one that an extension started meanwhile.
+    ///
+    /// **Pi's abort still names no run.** Once the abort is on its way, Pi stops whichever
+    /// run is active when it reads it. If this run settles and another starts in that
+    /// time, which the adapter can't see until Pi's records arrive, the other run is
+    /// aborted. Nothing sent to Pi can prevent that.
+    ///
+    /// The deadline is as for [`abort`](Self::abort).
+    ///
+    /// # Errors
+    ///
+    /// As [`abort`](Self::abort), and [`PiError::InvalidState`] if that prompt's run isn't
+    /// active: not yet (its `agent_start` hasn't arrived), not any more, or never.
+    pub fn abort_run(&self, prompt: &str, deadline: Instant) -> Result<Ticket, PiError> {
+        self.shared
+            .request(Command::Abort, None, Some(prompt), deadline)
     }
 }
 
@@ -410,6 +454,18 @@ impl Shared {
         message: Option<&str>,
         deadline: Instant,
     ) -> Result<Ticket, PiError> {
+        self.request(command, message, None, deadline)
+    }
+
+    /// Admits a command. With `run`, only while the run that this prompt request started
+    /// is active.
+    fn request(
+        &self,
+        command: Command,
+        message: Option<&str>,
+        run: Option<&str>,
+        deadline: Instant,
+    ) -> Result<Ticket, PiError> {
         let limit = self.limits.max_frame_bytes;
         if let Some(text) = message.filter(|text| text.len() >= limit) {
             return Err(Error::InputTooLarge {
@@ -433,19 +489,17 @@ impl Shared {
         {
             return Err(PiError::InvalidState);
         }
+        let action = match run {
+            // Under the lock that the run's records are applied under, so the run can't
+            // end between this check and the admission.
+            Some(prompt) if state.snapshot.run_prompt.as_deref() != Some(prompt) => {
+                return Err(PiError::InvalidState);
+            }
+            Some(_) => Action::AbortRun(state.run.count),
+            None => Action::Command(command),
+        };
         let control = command == Command::Abort;
-        let ticket = self.enqueue(
-            &mut state,
-            Some(id),
-            Action::Command(command),
-            line,
-            control,
-            deadline,
-        )?;
-        if command == Command::Prompt {
-            // Only a command error after this prompt can be its own.
-            state.run.command_failed = false;
-        }
+        let ticket = self.enqueue(&mut state, Some(id), action, line, control, deadline)?;
         drop(state);
         self.wake();
         Ok(ticket)
@@ -541,42 +595,47 @@ impl Shared {
     }
 
     fn stop(&self, failure: Failure) {
-        let pending = {
+        let settled: Vec<_> = {
             let mut state = lock(&self.state);
-            if state.snapshot.failure.is_some() {
-                return;
-            }
-            state.snapshot.failure = Some(failure.clone());
+            let failure = state.snapshot.failure.get_or_insert(failure).clone();
             state.dialogs.clear();
-            std::mem::take(&mut state.pending)
+            // Every completion stays registered until it is settled below. A second
+            // caller, such as a host's close that races the dispatcher's own failure,
+            // then settles them too, instead of returning before the first has finished.
+            let mut settled = Vec::new();
+            for p in &mut state.pending {
+                let write = p.receipt.as_ref().and_then(|r| match r.status() {
+                    RpcWriteStatus::Finished(write) => Some(write),
+                    _ => None,
+                });
+                let outcome = p.request_outcome.get_or_insert_with(|| {
+                    if p.id.is_none() && write == Some(RpcWriteOutcome::Written) {
+                        Outcome::Written
+                    } else if !p.dispatched || matches!(write, Some(RpcWriteOutcome::NotWritten(_)))
+                    {
+                        Outcome::NotSent(failure.clone())
+                    } else {
+                        Outcome::OutcomeUnknown {
+                            failure: failure.clone(),
+                            write,
+                        }
+                    }
+                });
+                // Pi's requests have no separate reply completion; settled like the
+                // others' for the shared record.
+                for completion in p.reply.iter().chain(&p.request) {
+                    settled.push((Arc::clone(completion), outcome.clone()));
+                }
+            }
+            settled
         };
-        for p in pending {
-            let write = p.receipt.as_ref().and_then(|r| match r.status() {
-                RpcWriteStatus::Finished(write) => Some(write),
-                _ => None,
-            });
-            let outcome = match p.request_outcome {
-                Some(outcome) => outcome,
-                None if p.id.is_none() && write == Some(RpcWriteOutcome::Written) => {
-                    Outcome::Written
-                }
-                None if !p.dispatched || matches!(write, Some(RpcWriteOutcome::NotWritten(_))) => {
-                    Outcome::NotSent(failure.clone())
-                }
-                None => Outcome::OutcomeUnknown {
-                    failure: failure.clone(),
-                    write,
-                },
-            };
-            // Pi's requests have no separate reply completion; settled like the others' for
-            // the shared record.
-            if let Some(completion) = p.reply {
-                completion.finish(outcome.clone());
-            }
-            if let Some(completion) = p.request {
-                completion.finish(outcome);
-            }
+        // Never under the lock: settling a ticket wakes its waiters.
+        for (completion, outcome) in settled {
+            completion.finish(outcome);
         }
+        // The failure refuses every admission, so all that was registered is settled now.
+        let pending = std::mem::take(&mut lock(&self.state).pending);
+        drop(pending);
         self.events.close();
         self.wake();
     }
@@ -632,43 +691,45 @@ fn check_launch(args: &[String], resume: Option<&Resume>, limits: Limits) -> cra
 }
 
 fn validate_limits(l: Limits) -> crate::Result<()> {
-    let counts = [
-        l.max_frame_bytes,
-        l.pending_requests,
-        l.pending_bytes,
-        l.control_capacity,
-        l.control_bytes,
-        l.dialogs,
-        l.dialog_bytes,
-        l.events,
-        l.event_bytes,
-    ];
+    if limits_fit(l, isize::MAX as usize) {
+        Ok(())
+    } else {
+        Err(Error::InvalidInput("invalid Pi adapter limits".into()))
+    }
+}
+
+/// Whether the budgets are valid where an allocation holds at most `address` bytes:
+/// `isize::MAX`, and a parameter so that a test can ask for another target's.
+fn limits_fit(l: Limits, address: usize) -> bool {
     let memory = [
         (l.pending_requests, std::mem::size_of::<Pending>()),
         (l.control_capacity, std::mem::size_of::<Pending>()),
         (l.dialogs, std::mem::size_of::<Offered>()),
         (l.events, std::mem::size_of::<Event>()),
     ];
+    // A byte budget is only compared with a total that never exceeds it, so it needs no
+    // room for arithmetic.
+    let budgets = [
+        l.pending_bytes,
+        l.control_bytes,
+        l.dialog_bytes,
+        l.event_bytes,
+    ];
     let later = |d: Duration| Instant::now().checked_add(d).is_none();
-    if counts
-        .iter()
-        .any(|&n| n == 0 || n > isize::MAX as usize / 32)
-        || memory
-            .iter()
-            .any(|(n, size)| n.checked_mul(*size).is_none_or(|n| n > isize::MAX as usize))
-        || l.max_frame_bytes < 128
-        || l.control_capacity < 2
-        || l.control_bytes < l.max_frame_bytes * 2
-        || l.pending_bytes < l.max_frame_bytes
-        || l.event_bytes < l.max_frame_bytes
-        || l.dialog_timeout.is_zero()
-        || l.control_timeout.is_zero()
-        || later(l.dialog_timeout)
-        || later(l.control_timeout)
-    {
-        return Err(Error::InvalidInput("invalid Pi adapter limits".into()));
-    }
-    Ok(())
+    memory.iter().all(|(n, size)| {
+        *n != 0 && n.checked_mul(*size).is_some_and(|bytes| bytes <= address)
+    }) && budgets.iter().all(|&n| n != 0 && n <= address)
+        // The frame is the only size that is multiplied: doubled here and for the
+        // transport's input queue, which has a stricter bound of its own.
+        && (128..=address / 32).contains(&l.max_frame_bytes)
+        && l.control_capacity >= 2
+        && l.control_bytes >= l.max_frame_bytes * 2
+        && l.pending_bytes >= l.max_frame_bytes
+        && l.event_bytes >= l.max_frame_bytes
+        && !l.dialog_timeout.is_zero()
+        && !l.control_timeout.is_zero()
+        && !later(l.dialog_timeout)
+        && !later(l.control_timeout)
 }
 
 /// Checks nesting and size before serde's recursive serializer runs.
@@ -788,6 +849,7 @@ fn dispatch(
     draining: &mut bool,
     send: &mut impl FnMut(&str, Instant) -> crate::Result<RpcWriteReceipt>,
 ) {
+    discard_ended_aborts(shared);
     for control in [true, false] {
         let outgoing = {
             let mut state = lock(&shared.state);
@@ -854,6 +916,41 @@ fn dispatch(
             }
         }
     }
+}
+
+/// Settles the unwritten aborts whose run has ended since their admission
+/// ([`PiSession::abort_run`]), without writing them.
+///
+/// A run starts and ends only as this thread reads Pi's records, between two dispatches.
+/// So an abort that is written after this check is for the run that was active at the last
+/// record read. What Pi does before it reads the abort isn't known here.
+fn discard_ended_aborts(shared: &Shared) {
+    let ended: Vec<_> = {
+        let mut state = lock(&shared.state);
+        let active = state.run.running.then_some(state.run.count);
+        let ended = |p: &&mut Pending| match p.action {
+            Action::AbortRun(run) => !p.dispatched && Some(run) != active,
+            _ => false,
+        };
+        let mut completions = Vec::new();
+        for p in state.pending.iter_mut().filter(ended) {
+            // Committed first, so that a racing close settles the ticket the same way.
+            p.responded = true;
+            p.request_outcome = Some(Outcome::RunEnded);
+            p.line = None;
+            completions.extend(p.request.clone());
+        }
+        completions
+    };
+    if ended.is_empty() {
+        return;
+    }
+    for completion in ended {
+        completion.finish(Outcome::RunEnded);
+    }
+    lock(&shared.state)
+        .pending
+        .retain(|p| !(matches!(p.action, Action::AbortRun(_)) && !p.dispatched && p.responded));
 }
 
 /// Settles written replies, enforces deadlines and expires dialogs.
@@ -970,6 +1067,10 @@ fn response(shared: &Shared, record: &Record) -> Result<(), Failure> {
     let success = frame["success"].as_bool().ok_or(Failure::Protocol)?;
     let (completion, outcome, response) = {
         let mut state = lock(&shared.state);
+        // An ended session's tickets are being settled with what was known at its end.
+        if state.snapshot.failure.is_some() {
+            return Ok(());
+        }
         let found = state.pending.iter().position(|p| p.id.as_ref() == Some(id));
         let Some(index) = found else {
             return Ok(());
@@ -984,7 +1085,7 @@ fn response(shared: &Shared, record: &Record) -> Result<(), Failure> {
         if p.deadline <= Instant::now() {
             return Err(Failure::DeadlineExceeded);
         }
-        let Action::Command(sent) = p.action else {
+        let Some(sent) = p.action.command() else {
             return Err(Failure::Protocol);
         };
         if command != sent.as_str() {
@@ -992,18 +1093,26 @@ fn response(shared: &Shared, record: &Record) -> Result<(), Failure> {
         }
         let mut disposition = None;
         let mut matches = true;
-        let mut command_failed = false;
+        let mut command_failure = CommandFailure::None;
+        // Whatever the response says, no later command error is this prompt's.
+        let errors = &mut state.run.command_errors;
+        let reported = errors.iter().position(|(prompt, _)| prompt == id);
+        let reported = reported.map(|index| errors.swap_remove(index).1);
         if success {
             match sent {
                 Command::GetState => matches = bind(shared, &mut state, &frame["data"])?,
                 Command::Prompt => {
                     let prompt = PromptDisposition::from_data(&frame["data"]);
                     disposition = Some(prompt);
-                    let failed = std::mem::take(&mut state.run.command_failed);
-                    match prompt {
+                    match (prompt, reported) {
                         // The run's `agent_start` comes next.
-                        PromptDisposition::Started => state.run.announced = Some(id.clone()),
-                        PromptDisposition::Handled => command_failed = failed,
+                        (PromptDisposition::Started, _) => state.run.announced = Some(id.clone()),
+                        (PromptDisposition::Handled, Some(true)) => {
+                            command_failure = CommandFailure::Reported;
+                        }
+                        (PromptDisposition::Handled, Some(false)) => {
+                            command_failure = CommandFailure::Indeterminate;
+                        }
                         _ => {}
                     }
                 }
@@ -1027,7 +1136,7 @@ fn response(shared: &Shared, record: &Record) -> Result<(), Failure> {
             command: sent,
             success,
             disposition,
-            command_failed,
+            command_failure,
         };
         (p.request.clone(), outcome, response)
     };
@@ -1148,6 +1257,7 @@ fn project(state: &mut State, frame: &Value) -> Projected {
         // A later `agent_start` in the same run (a retry or a continuation) isn't a new turn.
         "agent_start" if !run.running => {
             run.running = true;
+            run.count += 1;
             run.stop_reason = None;
             state.snapshot.running = true;
             state.snapshot.run_prompt = run.announced.take();
@@ -1193,9 +1303,23 @@ fn project(state: &mut State, frame: &Value) -> Projected {
         }
         "message_update" => text(run.current, &frame["assistantMessageEvent"]),
         // Pi reports a command handler that threw this way, and still answers the prompt as
-        // handled.
+        // handled. The record names no request: it's a prompt's own only if no other
+        // prompt was on the wire and unanswered with it.
         "extension_error" => {
-            run.command_failed |= frame["event"] == "command";
+            if frame["event"] == "command" {
+                let unanswered = state.pending.iter().filter(|p| {
+                    p.action == Action::Command(Command::Prompt) && p.dispatched && !p.responded
+                });
+                let prompts: Vec<&String> = unanswered.filter_map(|p| p.id.as_ref()).collect();
+                let only = prompts.len() == 1;
+                for prompt in prompts {
+                    let errors = &mut run.command_errors;
+                    match errors.iter_mut().find(|(seen, _)| seen == prompt) {
+                        Some((_, own)) => *own |= only,
+                        None => errors.push((prompt.clone(), only)),
+                    }
+                }
+            }
             Projected::other()
         }
         kind @ ("tool_execution_start" | "tool_execution_update" | "tool_execution_end") => {

@@ -835,6 +835,58 @@ fn invalid_decision_never_grants_permission() {
     assert_eq!(app.failure(), Some(Failure::Protocol));
 }
 
+/// A connection with one approval that has just expired, before the dispatcher has seen
+/// it, and a request that the connection's end settles. Also for the session facade's
+/// tests.
+#[cfg(feature = "session")]
+pub(crate) fn with_expired_approval() -> (CodexAppServer, CodexEvents, Approval, RequestTicket) {
+    let (app, events) = ready(CodexLimits::default());
+    let token = approval(&app, &events, json!(1));
+    let pending = app.turn_steer("a", "pending", deadline()).unwrap();
+    for a in lock(&app.shared.state).approvals.values_mut() {
+        Arc::make_mut(&mut a.request).deadline = Instant::now();
+    }
+    (app, events, token, pending)
+}
+
+/// The session facade claims an approval under its own lock. A claim that ends the
+/// connection records the failure at once, so nothing more is admitted, but it settles no
+/// ticket and closes no stream: that wakes waiters, and is left to the caller.
+#[cfg(feature = "session")]
+#[test]
+fn a_claim_that_ends_the_connection_leaves_its_publication_to_the_caller() {
+    for decision in ["decline", "unoffered"] {
+        let (app, events, token, pending) = with_expired_approval();
+        let clone = token.clone();
+        let (reply, ended) = token.claim(json!(decision));
+        assert!(matches!(reply, Err(CodexError::StaleApproval)));
+        assert_eq!(app.failure(), Some(Failure::ApprovalExpired));
+        assert!(matches!(
+            app.turn_steer("a", "late", deadline()),
+            Err(CodexError::Closed(Failure::ApprovalExpired))
+        ));
+        assert!(pending.outcome().is_none(), "nothing is settled yet");
+        // The token is used up, and a second claim has nothing more to publish.
+        let (reply, again) = clone.claim(json!("decline"));
+        assert!(matches!(reply, Err(CodexError::StaleApproval)));
+        assert!(again.is_none());
+
+        ended.expect("a failure to publish").publish();
+        assert!(matches!(
+            &*pending.outcome().unwrap(),
+            RequestOutcome::NotSent(Failure::ApprovalExpired)
+        ));
+        assert!(lock(&app.shared.state).pending.is_empty());
+        assert!(events.recv_until(deadline()).is_none(), "the stream closed");
+    }
+    // An admitted reply ends nothing.
+    let (app, events) = ready(CodexLimits::default());
+    let token = approval(&app, &events, json!(1));
+    let (reply, ended) = token.claim(json!("decline"));
+    assert!(reply.is_ok() && ended.is_none());
+    assert_eq!(app.failure(), None);
+}
+
 #[test]
 fn expired_approval_is_stale_regardless_of_maintenance_order() {
     for maintenance_first in [false, true] {

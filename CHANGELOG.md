@@ -83,7 +83,18 @@ format. Versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
     agent can have done work first. Hosts that retried on `rejected` no longer repeat it.
   - **A Pi `interrupt`** returns `NoActiveTurn` unless the active run is the one that this
     turn's prompt started. Pi's abort names no run, so it could stop an extension's run
-    while the turn's prompt was still unanswered or refused.
+    while the turn's prompt was still unanswered or refused. The run is now checked
+    together with the abort's admission and again before the abort is written
+    (`pi::PiSession::abort_run`), so an abort that waited never stops a later run. Once
+    it's written, Pi still stops whichever run is active when it reads it.
+  - **`TurnEnd::rejected` for ACP no longer depends on when events are read.** The ACP
+    adapter records the agent's own records while the prompt is outstanding, as it reads
+    them. An update that the agent sent while idle, and that the host read only after
+    `send`, made a refused turn end with `rejected: false`.
+  - **An approval answer that ends a Codex connection** (an expired approval, or a full
+    control queue) settles the tickets and closes the event stream only after the
+    facade's lock is released. A task waker that called back into the session, such as
+    `Session::failure`, could deadlock on that lock.
   - **A handled Pi prompt whose extension command failed** ends its turn as `Failed`, not
     `Completed`. Pi 1.8.0 answers it as handled after an `extension_error` for `command`.
   - **Text that names a session before the root's identity is known** (a new Codex thread
@@ -98,8 +109,18 @@ format. Versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
     Pi prompt's identity check that finds the budget full waits on a short-lived thread.
   - `cargo doc --features session` without `tokio` builds again with warnings denied.
 - `pi::Snapshot::run_prompt` names the prompt request that started the active run, and
-  `pi::Response::command_failed` marks a handled prompt whose extension command Pi
-  reported as failed.
+  `pi::Response::command_failure` (`pi::CommandFailure`) says whether Pi reported a
+  handled prompt's extension command as failed: `Reported` if the prompt was the only
+  unanswered one when Pi's record arrived, `Indeterminate` if several were, because that
+  record names no request. The facade ends such a turn as `Failed`, or `Unknown` for
+  `Indeterminate`.
+- `pi::PiSession::abort_run(prompt_id, deadline)` aborts only the run that a prompt
+  started. It's refused with `PiError::InvalidState` unless that run is active, and an
+  abort whose run ended before its write is never written: its ticket settles with the
+  new `pi::Outcome::RunEnded`. `abort` still stops whichever run is active.
+- `pi::PiSession::close` returns with every ticket settled even when it races another
+  close or the session's own failure. The second caller returned at once, before the
+  first had settled them.
 - `session` now drives Pi too, and implies `pi`. The built-in `pi` profile declares the new
   `RpcProtocol::PiRpc`, and `session::profile_launch` starts `pi::launch_with_options` for
   a profile with the ID `pi`. The handshake is `get_state`; `with_resume` adds
@@ -122,6 +143,15 @@ format. Versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   protocol. The facade's Pi records follow the adapter's fixtures; it has been tested only
   against an offline fake agent on macOS, and no live Pi interoperability has been
   checked.
+
+### Fixed
+
+- The default `claude::Limits` are valid on 32-bit targets, and so are the new
+  `pi::Limits`. Byte budgets were capped as if they were multiplied, so Claude's 32 MiB
+  budgets (and Pi's 64 MiB event budget) exceeded the cap by one byte there, and every
+  default spawn returned `InvalidInput`. A byte budget may now be as large as
+  `isize::MAX`; frame limits and counts keep their bounds. No 32-bit target has been
+  built or run: the check is a unit test of the validators with a 32-bit bound.
 
 ## [0.4.1] — 2026-12-05
 

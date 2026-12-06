@@ -149,6 +149,36 @@ impl Default for Limits {
         }
     }
 }
+/// Whether the limits are valid where an allocation holds at most `address` bytes:
+/// `isize::MAX`, and a parameter so that a test can ask for another target's.
+fn limits_fit(limits: Limits, address: usize) -> bool {
+    // The frame is doubled for the transport's input queue, and counts multiply fixed
+    // record sizes, so both keep room for that.
+    let scaled = [
+        limits.frame_bytes,
+        limits.pending,
+        limits.control_pending,
+        limits.events,
+        limits.approvals,
+        limits.tasks,
+    ];
+    // A byte budget is only compared with a total that never exceeds it by more than a
+    // frame, so it needs no such room.
+    let budgets = [
+        limits.pending_bytes,
+        limits.control_bytes,
+        limits.event_bytes,
+        limits.approval_bytes,
+        limits.task_bytes,
+    ];
+    scaled.iter().all(|&n| n != 0 && n <= address / 64)
+        && budgets.iter().all(|&n| n != 0 && n <= address)
+        && limits.control_bytes >= limits.frame_bytes.saturating_mul(2)
+        && !limits.approval_timeout.is_zero()
+        && Instant::now()
+            .checked_add(limits.approval_timeout)
+            .is_some()
+}
 /// Native event retention policy. Snapshots, tickets and approval requests are independent.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum NativeEvents {
@@ -552,37 +582,7 @@ impl ClaudeSession {
         if let Some(tools) = &spec.launch.tools {
             tools.require_backend(crate::tools::McpBackend::Claude)?;
         }
-        if limits.frame_bytes == 0
-            || limits.pending == 0
-            || limits.events == 0
-            || limits.event_bytes == 0
-            || limits.pending_bytes == 0
-            || limits.control_pending == 0
-            || limits.control_bytes < limits.frame_bytes.saturating_mul(2)
-            || limits.approval_bytes == 0
-            || limits.approvals == 0
-            || limits.tasks == 0
-            || limits.task_bytes == 0
-            || limits.approval_timeout.is_zero()
-            || [
-                limits.frame_bytes,
-                limits.pending,
-                limits.events,
-                limits.event_bytes,
-                limits.approvals,
-                limits.pending_bytes,
-                limits.control_bytes,
-                limits.control_pending,
-                limits.approval_bytes,
-                limits.tasks,
-                limits.task_bytes,
-            ]
-            .iter()
-            .any(|n| *n > isize::MAX as usize / 64)
-            || Instant::now()
-                .checked_add(limits.approval_timeout)
-                .is_none()
-        {
+        if !limits_fit(limits, isize::MAX as usize) {
             return Err(Error::InvalidInput("invalid Claude limits".into()));
         }
         if spec.launch.args.iter().any(|a| {

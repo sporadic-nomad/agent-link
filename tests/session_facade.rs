@@ -1452,6 +1452,28 @@ fn an_acp_error_after_the_agents_own_messages_is_not_a_refusal() {
     assert_eq!(peer.send_turn("hello"), ("hi".into(), completed()));
 }
 
+/// Whether an ACP error refused the turn follows from what the agent sent while the prompt
+/// was outstanding, never from when the host reads events: an update that the agent sent
+/// while idle, and that is read only after the next send, isn't that turn's.
+#[test]
+fn an_acp_update_from_before_the_send_never_hides_a_refusal() {
+    let peer = start(RpcProtocol::Acp, "session");
+    ready(&peer);
+    assert_eq!(peer.send_turn("trail"), ("hi".into(), completed()));
+    let NativeSession::Acp(acp) = peer.session.native() else {
+        unreachable!()
+    };
+    // The adapter has read the agent's idle update. Its event is still unread.
+    common::wait_until("the idle update", || {
+        acp.snapshot().config_options.is_some()
+    });
+    assert_eq!(
+        peer.send_turn("reject"),
+        (String::new(), end(CompletionStatus::Failed, true))
+    );
+    assert_eq!(peer.send_turn("hello"), ("hi".into(), completed()));
+}
+
 /// A new Codex thread's identity is known only from the `thread/start` response. Text
 /// that names a thread before that can be another thread's, so it's never the root's
 /// reply. A resumed thread's root is the ID asked for, so its scope is known at once.

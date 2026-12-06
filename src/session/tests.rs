@@ -625,27 +625,73 @@ fn follow_up_requests_wait_for_a_request_slot_within_their_deadline() {
     assert!(Instant::now() >= soon);
 }
 
-/// Only the responses to this client's own requests don't show an ACP turn at work.
+/// Answering a Codex approval can end its connection, as an expired one does. That
+/// settles tickets and closes the event stream, which wakes the host's tasks, and a waker
+/// may call back into the session: it must find the facade's lock free.
+#[cfg(feature = "tokio")]
 #[test]
-fn acp_agent_messages_are_everything_but_this_clients_responses() {
-    for method in [
-        "initialize",
-        "session/new",
-        "session/load",
-        "session/resume",
-        "session/set_mode",
-        "session/set_config_option",
-        "session/prompt",
-        "control",
-    ] {
-        assert!(acp_response(method), "{method}");
+fn an_answer_that_ends_the_connection_wakes_the_host_without_the_facades_lock() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::task::{Context, Wake, Waker};
+
+    /// Takes the facade's lock when woken, as `Session::failure` does.
+    struct Reenters {
+        core: Arc<Core>,
+        woken: AtomicUsize,
+        locked: AtomicUsize,
     }
-    for method in [
-        "session/update",
-        "session/request_permission",
-        "fs/read_text_file",
-        "",
-    ] {
-        assert!(!acp_response(method), "{method}");
+    impl Wake for Reenters {
+        fn wake(self: Arc<Self>) {
+            self.woken.fetch_add(1, Ordering::SeqCst);
+            if self.core.state.try_lock().is_ok() {
+                self.locked.fetch_add(1, Ordering::SeqCst);
+            }
+        }
     }
+
+    let (app, events, token, pending) = codex::tests::with_expired_approval();
+    let core = Arc::new(Core {
+        state: Mutex::new(State {
+            phase: Phase::Ready,
+            failure: None,
+            root: None,
+            turn: None,
+            interrupted: false,
+            epoch: 0,
+            acp_load: None,
+            replies: Replies::new(Mode::Items),
+        }),
+        ready: Completion::new(),
+        protocol: RpcProtocol::CodexAppServer,
+        approvals: ApprovalPolicy::Surface,
+        resume: None,
+        turn_timeout: Duration::from_secs(60),
+    });
+    let host = Arc::new(Reenters {
+        core: Arc::clone(&core),
+        woken: AtomicUsize::new(0),
+        locked: AtomicUsize::new(0),
+    });
+    let waker = Waker::from(Arc::clone(&host));
+    assert!(
+        events
+            .queue()
+            .poll_recv(&mut Context::from_waker(&waker))
+            .is_pending()
+    );
+
+    let mut approval = SessionApproval::new(NativeApproval::Codex(token));
+    approval.bind(Arc::clone(&core), 0);
+    assert!(matches!(approval.deny(), Err(SessionError::StaleApproval)));
+    assert_eq!(app.failure(), Some(codex::Failure::ApprovalExpired));
+    assert!(pending.outcome().is_some(), "published before returning");
+    assert_eq!(host.woken.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        host.locked.load(Ordering::SeqCst),
+        1,
+        "woken under the lock"
+    );
+    // The turn check still comes first: a stale token claims nothing.
+    lock(&core.state).epoch = 1;
+    assert!(matches!(approval.deny(), Err(SessionError::StaleApproval)));
 }

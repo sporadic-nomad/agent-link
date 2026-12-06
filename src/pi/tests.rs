@@ -479,22 +479,24 @@ fn the_active_run_names_the_prompt_that_started_it() {
     }
 }
 
+/// The fixture's `extension_error` record for `event`.
+fn extension_error(event: &str) -> Value {
+    let records = fixture()["other"].clone();
+    let mut errors = records.as_array().unwrap().iter();
+    let found = errors.find(|r| r["type"] == "extension_error" && r["event"] == event);
+    found.expect("the fixture's error").clone()
+}
+
 /// Pi answers a prompt whose extension command threw as handled, after an
-/// `extension_error` for `command`. Only that error, after the prompt's admission, marks
-/// the response.
+/// `extension_error` for `command`. Only that error, while the prompt is on the wire and
+/// unanswered, marks the response.
 #[test]
 fn a_failed_extension_command_marks_its_handled_response() {
-    let errors = fixture()["other"].clone();
-    let error = |event: &str| {
-        let errors = errors.as_array().unwrap().iter();
-        let mut found = errors.filter(|r| r["type"] == "extension_error" && r["event"] == event);
-        found.next().expect("the fixture's error").clone()
-    };
     let handled = |shared: &Arc<Shared>, before: &[&str], after: &[&str], answer_name: &str| {
         let mut seq = 0;
         let mut feed_all = |events: &[&str]| {
             for event in events {
-                feed(shared, seq, &error(event)).unwrap();
+                feed(shared, seq, &extension_error(event)).unwrap();
                 assert!(matches!(recv(shared).portable.kind, EventKind::Other));
                 seq += 1;
             }
@@ -504,31 +506,115 @@ fn a_failed_extension_command_marks_its_handled_response() {
         written(shared);
         feed_all(after);
         feed(shared, 99, &answer(answer_name, prompt.id())).unwrap();
-        recv(shared).response.unwrap().command_failed
+        recv(shared).response.unwrap().command_failure
     };
-    assert!(handled(&shared(), &[], &["command"], "prompt_handled"));
-    assert!(handled(
-        &shared(),
-        &[],
-        &["command", "tool_call"],
-        "prompt_handled"
-    ));
+    let reported = CommandFailure::Reported;
+    let none = CommandFailure::None;
+    let run = |before: &[&str], after: &[&str]| handled(&shared(), before, after, "prompt_handled");
+    assert_eq!(run(&[], &["command"]), reported);
+    assert_eq!(run(&[], &["command", "tool_call"]), reported);
     // Another handler's error, or none.
-    assert!(!handled(&shared(), &[], &["tool_call"], "prompt_handled"));
-    assert!(!handled(&shared(), &[], &[], "prompt_handled"));
+    assert_eq!(run(&[], &["tool_call"]), none);
+    assert_eq!(run(&[], &[]), none);
     // A command error before this prompt was admitted was another prompt's.
-    assert!(!handled(&shared(), &["command"], &[], "prompt_handled"));
+    assert_eq!(run(&["command"], &[]), none);
     // Only a handled prompt ran a command, and each error marks one response.
     for name in ["prompt_started", "prompt_queued", "prompt_future"] {
         let shared = shared();
-        assert!(!handled(&shared, &[], &["command"], name), "{name}");
+        assert_eq!(handled(&shared, &[], &["command"], name), none, "{name}");
         let prompt = command(&shared, Command::Prompt);
         if let Ok(prompt) = prompt {
             written(&shared);
             feed(&shared, 100, &answer("prompt_handled", prompt.id())).unwrap();
-            assert!(!recv(&shared).response.unwrap().command_failed, "{name}");
+            let response = recv(&shared).response.unwrap();
+            assert_eq!(response.command_failure, none, "{name}");
         }
     }
+    assert!(lock(&shared().state).run.command_errors.is_empty());
+}
+
+/// Pi's error record names no request, and prompts can overlap. A prompt that is admitted
+/// later never clears or takes an earlier prompt's failure, another response never uses it
+/// up, and a failure that can be either prompt's is reported as that.
+#[test]
+fn a_command_failure_is_attributed_only_among_the_prompts_on_the_wire() {
+    let error = extension_error("command");
+    let failure = |shared: &Arc<Shared>, name: &str, prompt: &Ticket| {
+        feed(shared, 99, &answer(name, prompt.id())).unwrap();
+        recv(shared).response.unwrap().command_failure
+    };
+
+    // The error arrives for the only prompt on the wire. Another one is admitted, and
+    // written, before that prompt's response.
+    let shared = self::shared();
+    let first = command(&shared, Command::Prompt).unwrap();
+    written(&shared);
+    feed(&shared, 0, &error).unwrap();
+    recv(&shared);
+    let second = command(&shared, Command::Prompt).unwrap();
+    let state = command(&shared, Command::GetState).unwrap();
+    written(&shared);
+    // Another request's response between the error and the prompt's.
+    feed(&shared, 1, &answer("get_state", state.id())).unwrap();
+    recv(&shared);
+    assert_eq!(
+        failure(&shared, "prompt_handled", &first),
+        CommandFailure::Reported
+    );
+    assert_eq!(
+        failure(&shared, "prompt_handled", &second),
+        CommandFailure::None
+    );
+
+    // Two prompts on the wire: the error can be either's, in whichever order Pi answers.
+    for first_answered in [0, 1] {
+        let shared = self::shared();
+        let prompts = [
+            command(&shared, Command::Prompt).unwrap(),
+            command(&shared, Command::Prompt).unwrap(),
+        ];
+        written(&shared);
+        feed(&shared, 0, &error).unwrap();
+        recv(&shared);
+        for index in [first_answered, 1 - first_answered] {
+            assert_eq!(
+                failure(&shared, "prompt_handled", &prompts[index]),
+                CommandFailure::Indeterminate
+            );
+        }
+        assert!(lock(&shared.state).run.command_errors.is_empty());
+    }
+
+    // A second error while only one of them is still unanswered is that prompt's own. A
+    // refused prompt reports nothing, and leaves nothing behind.
+    let shared = self::shared();
+    let refused = command(&shared, Command::Prompt).unwrap();
+    let handled = command(&shared, Command::Prompt).unwrap();
+    written(&shared);
+    feed(&shared, 0, &error).unwrap();
+    recv(&shared);
+    assert_eq!(
+        failure(&shared, "prompt_refused", &refused),
+        CommandFailure::None
+    );
+    feed(&shared, 1, &error).unwrap();
+    recv(&shared);
+    assert_eq!(
+        failure(&shared, "prompt_handled", &handled),
+        CommandFailure::Reported
+    );
+    assert!(lock(&shared.state).run.command_errors.is_empty());
+
+    // A prompt that is admitted but not written can't have run a command yet.
+    let shared = self::shared();
+    let queued = command(&shared, Command::Prompt).unwrap();
+    feed(&shared, 0, &error).unwrap();
+    recv(&shared);
+    written(&shared);
+    assert_eq!(
+        failure(&shared, "prompt_handled", &queued),
+        CommandFailure::None
+    );
 }
 
 #[test]
@@ -726,6 +812,34 @@ fn launch_arguments_that_choose_a_session_are_refused_without_their_value() {
 fn limits_are_checked_before_anything_starts() {
     validate_limits(Limits::default()).unwrap();
     let frame = Limits::default().max_frame_bytes;
+    // The defaults fit a 32-bit target too. A byte budget may be as large as an
+    // allocation, because nothing multiplies it; the frame, which is doubled, may not.
+    let address = i32::MAX as usize;
+    assert!(limits_fit(Limits::default(), address));
+    let all = Limits {
+        pending_bytes: address,
+        control_bytes: address,
+        dialog_bytes: address,
+        event_bytes: address,
+        ..Limits::default()
+    };
+    assert!(limits_fit(all, address));
+    for limits in [
+        Limits {
+            event_bytes: address + 1,
+            ..all
+        },
+        Limits {
+            pending_bytes: address + 1,
+            ..all
+        },
+        Limits {
+            max_frame_bytes: address / 32 + 1,
+            ..all
+        },
+    ] {
+        assert!(!limits_fit(limits, address), "{limits:?}");
+    }
     let invalid = [
         Limits {
             max_frame_bytes: 0,
@@ -765,6 +879,17 @@ fn limits_are_checked_before_anything_starts() {
         },
         Limits {
             events: usize::MAX,
+            ..Limits::default()
+        },
+        Limits {
+            event_bytes: usize::MAX,
+            ..Limits::default()
+        },
+        Limits {
+            max_frame_bytes: isize::MAX as usize / 32 + 1,
+            pending_bytes: isize::MAX as usize,
+            control_bytes: isize::MAX as usize,
+            event_bytes: isize::MAX as usize,
             ..Limits::default()
         },
         Limits {
@@ -873,6 +998,130 @@ fn aborts_and_replies_are_written_before_queued_prompts() {
             write: Some(RpcWriteOutcome::Written)
         }
     ));
+}
+
+/// One dispatcher pass: the `type` of each frame that it wrote.
+fn dispatch_once(shared: &Shared) -> Vec<String> {
+    let mut sent = Vec::new();
+    let mut send = |line: &str, _: Instant| {
+        let value: Value = serde_json::from_str(line).unwrap();
+        sent.push(value["type"].as_str().unwrap().to_owned());
+        Ok(RpcWriteReceipt::finished_for_test(RpcWriteOutcome::Written))
+    };
+    dispatch(shared, &mut false, &mut send);
+    sent
+}
+
+/// Pi's abort names no run. An abort for a prompt's run is admitted only while that run is
+/// active, and is never written once the run has ended: the active run could then be one
+/// that an extension started.
+#[test]
+fn an_abort_for_a_run_is_never_written_after_that_run() {
+    let start = json!({"type": "agent_start"});
+    let settled = json!({"type": "agent_settled", "aborted": false});
+    let abort_run = |shared: &Shared, prompt: &Ticket| {
+        shared.request(Command::Abort, None, Some(prompt.id()), deadline())
+    };
+    // A prompt whose run is active, after the stages at which it isn't yet.
+    let running = || {
+        let shared = shared();
+        let prompt = command(&shared, Command::Prompt).unwrap();
+        let not_yet = |shared: &Shared| {
+            assert!(matches!(
+                abort_run(shared, &prompt),
+                Err(PiError::InvalidState)
+            ));
+        };
+        not_yet(&shared);
+        assert_eq!(dispatch_once(&shared), ["prompt"]);
+        not_yet(&shared);
+        feed(&shared, 0, &answer("prompt_started", prompt.id())).unwrap();
+        not_yet(&shared);
+        feed(&shared, 1, &start).unwrap();
+        (shared, prompt)
+    };
+
+    // The run is still active when the abort's turn comes: written, and answered.
+    let (shared, prompt) = running();
+    let abort = abort_run(&shared, &prompt).unwrap();
+    assert_eq!(dispatch_once(&shared), ["abort"]);
+    assert!(abort.outcome().is_none());
+    feed(&shared, 2, &settled).unwrap();
+    feed(&shared, 3, &answer("abort", abort.id())).unwrap();
+    assert!(matches!(&*abort.outcome().unwrap(), Outcome::Response(_)));
+
+    // The run ended before the abort was written, and another run may have started.
+    for next_run in [false, true] {
+        let (shared, prompt) = running();
+        let stale = abort_run(&shared, &prompt).unwrap();
+        // An abort that names no run is still written, in its turn.
+        let plain = command(&shared, Command::Abort).unwrap();
+        feed(&shared, 2, &settled).unwrap();
+        if next_run {
+            feed(&shared, 3, &start).unwrap();
+            assert_eq!(snapshot(&shared).run_prompt, None);
+        }
+        assert_eq!(dispatch_once(&shared), ["abort"]);
+        assert!(matches!(&*stale.outcome().unwrap(), Outcome::RunEnded));
+        assert!(plain.outcome().is_none());
+        let state = lock(&shared.state);
+        let left: Vec<_> = state.pending.iter().filter(|p| p.control).collect();
+        assert_eq!(left.len(), 1, "only the plain abort");
+        assert_eq!(left[0].id.as_deref(), Some(plain.id()));
+        assert_eq!(state.snapshot.failure, None);
+        drop(state);
+        // And none is admitted for that run any more.
+        assert!(matches!(
+            abort_run(&shared, &prompt),
+            Err(PiError::InvalidState)
+        ));
+        assert_eq!(dispatch_once(&shared), Vec::<String>::new());
+    }
+
+    // Another prompt's run, or no prompt's, isn't this prompt's.
+    let (shared, prompt) = running();
+    let other = Ticket {
+        id: format!("{}-other", prompt.id()),
+        completion: Completion::new(),
+    };
+    assert!(matches!(
+        abort_run(&shared, &other),
+        Err(PiError::InvalidState)
+    ));
+    // A close before the abort's turn settles it as any unwritten request.
+    let unwritten = abort_run(&shared, &prompt).unwrap();
+    shared.stop(Failure::Closed);
+    assert!(matches!(
+        &*unwritten.outcome().unwrap(),
+        Outcome::NotSent(Failure::Closed)
+    ));
+}
+
+/// A second close returns only once every ticket is settled, as the first does: a host's
+/// close can race the dispatcher's own failure, which is still settling them.
+#[test]
+fn a_concurrent_close_returns_with_every_ticket_settled() {
+    let shared = shared();
+    let first = command(&shared, Command::Prompt).unwrap();
+    let second = command(&shared, Command::GetState).unwrap();
+    let (entered, release) = first.completion.pause_next_finish();
+    let worker = {
+        let shared = Arc::clone(&shared);
+        std::thread::spawn(move || shared.stop(Failure::Eof))
+    };
+    entered
+        .recv_timeout(Duration::from_secs(5))
+        .expect("the first close is settling its tickets");
+    shared.stop(Failure::Closed);
+    for ticket in [&first, &second] {
+        let outcome = ticket.outcome().expect("settled when close returns");
+        assert!(matches!(&*outcome, Outcome::NotSent(Failure::Eof)));
+    }
+    drop(release);
+    worker.join().unwrap();
+    let state = lock(&shared.state);
+    assert_eq!(state.snapshot.failure, Some(Failure::Eof));
+    assert!(state.pending.is_empty());
 }
 
 #[test]

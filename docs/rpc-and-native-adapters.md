@@ -447,12 +447,14 @@ answers affirmatively. Use the adapter directly for what the facade doesn't cove
    launch's arguments, also as `--name=value`. A resumed spawn also refuses `--no-session`
    and `--`. Errors never repeat the refused value. Profile launches with `resume` set
    (`RpcLaunch::for_profile`) contain `--continue`, so they are refused too.
-3. `get_state(deadline)`, `prompt(text, deadline)` and `abort(deadline)` return a `Ticket`.
+3. `get_state(deadline)`, `prompt(text, deadline)`, `abort(deadline)` and
+   `abort_run(prompt_id, deadline)` return a `Ticket`.
    Each command has an ID that the adapter chooses, and Pi's response with that ID
    settles it. Pi handles commands concurrently, so responses can arrive in any order.
    Aborts and dialog replies have their own lane, written before queued prompts.
 4. `close()` or `Drop` settles every ticket at once, revokes dialogs and ends the event
-   stream after its queued events. The dispatcher then kills and reaps the process tree,
+   stream after its queued events. Every `close()` returns with the tickets settled, also
+   one that races another close or the session's own failure. The dispatcher then kills and reaps the process tree,
    as the other adapters do. Pi's own orderly shutdown, closing its input, waits for
    pending work without a bound, so it isn't used. Pi writes each session entry as it
    happens, so nothing it saved is lost. To end a run cleanly first, `abort` and wait for
@@ -464,6 +466,7 @@ answers affirmatively. Use the adapter directly for what the facade doesn't cove
 | `CommandError(record)` | `success: false`: Pi refused the command, for example a prompt while a run is active. Pi's error text stays in the record, never in errors or `Debug` |
 | `Written` | A dialog reply was flushed. Pi sends nothing back |
 | `NotSent(failure)` | No byte was written |
+| `RunEnded` | An `abort_run` whose run had ended before the abort was written. Nothing was sent, and the session goes on |
 | `OutcomeUnknown { failure, write }` | No response arrived, and Pi may have acted on the command. Never resend it automatically |
 
 ### Turns
@@ -478,8 +481,11 @@ run that something else started, such as an extension.
 
 **`Handled` doesn't mean that an extension command worked.** Pi 1.8.0 answers a prompt
 whose command handler threw as `Handled`, after an `extension_error` record with
-`event: "command"`. `Response::command_failed` is then set on the prompt's response in the
-event stream: the adapter saw that record between the prompt's admission and its response.
+`event: "command"`. `Response::command_failure` on the prompt's response in the event
+stream is then `CommandFailure::Reported`: the adapter read that record while the prompt
+was written and unanswered. **That record names no request.** If several prompts were
+unanswered when it arrived, each of them gets `CommandFailure::Indeterminate`, because the
+failed command can be any of theirs. Send one prompt at a time to avoid that.
 
 | Pi record | `EventKind` |
 | --- | --- |
@@ -508,8 +514,20 @@ come from the built-in tool names, which an extension can replace.
 
 `abort` is answered only once the session is idle, after the run's `agent_settled`, so its
 deadline must leave time for the run to stop. **It names no run:** Pi stops whichever run
-is active, including one that an extension started. Check `Snapshot::run_prompt` first if
-only your own prompt's run may be stopped.
+is active, including one that an extension started.
+
+If only your own prompt's run may be stopped, use `abort_run(prompt_id, deadline)` with
+the prompt's `Ticket::id`. It's admitted only while `Snapshot::run_prompt` names that
+prompt (`PiError::InvalidState` otherwise), and the adapter checks the run again when the
+abort's turn to be written comes. If the run has ended by then, it writes nothing, and the
+ticket settles as `Outcome::RunEnded`. Checking `run_prompt` yourself and then calling
+`abort` doesn't give you that: the run can end, and an extension's can start, between the
+two calls or while the abort waits for the pipe.
+
+**One race is left, and nothing sent to Pi can close it.** Once the abort is written, Pi
+stops whichever run is active when it reads it. If your run settles and another one starts
+in that time, the other run is aborted. The adapter only learns of both from the records
+that Pi sends afterwards.
 
 ### Session Identity and Resume
 

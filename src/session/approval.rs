@@ -200,26 +200,50 @@ impl SessionApproval {
     /// full reply queue (`Transport(Error::QueueFull)`) leaves the token usable. An expired
     /// Codex token also ends its connection, as the adapter does.
     pub fn answer(&self, decision: Decision) -> Result<ReplyTicket, SessionError> {
+        let (reply, ended) = self.claim(decision);
+        // With the facade's lock released: publishing a failure settles tickets and closes
+        // the event stream, and a host's waker that runs then may call back into the
+        // session.
+        if let Some(ended) = ended {
+            ended.publish();
+        }
+        reply
+    }
+
+    /// Makes the native claim under the facade's lock, and returns the failure that a
+    /// Codex claim caused, to be published without it.
+    fn claim(
+        &self,
+        decision: Decision,
+    ) -> (Result<ReplyTicket, SessionError>, Option<codex::Ended>) {
         // Held until the native claim is made: receiving the turn's end takes the same
         // lock, so a reply is admitted before that end or refused as stale, never after
-        // it. The adapters only admit the reply here; none of them waits for the pipe.
+        // it. The adapters only admit the reply here: none of them waits for the pipe,
+        // settles a ticket or closes the event stream.
         let _turn = match &self.turn {
             Some((core, epoch)) => {
                 let state = crate::protocol::lock(&core.state);
                 if state.epoch != *epoch {
-                    return Err(SessionError::StaleApproval);
+                    return (Err(SessionError::StaleApproval), None);
                 }
                 Some(state)
             }
             None => None,
         };
-        let choice = self
-            .choice(decision)
-            .ok_or(SessionError::DecisionNotOffered)?;
+        let Some(choice) = self.choice(decision) else {
+            return (Err(SessionError::DecisionNotOffered), None);
+        };
+        if let (NativeApproval::Codex(token), Choice::Codex(decision)) = (&self.native, &choice) {
+            let (reply, ended) = token.claim(decision.clone());
+            let reply = reply.map(|ticket| ReplyTicket(Reply::Codex(ticket)));
+            return (reply.map_err(Into::into), ended);
+        }
+        (self.admit(choice), None)
+    }
+
+    /// Admits an ACP or Claude reply. Neither adapter ends its connection here.
+    fn admit(&self, choice: Choice) -> Result<ReplyTicket, SessionError> {
         let reply = match (&self.native, choice) {
-            (NativeApproval::Codex(token), Choice::Codex(decision)) => {
-                Reply::Codex(token.respond(decision)?)
-            }
             (NativeApproval::Acp(token), Choice::AcpSelect(option)) => {
                 Reply::Acp(token.select(&option)?)
             }
@@ -419,6 +443,8 @@ pub(super) fn pi_reply(outcome: &pi::Outcome) -> ReplyOutcome {
         pi::Outcome::OutcomeUnknown { failure, .. } => {
             ReplyOutcome::Unknown(failure.clone().into())
         }
+        // Only an abort settles this way, never a dialog answer.
+        pi::Outcome::RunEnded => ReplyOutcome::NotWritten(SessionFailure::Protocol),
     }
 }
 
