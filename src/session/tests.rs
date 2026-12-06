@@ -4,7 +4,7 @@ use std::time::Duration;
 use serde_json::{Value, json};
 
 use super::approval::{
-    Choice, acp_choice, acp_reply, claude_choice, claude_reply, codex_choice, codex_reply,
+    Choice, acp_choice, acp_reply, claude_choice, claude_reply, codex_choice, codex_reply, pi_reply,
 };
 use super::handshake::acp_restore;
 use super::*;
@@ -22,6 +22,7 @@ fn handles_can_move_between_threads() {
     check::<SessionEvents>();
     check::<SessionEvent>();
     check::<SessionApproval>();
+    check::<SessionDialog>();
     check::<ReadyTicket>();
     check::<ReplyTicket>();
     check::<SessionSpec>();
@@ -102,6 +103,28 @@ fn adapter_failures_map_one_for_one() {
     for (native, expected) in claude {
         assert_eq!(SessionFailure::from(native), expected);
     }
+    let transport = RpcTransportError::WriteDeadlineExceeded;
+    let pi = [
+        (pi::Failure::Closed, SessionFailure::Closed),
+        (pi::Failure::Eof, SessionFailure::Eof),
+        (
+            pi::Failure::Transport(transport.clone()),
+            SessionFailure::Transport(Some(transport)),
+        ),
+        (pi::Failure::WriteFailed, SessionFailure::WriteFailed),
+        (
+            pi::Failure::DeadlineExceeded,
+            SessionFailure::DeadlineExceeded,
+        ),
+        (pi::Failure::ConsumerLagged, SessionFailure::ConsumerLagged),
+        (pi::Failure::Overloaded, SessionFailure::Overloaded),
+        (pi::Failure::Protocol, SessionFailure::Protocol),
+        // Another session's identity: the same as Codex's or ACP's.
+        (pi::Failure::SessionMismatch, SessionFailure::Protocol),
+    ];
+    for (native, expected) in pi {
+        assert_eq!(SessionFailure::from(native), expected);
+    }
 }
 
 type Check = fn(&SessionError) -> bool;
@@ -148,6 +171,24 @@ fn adapter_refusals_map_to_session_errors() {
         (A::NotOffered, |e| matches!(e, SessionError::Unsupported)),
     ];
     for (native, check) in acp {
+        assert!(check(&native.into()));
+    }
+    use pi::PiError as P;
+    let pi: [(P, Check); 5] = [
+        (P::Transport(crate::Error::QueueFull), |e| {
+            matches!(e, SessionError::Transport(crate::Error::QueueFull))
+        }),
+        (P::Closed(pi::Failure::SessionMismatch), |e| {
+            matches!(e, SessionError::Closed(SessionFailure::Protocol))
+        }),
+        (P::InvalidState, |e| matches!(e, SessionError::NotReady)),
+        // A dialog's token, as an approval's.
+        (P::StaleDialog, |e| matches!(e, SessionError::StaleApproval)),
+        (P::InvalidAnswer, |e| {
+            matches!(e, SessionError::DecisionNotOffered)
+        }),
+    ];
+    for (native, check) in pi {
         assert!(check(&native.into()));
     }
 }
@@ -275,6 +316,18 @@ fn reply_outcomes_keep_uncertainty() {
         }),
         ReplyOutcome::Unknown(SessionFailure::Transport(None))
     );
+    assert_eq!(pi_reply(&pi::Outcome::Written), ReplyOutcome::Written);
+    assert_eq!(
+        pi_reply(&pi::Outcome::NotSent(pi::Failure::Closed)),
+        ReplyOutcome::NotWritten(SessionFailure::Closed)
+    );
+    assert_eq!(
+        pi_reply(&pi::Outcome::OutcomeUnknown {
+            failure: pi::Failure::Eof,
+            write: None
+        }),
+        ReplyOutcome::Unknown(SessionFailure::Eof)
+    );
 }
 
 #[test]
@@ -303,7 +356,7 @@ fn builtin_profiles_declare_their_protocols() {
     let expected = [
         ("claude", Some(RpcProtocol::ClaudeStreamJson)),
         ("opencode", Some(RpcProtocol::Acp)),
-        ("pi", None),
+        ("pi", Some(RpcProtocol::PiRpc)),
         ("codex", Some(RpcProtocol::CodexAppServer)),
         ("cursor", None),
         ("antigravity", Some(RpcProtocol::Acp)),
@@ -316,12 +369,10 @@ fn builtin_profiles_declare_their_protocols() {
 #[test]
 fn profile_launch_uses_adapter_launches_and_refuses_before_spawn() {
     let options = RpcLaunchOptions::default();
-    for id in ["pi", "cursor"] {
-        assert!(matches!(
-            profile_launch(profile(id).as_ref(), &options),
-            Err(SessionError::Unsupported)
-        ));
-    }
+    assert!(matches!(
+        profile_launch(profile("cursor").as_ref(), &options),
+        Err(SessionError::Unsupported)
+    ));
     for options in [
         RpcLaunchOptions::default().with_resume(true),
         RpcLaunchOptions::default().with_probe(true),
@@ -351,9 +402,19 @@ fn profile_launch_uses_adapter_launches_and_refuses_before_spawn() {
         let (_, protocol) = profile_launch(profile(id).as_ref(), &options).unwrap();
         assert_eq!(protocol, RpcProtocol::Acp);
     }
+    // Pi's adapter launch, which chooses no session: a resume is `with_resume`'s.
+    let (launch, protocol) = profile_launch(profile("pi").as_ref(), &options).unwrap();
+    assert_eq!(protocol, RpcProtocol::PiRpc);
+    assert_eq!(launch, pi::launch_with_options(&options).unwrap());
+    assert!(launch.args.starts_with(&["--mode".into(), "rpc".into()]));
+    assert!(!launch.args.iter().any(|a| a == "--continue" || a == "-c"));
+    assert!(matches!(
+        profile_launch(profile("pi").as_ref(), &options.clone().with_resume(true)),
+        Err(SessionError::Transport(crate::Error::InvalidInput(_)))
+    ));
     // Options that the launch builder refuses are its errors, for every protocol.
     let refused = RpcLaunchOptions::default().with_extra_args(["--"]);
-    for id in ["claude", "codex", "opencode", "antigravity"] {
+    for id in ["claude", "codex", "opencode", "antigravity", "pi"] {
         assert!(matches!(
             profile_launch(profile(id).as_ref(), &refused),
             Err(SessionError::Transport(_))
@@ -380,11 +441,9 @@ fn spawn_refuses_invalid_specs_before_starting_anything() {
     // A launcher that would fail to start if anything were spawned.
     let missing = RpcLaunch::new("/nonexistent/agent-link-session-test", &[]);
     let spawn = || RpcSpawnSpec::new(missing.clone(), std::env::temp_dir());
-    for id in ["pi", "cursor"] {
-        let spec = SessionSpec::from_profile(profile(id), std::env::temp_dir());
-        assert_eq!(spec.protocol(), None);
-        assert!(matches!(refused(spec), SessionError::Unsupported));
-    }
+    let spec = SessionSpec::from_profile(profile("cursor"), std::env::temp_dir());
+    assert_eq!(spec.protocol(), None);
+    assert!(matches!(refused(spec), SessionError::Unsupported));
     let with_options = SessionSpec::from_spawn(spawn(), RpcProtocol::CodexAppServer)
         .with_launch_options(RpcLaunchOptions::default());
     assert!(invalid_input(&refused(with_options)));
@@ -396,12 +455,13 @@ fn spawn_refuses_invalid_specs_before_starting_anything() {
     let zero = SessionSpec::from_spawn(spawn(), RpcProtocol::ClaudeStreamJson)
         .with_startup_timeout(Duration::ZERO);
     assert!(invalid_input(&refused(zero)));
-    // The turn timeout bounds only ACP, but a zero or unrepresentable one is refused for
-    // every protocol.
+    // The turn timeout bounds only ACP turns and Pi aborts, but a zero or unrepresentable
+    // one is refused for every protocol.
     for protocol in [
         RpcProtocol::CodexAppServer,
         RpcProtocol::Acp,
         RpcProtocol::ClaudeStreamJson,
+        RpcProtocol::PiRpc,
     ] {
         for timeout in [Duration::ZERO, Duration::MAX] {
             let spec = SessionSpec::from_spawn(spawn(), protocol).with_turn_timeout(timeout);
@@ -415,6 +475,22 @@ fn spawn_refuses_invalid_specs_before_starting_anything() {
     let resume = SessionSpec::from_profile(profile("claude"), std::env::temp_dir())
         .with_launch_options(RpcLaunchOptions::default().with_resume(true));
     assert!(invalid_input(&refused(resume)));
+    // Pi's own checks: an ID that Pi wouldn't read as one, a launch that chooses a session,
+    // and invalid budgets.
+    let id = SessionSpec::from_spawn(spawn(), RpcProtocol::PiRpc).with_resume("a/b");
+    assert!(invalid_input(&refused(id)));
+    let chooses = RpcLaunch::new("/nonexistent/agent-link-session-test", &["--continue"]);
+    let chooses = RpcSpawnSpec::new(chooses, std::env::temp_dir());
+    assert!(invalid_input(&refused(SessionSpec::from_spawn(
+        chooses,
+        RpcProtocol::PiRpc
+    ))));
+    let limits = crate::pi::Limits {
+        events: 0,
+        ..Default::default()
+    };
+    let budgets = SessionSpec::from_spawn(spawn(), RpcProtocol::PiRpc).with_pi_limits(limits);
+    assert!(invalid_input(&refused(budgets)));
 }
 
 #[test]

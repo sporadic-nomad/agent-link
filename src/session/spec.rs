@@ -54,6 +54,7 @@ pub struct SessionSpec {
     pub(super) codex_limits: CodexLimits,
     pub(super) acp_limits: AcpLimits,
     pub(super) claude_limits: crate::claude::Limits,
+    pub(super) pi_limits: crate::pi::Limits,
 }
 
 impl fmt::Debug for SessionSpec {
@@ -93,6 +94,7 @@ impl SessionSpec {
             codex_limits: CodexLimits::default(),
             acp_limits: AcpLimits::default(),
             claude_limits: default_claude_limits(),
+            pi_limits: crate::pi::Limits::default(),
         }
     }
 
@@ -104,8 +106,9 @@ impl SessionSpec {
     ///
     /// For a profile whose ID is `claude`, the launch is the adapter's own
     /// ([`claude::launch_with_options`](crate::claude::launch_with_options)) with approvals
-    /// routed over stdio, not the profile's `--print` launch: see [`profile_launch`]. A
-    /// profile without a protocol is refused by [`Session::spawn`](super::Session::spawn),
+    /// routed over stdio, not the profile's `--print` launch, and for `pi` it's
+    /// [`pi::launch_with_options`](crate::pi::launch_with_options): see [`profile_launch`].
+    /// A profile without a protocol is refused by [`Session::spawn`](super::Session::spawn),
     /// before anything starts.
     ///
     /// ACP sends `cwd` to the agent as the session's folder, so it must be absolute
@@ -125,7 +128,9 @@ impl SessionSpec {
     /// `--permission-prompt-tool stdio`, Claude sends no approval requests. With or
     /// without `--include-partial-messages`, which the built-in profile's own stdio launch
     /// has, [`SessionEvent::reply`](super::SessionEvent::reply) gives each reply's text
-    /// once.
+    /// once. For Pi, the launch must not choose a session (`--continue`, `--session` and
+    /// the others that [`PiSession::spawn`](crate::pi::PiSession::spawn) refuses), and with
+    /// a resume it must not have `--no-session` or `--`.
     pub fn from_spawn(spawn: impl Into<RpcSpawn>, protocol: RpcProtocol) -> Self {
         Self::new(Source::Prepared {
             spawn: Box::new(spawn.into()),
@@ -145,8 +150,15 @@ impl SessionSpec {
 
     /// Restores exactly the native session `id` instead of starting one: Codex
     /// `thread/resume`, ACP `session/resume` if the agent advertises it, else
-    /// `session/load` if it advertises that (history is replayed as events), and Claude
-    /// `--resume`. Nothing falls back to a new session.
+    /// `session/load` if it advertises that (history is replayed as events), Claude
+    /// `--resume`, and Pi `--session` with [`pi::Resume::id`](crate::pi::Resume::id), whose
+    /// `get_state` must then report exactly `id`. Nothing falls back to a new session.
+    ///
+    /// Pi takes only an ID that it reads as one (ASCII letters, digits, `.`, `_` and `-`,
+    /// starting and ending with a letter or digit, and not ending in `.jsonl`): spawn refuses
+    /// any other before anything starts. Pi finds the ID in the working folder's project and
+    /// runs the session in the folder recorded in it. Pi saves a session's file with its
+    /// first message, so a session without one can't be resumed.
     ///
     /// Claude's ID is checked with
     /// [`ResumeCheck::AfterFirstInput`](crate::claude::ResumeCheck::AfterFirstInput),
@@ -162,7 +174,7 @@ impl SessionSpec {
     }
 
     /// The application identity sent in Codex's and ACP's `initialize`. Defaults to
-    /// `agent-link` and this crate's version. Claude has no such field.
+    /// `agent-link` and this crate's version. Claude and Pi have no such field.
     #[must_use]
     pub fn with_client(mut self, name: impl Into<String>, version: impl Into<String>) -> Self {
         self.client_name = name.into();
@@ -192,7 +204,11 @@ impl SessionSpec {
     /// [`SessionFailure::DeadlineExceeded`](super::SessionFailure::DeadlineExceeded), and
     /// whether the agent finished the turn is unknown. Zero is refused at spawn.
     ///
-    /// **It doesn't bound Codex or Claude turns**: their acknowledgements end their
+    /// It also bounds a Pi `abort`, from [`Session::interrupt`](super::Session::interrupt)
+    /// to its response, which Pi sends only once the run has settled: an interrupted Pi run
+    /// must stop within it, or the connection ends the same way.
+    ///
+    /// **It doesn't bound Codex, Claude or Pi turns**: their acknowledgements end their
     /// requests, and the facade adds no timer thread to watch a turn after that. On every
     /// protocol, [`Session::interrupt`](super::Session::interrupt) asks the agent to end a
     /// stuck turn, and [`Session::close`](super::Session::close) ends the session.
@@ -231,6 +247,15 @@ impl SessionSpec {
     #[must_use]
     pub fn with_claude_limits(mut self, limits: crate::claude::Limits) -> Self {
         self.claude_limits = limits;
+        self
+    }
+
+    /// Pi adapter budgets, including how long a dialog waits for an answer before the
+    /// adapter cancels it (`dialog_timeout`, 5 minutes). Defaults to
+    /// [`pi::Limits::default`](crate::pi::Limits::default).
+    #[must_use]
+    pub fn with_pi_limits(mut self, limits: crate::pi::Limits) -> Self {
+        self.pi_limits = limits;
         self
     }
 
@@ -318,16 +343,22 @@ fn default_claude_limits() -> crate::claude::Limits {
 /// starting anything: for a host that prepares the spawn itself and then uses
 /// [`SessionSpec::from_spawn`].
 ///
-/// It's [`RpcLaunch::for_profile`], except when the profile's ID is `claude` and it
-/// declares [`RpcProtocol::ClaudeStreamJson`]. The rule keys on that ID alone, so it
-/// applies to a host profile registered under the ID `claude` too, in place of the
-/// built-in. That launch is
-/// [`claude::launch_with_options`](crate::claude::launch_with_options) with approvals
-/// routed over stdio (`--permission-prompt-tool stdio`), so that the session's
-/// [`ApprovalPolicy`] decides them when the permissions ask, and the profile's own
-/// `rpc_launch_with_options` isn't used. A host profile with another ID that declares
-/// `ClaudeStreamJson` gets its own launch, which must start a persistent stream-json
-/// session.
+/// It's [`RpcLaunch::for_profile`], except for two IDs. The rules key on the ID alone, so
+/// they apply to a host profile registered under that ID too, in place of the built-in:
+///
+/// - `claude`, declaring [`RpcProtocol::ClaudeStreamJson`]:
+///   [`claude::launch_with_options`](crate::claude::launch_with_options) with approvals
+///   routed over stdio (`--permission-prompt-tool stdio`), so that the session's
+///   [`ApprovalPolicy`] decides them when the permissions ask. A host profile with another
+///   ID that declares `ClaudeStreamJson` gets its own launch, which must start a persistent
+///   stream-json session.
+/// - `pi`, declaring [`RpcProtocol::PiRpc`]:
+///   [`pi::launch_with_options`](crate::pi::launch_with_options), `pi --mode rpc` with the
+///   same options, which never adds `--continue`: a resume is an exact `--session` instead
+///   ([`SessionSpec::with_resume`]). A host profile with another ID that declares `PiRpc`
+///   gets its own launch, which must not choose a session.
+///
+/// For both, the profile's own `rpc_launch_with_options` isn't used.
 ///
 /// The `claude` launch doesn't ask for partial messages (`--include-partial-messages`,
 /// which the built-in profile's `--print` launch has), so Claude's reply text arrives one
@@ -353,10 +384,12 @@ pub fn profile_launch(
             "session launches don't use resume or probe; use SessionSpec::with_resume",
         ));
     }
-    let launch = if protocol == RpcProtocol::ClaudeStreamJson && profile.id() == "claude" {
-        crate::claude::launch_with_options(options, true)?
-    } else {
-        RpcLaunch::for_profile(profile, options)?
+    let launch = match protocol {
+        RpcProtocol::ClaudeStreamJson if profile.id() == "claude" => {
+            crate::claude::launch_with_options(options, true)?
+        }
+        RpcProtocol::PiRpc if profile.id() == "pi" => crate::pi::launch_with_options(options)?,
+        _ => RpcLaunch::for_profile(profile, options)?,
     };
     Ok((launch, protocol))
 }

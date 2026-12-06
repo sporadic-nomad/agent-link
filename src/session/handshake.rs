@@ -9,7 +9,7 @@ use std::time::Instant;
 use serde_json::{Value, json};
 
 use super::{Adapter, Core, Phase, SessionError, SessionFailure, SessionInfo, lock};
-use crate::{acp, claude, codex};
+use crate::{acp, claude, codex, pi};
 
 pub(super) struct Plan {
     pub(super) client_name: String,
@@ -24,6 +24,7 @@ pub(super) fn run(core: Arc<Core>, adapter: Arc<Adapter>, plan: Plan) {
         Adapter::Codex(app) => codex_handshake(&core, app, &plan),
         Adapter::Acp(client) => acp_handshake(&core, client, &plan),
         Adapter::Claude(session) => claude_handshake(session, &plan),
+        Adapter::Pi(session) => pi_handshake(session, &plan),
     };
     match result {
         Ok(session_id) => {
@@ -192,4 +193,28 @@ fn claude_handshake(
         .resume
         .clone()
         .or_else(|| session.snapshot().session_id))
+}
+
+/// `get_state`, whose response binds the session's identity. For a resumed session the
+/// adapter accepts only the exact ID, and fails the session on another one before the
+/// ticket settles.
+fn pi_handshake(session: &pi::PiSession, plan: &Plan) -> Result<Option<String>, SessionFailure> {
+    let failure = || session.failure().map(SessionFailure::from);
+    let ticket = session
+        .get_state(plan.deadline)
+        .map_err(|e| refused(failure(), e.into()))?;
+    settle(failure(), ticket.wait_until(plan.deadline), |outcome| {
+        match outcome {
+            pi::Outcome::Response(_) if session.snapshot().session_id.is_some() => Ok(()),
+            // Another session's identity: the adapter's failure says so.
+            pi::Outcome::Response(_) => Err(failure().unwrap_or(SessionFailure::Protocol)),
+            pi::Outcome::CommandError(_) => Err(SessionFailure::Rejected),
+            // Only dialog replies settle as written.
+            pi::Outcome::Written => Err(SessionFailure::Protocol),
+            pi::Outcome::NotSent(failure) | pi::Outcome::OutcomeUnknown { failure, .. } => {
+                Err(failure.clone().into())
+            }
+        }
+    })?;
+    Ok(session.snapshot().session_id)
 }

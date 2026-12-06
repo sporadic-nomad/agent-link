@@ -5,12 +5,12 @@ in progress) into Rust applications through PTY or structured stdio transports.
 
 For interactive sessions, spawn an agent in the user's login shell or directly, watch
 its screen through a headless terminal model, steer startup dialogs, paste messages and
-verify submission. For headless sessions, the `session` facade drives Codex, Claude and
-ACP agents (OpenCode, Antigravity) through one API: start one from its profile, wait for
-readiness, send a message, read one event stream that marks the turn's end, and answer
-approvals with one token. Beneath it are the individual ACP, Claude stream-json and Codex
-app-server adapters, a separate adapter for Pi's RPC mode, and a bounded JSON-lines
-stdio transport for any other protocol.
+verify submission. For headless sessions, the `session` facade drives Codex, Claude, Pi
+and ACP agents (OpenCode, Antigravity) through one API: start one from its profile, wait
+for readiness, send a message, read one event stream that marks the turn's end, and
+answer approvals with one token. Beneath it are the individual ACP, Claude stream-json,
+Codex app-server and Pi RPC adapters, and a bounded JSON-lines stdio transport for any
+other protocol.
 The library manages process lifecycles, streams events, and checks whether supported
 agents are installed and signed in.
 
@@ -40,7 +40,7 @@ sandbox. Configure `Permissions::AgentDefault` to use the CLI's policy, or
 | `agent::turns` | `turns` | Controlled direct PTYs on macOS arm64. Claude and Codex can yield explicit final replies, Pi yields inferred replies, and Cursor reports completion with separately opted-in mixed text. Each reader requires host-enforced writer isolation. Receivers can wait with a timeout or, with `tokio`, be awaited. [Claude setup](docs/agents-and-delivery.md#claude-pty-final-replies) · [Codex, Pi and Cursor setup](docs/pty-transcript-sources.md). The separate `ambient` tier reads a CLI's own transcript for any PTY on Unix and Windows, with evidence labels but no writer exclusion or attribution guarantee; the Claude, Codex, Pi and Cursor profiles bring best-effort sources for the user's own configuration directory (Cursor's text only by opt-in). OpenCode, which writes no transcript, is read from its TUI's own loopback server after an opt-in launch (`AgentTerminal::spawn_with_ambient_feed`). Connection refusal or timeout reports `NotListening`. An OpenCode launch that enables `--mini` returns `InvalidInput` before spawn. OpenCode uses assistant parent IDs and tool state to exclude narration from queued prompts, keeps auto-compaction within the original prompt and retries a trailing reply when its idle notification arrives before the server clears its busy status. An ambient transcript lookup that runs out of bytes reports `ReadBudgetExceeded`. Quiet and departure inference require a complete final transcript line. A transcript truncated during the initial scan resumes from the observed shorter EOF. New transcripts skip shared conversation prefixes. A repeated reply after the files diverge is delivered. A suspended shell launch resumes observation when its identified process group regains the foreground. Terminal closure reconciles the latest launch before the final lookup. On departure, the worker drains the known transcript and checks for a session switch using the departing launch’s context when lookup is allowed. Each drain pass checks the captured file identity and EOF. A replacement or a changed file revision at the same length closes the receiver with `IncompleteDrain`. Final feed pages share a two-second deadline. OpenCode uses only its existing verified connections during that drain. A previously observed transcript disappearing or an OpenCode fetch exhausting its final retries closes the receiver with `IncompleteDrain`. Queued turns remain available. Ambient receivers can wait and be awaited the same way. [Ambient turns](docs/pty-ambient-turns.md). |
 | `agent::questions` | `questions` | Observe a complete interactive question, then answer its terminal-local ID with a bounded ticket. Supported sources include verified Claude and Codex transcripts, a Cursor command approval and session-bound OpenCode feeds. Best effort on any PTY: Claude and Codex questions from an ambient attachment, relayed only while the screen shows the same question, and OpenCode questions from the TUI's own server after `spawn_with_ambient_feed`. Pass the displayed root session ID to `OpenCodeAmbientQuestions::new` and stop observation before switching sessions. Windows question observation requires opting into `ForegroundPolicy::AcceptHeuristic`. [Setup and limits](docs/agents-and-delivery.md#pty-questions) · [Ambient questions](docs/agents-and-delivery.md#best-effort-ambient-questions). |
 | `tools` (`AgentTools`) | `tools` | Attaches consumer-owned CLI commands and MCP connections to one run, with child PATH/environment, provider configuration and temporary-file ownership. [Guide](docs/application-tools.md). |
-| `session` (`Session`) | `session` | One code path for every profile with a native protocol (`codex`, `claude`, `opencode`, `antigravity`). The profile names its protocol; the handshake reports readiness once; `send` starts one turn, and one event marks its end; events say whether they come from another thread or replay history; approvals become one single-use `allow`/`deny` token. Built on the three adapters below. [Guide](docs/sessions.md). |
+| `session` (`Session`) | `session` | One code path for every profile with a native protocol (`codex`, `claude`, `opencode`, `antigravity`, `pi`). The profile names its protocol; the handshake reports readiness once; `send` starts one turn, and one event marks its end; events say whether they come from another thread or replay history; approvals become one single-use `allow`/`deny` token, and Pi's extension dialogs a separate one that no policy answers affirmatively. Built on the four adapters below. [Guide](docs/sessions.md). |
 | `rpc` (`RpcChild`) | `rpc` | The stdio transport beneath the native adapters, for any other protocol: an agent CLI headless over stdio, one event per stdout line, a stderr tail, process-group teardown. |
 | `acp` (`AcpClient`) | `acp` | The ACP adapter beneath `session`, for what the facade doesn't cover: bounded stable-v1 ACP with strict session restore, session modes and config options (such as the model), text prompts, cooperative cancel and origin-bound permissions. [Guide](docs/rpc-and-native-adapters.md#agent-client-protocol-acp). |
 | `claude` (`ClaudeSession`) | `claude` | The Claude adapter beneath `session`: persistent stream-json sessions with initialize, bounded user/control writes, results, explicit resume binding and single-use approval tokens. [Guide](docs/rpc-and-native-adapters.md#claude-stream-json-claude). |
@@ -49,7 +49,7 @@ sandbox. Configure `Permissions::AgentDefault` to use the CLI's policy, or
 | `final_env` (`FinalEnv`) | `agent` | Sets an RPC launch's final environment after Unix startup files run, including the `PATH` from `find_program`, so they can't change it. Other platforms set the same values directly. Optional: pass it with `rpc::RpcSpawn`. [Guide](docs/permissions-and-probes.md#keeping-the-final-environment-final_env). |
 | `probe` (`probe_agents`, `probe_agents_detailed`, `probe_profile_detailed`) | `probe` | Installed and three-way sign-in checks; detailed reports retain bounded version output, launcher identity, outcomes, a fixed sign-in type and context caveats. `probe_profile_detailed` checks one instance, with a `find_program` result and its final environment. [Guide](docs/permissions-and-probes.md#cli-installation--sign-in-probes-probe-feature). |
 | `probe` (`probe_models`) | `probe-models` | Asks one instance's agent which models it offers, without sending a prompt. Uses the same program and final environment as `probe_profile_detailed`, in a private empty folder. Agents without a lookup return a marked, empty fallback. [Guide](docs/permissions-and-probes.md#looking-up-models-probe_models). |
-| `pi` (`PiSession`) | `pi` | Pi's RPC mode, not yet driven by `session`: `get_state`, text prompts and aborts with tickets correlated by ID, runs that end at `agent_settled`, an exact session identity for resume, and single-use extension dialog answers with deadlines. [Guide](docs/rpc-and-native-adapters.md#pi-rpc-pi). |
+| `pi` (`PiSession`) | `pi` | The Pi adapter beneath `session`: Pi's RPC mode with `get_state`, text prompts and aborts with tickets correlated by ID, runs that end at `agent_settled`, an exact session identity for resume, and single-use extension dialog answers with deadlines. [Guide](docs/rpc-and-native-adapters.md#pi-rpc-pi). |
 | `portable` (`EventV1`) | `codex`, `acp`, `claude`, `pi`, or `transcript` | Versioned provider/session/turn/item observations (`portable::EventV1`); retains native method and origin without inferring missing fields. |
 | `approvals` (`Executor`) | `approvals` | Opt-in bounded native callback executor; explicit delegation and provider-specific token decisions. [Guide](docs/rpc-and-native-adapters.md#native-approval-callbacks-approvals). |
 | `transcript` (`Projector`) | `transcript` | Bounded presentation projection with native/raw provenance and explicit gaps; never delivery or completion authority. [Guide](docs/async-and-presentation.md#transcript-projection-transcript-feature). |
@@ -84,11 +84,10 @@ Add the crate from crates.io:
 [dependencies]
 agent-link = "0.4" # screen + agent
 # agent-link = { version = "0.4", default-features = false }
-# agent-link = { version = "0.4", features = ["session"] } # Codex, Claude and ACP agents through one API
+# agent-link = { version = "0.4", features = ["session"] } # Codex, Claude, Pi and ACP agents through one API
 # agent-link = { version = "0.4", features = ["session", "tokio"] } # the same, awaited
 # agent-link = { version = "0.4", features = ["rpc", "probe", "tokio"] }
-# Single native adapters ("session" enables all three): "acp", "claude", "codex"
-# Pi's RPC mode, not driven by "session": "pi"
+# Single native adapters ("session" enables all four): "acp", "claude", "codex", "pi"
 # Optional native/presentation features: "approvals", "observers", "transcript"
 # Add "tools" for application CLI/MCP attachments.
 ```
@@ -266,8 +265,8 @@ cargo run -p agent-link --example session_prompt --features session -- claude
 
 This is a **real turn on your account**, in the current directory, with the profile's
 default **YOLO/unattended permissions**. The example takes `codex` (the default),
-`claude`, `opencode` or `antigravity`, and has no code for any one of them: each built-in
-profile declares the native protocol that its stdio launch speaks
+`claude`, `opencode`, `antigravity` or `pi`, and has no code for any one of them: each
+built-in profile declares the native protocol that its stdio launch speaks
 (`AgentProfile::rpc_protocol`), and the session picks the adapter from it:
 
 | Profile | Protocol (`RpcProtocol`) | Adapter beneath the session |
@@ -276,7 +275,8 @@ profile declares the native protocol that its stdio launch speaks
 | `claude` | `ClaudeStreamJson` (the adapter's own launch, approvals over stdio) | `claude::ClaudeSession` |
 | `opencode` | `Acp` (`opencode acp`) | `acp::AcpClient` |
 | `antigravity` | `Acp` (`agy acp`) | `acp::AcpClient` |
-| `pi`, `cursor` | None | No adapter: `Session::spawn` refuses them with `SessionError::Unsupported` before starting anything |
+| `pi` | `PiRpc` (`pi --mode rpc`, the adapter's own launch, which never adds `--continue`) | `pi::PiSession` |
+| `cursor` | None | No adapter: `Session::spawn` refuses it with `SessionError::Unsupported` before starting anything |
 
 The example builds its spec from the profile that it's given
 ([`examples/session_prompt.rs`](examples/session_prompt.rs)):
@@ -285,17 +285,18 @@ The example builds its spec from the profile that it's given
 let id = std::env::args().nth(1).unwrap_or_else(|| "codex".into());
 let profile = ProfileRegistry::builtin()
     .get(&id)
-    .ok_or("usage: session_prompt [codex|claude|opencode|antigravity]")?;
-// The profile declares its protocol. `pi` and `cursor` declare none, so
-// `Session::spawn` refuses them before starting anything.
+    .ok_or("usage: session_prompt [codex|claude|opencode|antigravity|pi]")?;
+// The profile declares its protocol. `cursor` declares none, so `Session::spawn`
+// refuses it before starting anything.
 let spec = SessionSpec::from_profile(profile, std::env::current_dir()?);
 ```
 
 `Session::spawn` returns at once. A helper thread performs the handshake, and `ready()`
 reports its outcome once. `send` starts one turn and never queues. Its deadline bounds
 only the agent's acknowledgement, never the turn: an ACP turn is bounded by
-`SessionSpec::with_turn_timeout` (one hour by default) instead, and a Codex or Claude
-turn by nothing, so `interrupt` or `close` ends a stuck one:
+`SessionSpec::with_turn_timeout` (one hour by default) instead, and a Codex, Claude or Pi
+turn by nothing, so `interrupt` or `close` ends a stuck one. Pi answers an abort only once
+its run has settled, so the turn timeout bounds that answer, not `interrupt`'s deadline:
 
 ```rust
 let (session, events) = Session::spawn(spec)?;
@@ -314,7 +315,9 @@ item's text exactly once on every protocol, streamed wherever the protocol strea
 the new part of each delta or snapshot, the item that it belongs to, its phase, and a
 `rewrite` flag for the rare snapshot that replaces what was shown. An approval request
 carries one single-use token whose `allow` and `deny` choose only one-time native
-decisions:
+decisions. A question from a Pi extension (select, confirm, input or editor) arrives in
+`event.dialog` instead, never as an approval; unanswered, the adapter cancels it at its
+deadline and the run goes on:
 
 ```rust
 let end = Instant::now() + TURN_WAIT;
@@ -326,6 +329,12 @@ while let Some(event) = events.recv_until(end) {
         // `event.auto_answer` instead.
         let _reply = approval.deny()?;
         writeln!(output, "\n[denied an approval request]")?;
+    }
+    if let Some(dialog) = &event.dialog {
+        // A question from a Pi extension, never an approval. Cancelling gives the
+        // extension its default; an unanswered one is cancelled at its deadline.
+        let _reply = dialog.cancel()?;
+        writeln!(output, "\n[cancelled an extension dialog]")?;
     }
     // Each reply item's text once, as it streams, on every protocol. Other threads
     // (such as Codex subagents) and replayed history have none.
@@ -357,8 +366,10 @@ conversation. With feature `tokio`, `ReadyTicket::wait_async`, `ReplyTicket::wai
 and `SessionEvents::recv` (or `poll_recv`, for a `Stream` wrapper) await the same
 outcomes and events; a dropped receive loses no event. `close` stays synchronous and
 never blocks. The facade has been tested only against an offline fake agent on macOS, not
-against the real CLIs. See [Unified Sessions](docs/sessions.md) for each protocol's
-turn-end rule, reply text, approval decisions, resume, async use and limits.
+against the real CLIs; its Pi records follow the Pi adapter's fixtures, derived from Pi
+1.8.0's shipped documentation and type definitions. See [Unified Sessions](docs/sessions.md)
+for each protocol's turn-end rule, reply text, approval decisions, dialogs, resume, async
+use and limits.
 
 ### A JSON-lines child
 

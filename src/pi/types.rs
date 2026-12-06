@@ -302,7 +302,6 @@ impl Ticket {
 
     /// The completion, for the session facade's async tickets.
     #[cfg(all(feature = "session", feature = "tokio"))]
-    #[allow(dead_code, reason = "the session facade doesn't drive Pi yet")]
     pub(crate) fn completion(&self) -> &Completion<Outcome> {
         &self.completion
     }
@@ -364,18 +363,8 @@ impl Events {
         self.0.recv_until(deadline)
     }
 
-    /// Refuses further publication, so the next event fails the session with
-    /// [`Failure::ConsumerLagged`]. Queued events stay readable. For the session facade's
-    /// dropped receiver.
-    #[cfg(feature = "session")]
-    #[allow(dead_code, reason = "the session facade doesn't drive Pi yet")]
-    pub(crate) fn close(&self) {
-        self.0.close();
-    }
-
     /// The queue, for the session facade's async receive.
     #[cfg(all(feature = "session", feature = "tokio"))]
-    #[allow(dead_code, reason = "the session facade doesn't drive Pi yet")]
     pub(crate) fn queue(&self) -> &Queue<Event> {
         &self.0
     }

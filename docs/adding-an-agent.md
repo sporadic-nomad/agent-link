@@ -53,17 +53,20 @@ settings ones.
 ### Native protocol
 
 `rpc_protocol()` declares which native protocol the stdio launch speaks:
-`RpcProtocol::CodexAppServer`, `Acp` or `ClaudeStreamJson`. The
+`RpcProtocol::CodexAppServer`, `Acp`, `ClaudeStreamJson` or `PiRpc`. The
 [session facade](sessions.md) reads it to choose the adapter, and refuses a profile that
-returns `None` (the default) before starting anything, as it does `pi` and `cursor`.
+returns `None` (the default) before starting anything, as it does `cursor`.
 
 - **Declare one only if the launch speaks that protocol on stdio as soon as it starts.**
   The facade checks nothing about the launch; one that doesn't speak it fails the
   handshake.
 - **It's a declaration, not evidence** that an installed CLI speaks the protocol. Record
   evidence in `compatibility()` ([step 2](#2-record-compatibility-evidence)).
-- For a profile whose ID is `claude`, the facade starts `claude::launch_with_options`, not
-  the profile's own launch. Any other ID gets its own `rpc_launch_with_options`.
+- For a profile whose ID is `claude`, the facade starts `claude::launch_with_options`, and
+  for one whose ID is `pi`, `pi::launch_with_options`, not the profile's own launch. Any
+  other ID gets its own `rpc_launch_with_options`. A `PiRpc` launch must not choose a
+  session (`--continue`, `--session` and the like): the facade resumes with
+  `--session <id>` itself.
 
 ### Efforts
 

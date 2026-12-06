@@ -1,6 +1,7 @@
 //! Real model turn through the unified session facade (`session` feature): one code path
 //! for every built-in profile with a native protocol. Run it explicitly against an
-//! installed and signed-in CLI: `codex` (default), `claude`, `opencode` or `antigravity`.
+//! installed and signed-in CLI: `codex` (default), `claude`, `opencode`, `antigravity` or
+//! `pi`.
 //!
 //! ```text
 //! cargo run -p agent-link --example session_prompt --features session
@@ -8,7 +9,8 @@
 //! ```
 //!
 //! The agent starts in the current directory with the profile's default unattended
-//! (YOLO) permissions. Any approval request that still arrives is denied.
+//! (YOLO) permissions. Any approval request that still arrives is denied, and any question
+//! from a Pi extension is cancelled.
 
 use std::error::Error;
 use std::io::{self, Write};
@@ -31,9 +33,9 @@ fn main() -> Result<(), Box<dyn Error>> {
     let id = std::env::args().nth(1).unwrap_or_else(|| "codex".into());
     let profile = ProfileRegistry::builtin()
         .get(&id)
-        .ok_or("usage: session_prompt [codex|claude|opencode|antigravity]")?;
-    // The profile declares its protocol. `pi` and `cursor` declare none, so
-    // `Session::spawn` refuses them before starting anything.
+        .ok_or("usage: session_prompt [codex|claude|opencode|antigravity|pi]")?;
+    // The profile declares its protocol. `cursor` declares none, so `Session::spawn`
+    // refuses it before starting anything.
     let spec = SessionSpec::from_profile(profile, std::env::current_dir()?);
     let session_id = run(spec, PROMPT, &mut io::stdout().lock())?;
     match session_id {
@@ -69,6 +71,12 @@ pub(crate) fn run(
             // `event.auto_answer` instead.
             let _reply = approval.deny()?;
             writeln!(output, "\n[denied an approval request]")?;
+        }
+        if let Some(dialog) = &event.dialog {
+            // A question from a Pi extension, never an approval. Cancelling gives the
+            // extension its default; an unanswered one is cancelled at its deadline.
+            let _reply = dialog.cancel()?;
+            writeln!(output, "\n[cancelled an extension dialog]")?;
         }
         // Each reply item's text once, as it streams, on every protocol. Other threads
         // (such as Codex subagents) and replayed history have none.

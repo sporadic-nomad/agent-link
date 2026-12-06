@@ -51,9 +51,10 @@ acp = ["rpc", "dep:serde_json"]
 claude = ["rpc", "dep:serde_json"]
 # Pi's RPC mode: prompts, aborts, session identity and extension dialogs over owned stdio.
 pi = ["rpc", "dep:serde_json"]
-# One facade over the three native adapters: the profile's declared protocol, the
-# handshake, one readiness ticket, turn ends and unified approvals. No new dependency.
-session = ["codex", "acp", "claude"]
+# One facade over the four native adapters: the profile's declared protocol, the
+# handshake, one readiness ticket, turn ends, unified approvals and Pi's dialogs. No new
+# dependency.
+session = ["codex", "acp", "claude", "pi"]
 # Installed / signed-in checks for agent CLIs.
 probe = ["agent"]    # probe_agents takes AgentProfile values
 # Model lookups. Separate, so that `probe` needs neither adapter. `tempfile` makes each
@@ -297,7 +298,7 @@ required-features = ["claude", "test-support"]
 name = "pi_adapter"
 required-features = ["pi", "test-support"]
 
-# One generic body per scenario, run against all three native protocols.
+# One generic body per scenario, run against all four native protocols.
 [[test]]
 name = "session_facade"
 required-features = ["session", "test-support"]

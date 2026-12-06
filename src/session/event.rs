@@ -1,14 +1,16 @@
-//! One event type over the three adapters, with the facade's facts about it.
+//! One event type over the four adapters, with the facade's facts about it.
 use std::fmt;
 use std::sync::Arc;
 
 use serde_json::Value;
 
 use super::reply::{Reply, ReplyText};
-use super::{AutoAnswer, SessionApproval};
+use super::{AutoAnswer, ReplyTicket, SessionApproval, SessionDialog, SessionError};
 use crate::portable::{CompletionStatus, EventKind, EventV1};
 
-/// Whether an event belongs to the session's own native conversation.
+/// Whether an event belongs to the session's own native conversation. Claude and Pi
+/// events are always `Root`: Claude's adapter ends the session on another session's ID,
+/// and a Pi process has one session, whose events name no other.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Scope {
@@ -24,13 +26,16 @@ pub enum Scope {
 #[non_exhaustive]
 pub struct TurnEnd {
     /// The native terminal classification. A refused turn is
-    /// [`CompletionStatus::Failed`]. An interrupted turn is `Interrupted` for Codex and
-    /// ACP, but an error result for Claude: `Failed`, or `Unknown` for a result subtype
-    /// that the adapter doesn't know. See [`interrupt_requested`](Self::interrupt_requested).
+    /// [`CompletionStatus::Failed`]. An interrupted turn is `Interrupted` for Codex, ACP
+    /// and Pi (`agent_settled` with `aborted`), but an error result for Claude: `Failed`, or
+    /// `Unknown` for a result subtype that the adapter doesn't know. See
+    /// [`interrupt_requested`](Self::interrupt_requested). A Pi prompt that started no run
+    /// is `Completed` when an extension handled it, and `Unknown` for any other disposition.
     pub status: CompletionStatus,
     /// The agent refused the turn with a native error, so it never started: Codex's error
-    /// response to `turn/start`, or ACP's to `session/prompt`. Claude has no such answer;
-    /// its refusals arrive as an error result.
+    /// response to `turn/start`, ACP's to `session/prompt`, or Pi's `success: false`
+    /// response to `prompt`. Claude has no such answer; its refusals arrive as an error
+    /// result.
     pub rejected: bool,
     /// [`Session::interrupt`](super::Session::interrupt) was admitted during this turn, on
     /// every protocol alike. The status stays the agent's own: the turn can still have
@@ -57,16 +62,34 @@ pub struct SessionEvent {
     pub approval: Option<SessionApproval>,
     /// What an automatic approval policy answered, if one did.
     pub auto_answer: Option<AutoAnswer>,
+    /// A single-use answer to a question from an agent's extension (Pi's `select`,
+    /// `confirm`, `input` and `editor` dialogs). **Never an approval**, and never in
+    /// [`approval`](Self::approval). A host that ignores it loses nothing but time: the
+    /// adapter cancels it at its deadline, and the session goes on. Under an automatic
+    /// [`ApprovalPolicy`](super::ApprovalPolicy) it has already been cancelled, and
+    /// [`auto_cancel`](Self::auto_cancel) says how.
+    pub dialog: Option<SessionDialog>,
+    /// Under an automatic [`ApprovalPolicy`](super::ApprovalPolicy), the cancellation
+    /// that the facade sent for this event's [`dialog`](Self::dialog): its write ticket,
+    /// or why it couldn't be sent. [`SessionError::StaleApproval`] means that the dialog had
+    /// already expired or the session had ended before the event was read; after a full
+    /// reply queue (`Transport(Error::QueueFull)`) the dialog is still pending, and the
+    /// adapter cancels it at its deadline. No policy ever confirms, selects or types
+    /// anything.
+    pub auto_cancel: Option<Result<ReplyTicket, SessionError>>,
     /// Root session or another native thread.
     pub scope: Scope,
     /// Replayed history, not new activity: ACP `session/load` sends the old conversation
-    /// as updates before its response. Never set for Codex or Claude.
+    /// as updates before its response. Never set for Codex, Claude or Pi: a resumed Pi
+    /// session sends no history in its RPC mode.
     pub replayed: bool,
     /// Set on exactly the event that ends the turn started by
     /// [`Session::send`](super::Session::send): Codex's root `turn/completed` for that
     /// turn, or its `turn/start` response when that response already shows the turn as
     /// refused or ended (`native_method` is `"turn/start"`); ACP's `session/prompt`
-    /// response; Claude's `result`. After it, `send` is admitted again.
+    /// response; Claude's `result`; Pi's `agent_settled` for the run that the prompt
+    /// started, or the prompt's response when no run started for it (`native_method` is
+    /// `"response"`). After it, `send` is admitted again.
     pub turn_end: Option<TurnEnd>,
     pub(super) reply: Option<Reply>,
 }
@@ -86,10 +109,12 @@ impl SessionEvent {
     /// | Codex | Deltas, then snapshots of the same item (`item/started`, `item/completed`) | Each delta, and only the part of a snapshot that its item hasn't delivered |
     /// | ACP | Deltas without an item ID | Each delta. A new item starts after a root event that names a tool call |
     /// | Claude | Each content block whole, one `assistant` message each; partial deltas before it only if the launch has `--include-partial-messages` | Each delta, then only the part of the whole block that its deltas didn't deliver; each whole block without deltas whole. Each block is its own item |
+    /// | Pi | Deltas (`text_delta`), then the block's whole text (`text_end`), with the adapter's item `"<message>:<contentIndex>"` | Each delta, and only the part of the whole block that its deltas didn't deliver. Each text block is its own item |
     ///
     /// A snapshot that doesn't extend what its item has delivered, such as a Codex
-    /// `item/completed` that differs from its deltas, or a whole Claude block that its
-    /// partial deltas contradict, is a rewrite: `text` is then the whole new text. The
+    /// `item/completed` that differs from its deltas, a whole Claude block that its partial
+    /// deltas contradict, or a Pi `text_end` that differs from its deltas, is a rewrite:
+    /// `text` is then the whole new text. The
     /// facade's own Claude launch doesn't ask for partial messages, so Claude's text
     /// arrives a block at a time; see [`profile_launch`](super::profile_launch).
     ///
@@ -123,6 +148,8 @@ impl fmt::Debug for SessionEvent {
             .field("has_native", &self.native.is_some())
             .field("has_approval", &self.approval.is_some())
             .field("auto_answer", &self.auto_answer)
+            .field("dialog", &self.dialog)
+            .field("auto_cancel", &self.auto_cancel)
             .field("scope", &self.scope)
             .field("replayed", &self.replayed)
             .field("turn_end", &self.turn_end)

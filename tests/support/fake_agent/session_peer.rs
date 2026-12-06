@@ -1,39 +1,48 @@
-//! Plays the three native protocols for the session facade's tests. Credential-free;
+//! Plays the four native protocols for the session facade's tests. Credential-free;
 //! every value is made up.
 //!
 //! The arguments of each built-in profile's launch choose the protocol (`app-server` for
-//! Codex, `acp` for ACP, `--input-format` for Claude), [`SCENE`] chooses the handshake,
-//! and each message's text chooses its turn. Each protocol sends reply text in its own
-//! shape: Codex as an agent message item (`item/started`, deltas, then `item/completed`
-//! with the whole text), ACP as message chunks, and Claude as one whole `assistant`
-//! message per content block. With `--include-partial-messages` in the launch, Claude
-//! streams each message first: `message_start`, then each block's start, deltas and stop
-//! followed by that block's whole message, as its transcripts lay out one message's blocks.
+//! Codex, `acp` for ACP, `--input-format` for Claude, `--mode rpc` for Pi), [`SCENE`]
+//! chooses the handshake, and each message's text chooses its turn. Each protocol sends
+//! reply text in its own shape: Codex as an agent message item (`item/started`, deltas,
+//! then `item/completed` with the whole text), ACP as message chunks, Claude as one whole
+//! `assistant` message per content block, and Pi as each text block's `text_delta`s and
+//! then its `text_end` with the whole text, inside an assistant message. With
+//! `--include-partial-messages` in the launch, Claude streams each message first:
+//! `message_start`, then each block's start, deltas and stop followed by that block's whole
+//! message, as its transcripts lay out one message's blocks. Pi's records follow the
+//! adapter's fixtures (`tests/fixtures/pi-rpc/`): the `prompt` response, then the run from
+//! `agent_start` to `agent_settled`.
 //!
 //! | Text | Turn |
 //! |---|---|
-//! | `hello` | reply `hi` (Codex and Claude's partial deltas in two pieces), then the turn completes |
+//! | `hello` | reply `hi` (Codex, Pi and Claude's partial deltas in two pieces), then the turn completes |
 //! | `quick` | as `hello`, but Codex ends the turn before its `turn/start` response |
-//! | `approve` | one approval request; the reply says `allowed`, `denied` or `widened` |
+//! | `approve` | one approval request; the reply says `allowed`, `denied` or `widened`. Pi, which has no approvals: one confirm dialog; the reply says `allowed`, `denied` or `cancelled` |
 //! | `narrow` | as `approve`, but no one-time allow is offered, nor ACP's one-time reject |
-//! | `reject` | Codex and ACP refuse the turn with an error; Claude ends it with an error result |
+//! | `reject` | Codex, ACP and Pi refuse the turn with an error; Claude ends it with an error result |
 //! | `wait` | text `working`, then the turn waits for an interrupt |
+//! | `slowstop` | Pi: as `wait`, but after the first abort it says ` stopping` and settles only after a second one |
 //! | `exit` | text `bye`, then the process exits mid-turn |
 //! | `hang` | nothing more |
-//! | `flood` | 200 texts, then the turn completes |
+//! | `flood` | [`FLOOD`] texts, then the turn completes |
 //! | `subagent` | Codex: a child thread's turn reuses the root turn's ID and item ID, then the root says `root` |
 //! | `snapshot` | Codex: `hi` as a delta and then as its item's snapshot, then an item `whole` with only a snapshot |
 //! | `story` | reply items `Hello` and `World`, in pieces, with a tool call between them |
-//! | `blocks` | Claude: one message with two text blocks, `Hello` and `World`; the others as `story` |
-//! | `rewrite` | Codex and Claude's partial deltas say `draft`, then the item's whole text is `final`; ACP and Claude's whole messages say only `final` |
+//! | `blocks` | Claude and Pi: one message with two text blocks, `Hello` and `World`; the others as `story` |
+//! | `rewrite` | Codex, Pi and Claude's partial deltas say `draft`, then the item's whole text is `final`; ACP and Claude's whole messages say only `final` |
 //! | `many` | [`MANY`] reply items, `0 ` to `64 `, one more than the facade tracks; then Codex repeats item `0 `'s snapshot |
+//! | `dialog` | Pi: a select, a confirm, an input and an editor dialog, each awaited in turn; then the reply lists the answers, separated by spaces (`cancelled` for a cancellation) |
+//! | `retry` | Pi: a failed attempt, `agent_end` with `willRetry`, then a retry in the same run that says `Recovered.`, then `agent_settled` |
+//! | `handled`, `queued`, `unknown` | Pi: the prompt's response says `handled`, `queued` or no disposition, and no run follows |
 //!
-//! Scenes: `session` (ordinary), `hang` (never answers `initialize`), `load` (ACP offers
-//! only `session/load`, which replays two `history` updates) and `norestore` (ACP offers
-//! neither restore). Known sessions: Codex `t`, ACP `s`, Claude `provider-session`; others
-//! are refused, and Claude exits at once. In its working folder the peer writes its PID
-//! to `peer.pid`, its arguments to `peer-args` and the name of each input it reads to
-//! `session-input`.
+//! Scenes: `session` (ordinary), `hang` (never answers `initialize`, or Pi's `get_state`),
+//! `load` (ACP offers only `session/load`, which replays two `history` updates) and
+//! `norestore` (ACP offers neither restore). Known sessions: Codex `t`, ACP `s`, Claude
+//! `provider-session`, Pi `pi-session`; others are refused, and Claude and Pi exit at once.
+//! Like Pi, the peer opens its session for a `--session` that the ID only starts with. In
+//! its working folder the peer writes its PID to `peer.pid`, its arguments to `peer-args`
+//! and the name of each input it reads to `session-input`.
 use std::io::{BufRead, Write};
 
 use serde_json::{Value, json};
@@ -42,8 +51,13 @@ pub(super) const SCENE: &str = "AGENT_LINK_TEST_SESSION";
 
 const CLAUDE_ID: &str = "provider-session";
 
+const PI_ID: &str = "pi-session";
+
 /// How many reply items `many` sends: one more than the facade tracks.
 const MANY: usize = 65;
+
+/// How many texts `flood` sends: more than any adapter's default event budget (Pi's 256).
+const FLOOD: usize = 300;
 
 pub(super) fn run(scene: &str) {
     std::fs::write("peer.pid", std::process::id().to_string()).unwrap();
@@ -55,6 +69,8 @@ pub(super) fn run(scene: &str) {
         claude(scene, &args);
     } else if args.first().is_some_and(|arg| arg == "acp") {
         acp(scene);
+    } else if args.starts_with(&["--mode".into(), "rpc".into()]) {
+        pi(scene, &args);
     } else {
         panic!("no protocol in the arguments");
     }
@@ -213,7 +229,7 @@ fn codex_turn(input: &mut Input, request: &Value, id: &str, text: &str) {
             std::process::exit(0);
         }
         "hang" => return,
-        "flood" => (0..200).for_each(|_| delta("t", "m", "x")),
+        "flood" => (0..FLOOD).for_each(|_| delta("t", "m", "x")),
         "subagent" => {
             emit(&json!({"method": "thread/started", "params": {"thread": {"id": "child"}}}));
             thread("child", "turn/started", "inProgress");
@@ -345,7 +361,7 @@ fn acp_turn(input: &mut Input, request: &Value, text: &str) {
             std::process::exit(0);
         }
         "hang" => return,
-        "flood" => (0..200).for_each(|_| acp_update("x")),
+        "flood" => (0..FLOOD).for_each(|_| acp_update("x")),
         "story" | "blocks" => {
             acp_update("Hel");
             acp_update("lo");
@@ -509,7 +525,7 @@ impl Claude {
                 std::process::exit(0);
             }
             "hang" => return,
-            "flood" => (0..200).for_each(|_| self.text("x")),
+            "flood" => (0..FLOOD).for_each(|_| self.text("x")),
             "story" => {
                 self.message(&[Block::Text(&["Hel", "lo"]), Block::Tool]);
                 emit(
@@ -539,5 +555,245 @@ impl Claude {
             _ => panic!("unknown turn"),
         }
         claude_result("success");
+    }
+}
+
+fn pi(scene: &str, args: &[String]) {
+    let session = args
+        .iter()
+        .position(|arg| arg == "--session")
+        .and_then(|i| args.get(i + 1));
+    // As Pi does: the session whose ID starts with the one given, and an exit for none.
+    if session.is_some_and(|id| !PI_ID.starts_with(id.as_str())) {
+        std::process::exit(1);
+    }
+    let mut pi = Pi {
+        input: Input::new(),
+    };
+    loop {
+        let record = pi.input.next();
+        match record["type"].as_str() {
+            Some("get_state") if scene == "hang" => {}
+            Some("get_state") => pi_response(
+                &record,
+                json!({"sessionId": PI_ID, "sessionFile": "/fixture/sessions/pi-session.jsonl",
+                    "isStreaming": false, "messageCount": 0}),
+            ),
+            Some("prompt") => {
+                let text = record["message"].as_str().unwrap().to_owned();
+                pi.turn(&record, &text);
+            }
+            // Idle: Pi answers an abort at once.
+            Some("abort") => pi_response(&record, Value::Null),
+            _ => {}
+        }
+    }
+}
+
+/// A successful response to `request`, with `data` unless it's null.
+fn pi_response(request: &Value, data: Value) {
+    let mut response = json!({"type": "response", "id": request["id"],
+        "command": request["type"], "success": true});
+    if !data.is_null() {
+        response["data"] = data;
+    }
+    emit(&response);
+}
+
+fn pi_update(event: Value) {
+    emit(&json!({"type": "message_update", "assistantMessageEvent": event}));
+}
+
+fn pi_message_start() {
+    emit(
+        &json!({"type": "message_start", "message": {"role": "assistant", "content": [],
+        "stopReason": "pending"}}),
+    );
+}
+
+fn pi_message_end(stop: &str) {
+    emit(
+        &json!({"type": "message_end", "message": {"role": "assistant", "content": [],
+        "stopReason": stop}}),
+    );
+}
+
+/// One content block of a Pi assistant message.
+enum PiBlock<'a> {
+    /// Text, in the pieces of its `text_delta`s; its `text_end` has the whole text.
+    Text(&'a [&'a str]),
+    /// A text block whose `text_end` contradicts its delta.
+    Rewritten(&'a str, &'a str),
+    /// A `bash` tool call.
+    Tool,
+}
+
+struct Pi {
+    input: Input,
+}
+
+impl Pi {
+    /// One assistant message, whose stop reason Pi's outcome rule reads at the run's end.
+    fn message(&self, blocks: &[PiBlock<'_>], stop: &str) {
+        pi_message_start();
+        for (index, block) in blocks.iter().enumerate() {
+            match block {
+                PiBlock::Text(parts) => {
+                    pi_update(json!({"type": "text_start", "contentIndex": index}));
+                    for part in *parts {
+                        pi_update(json!({"type": "text_delta", "contentIndex": index,
+                            "delta": part}));
+                    }
+                    pi_update(json!({"type": "text_end", "contentIndex": index,
+                        "content": parts.concat()}));
+                }
+                PiBlock::Rewritten(draft, last) => {
+                    pi_update(json!({"type": "text_start", "contentIndex": index}));
+                    pi_update(json!({"type": "text_delta", "contentIndex": index,
+                        "delta": draft}));
+                    pi_update(json!({"type": "text_end", "contentIndex": index,
+                        "content": last}));
+                }
+                PiBlock::Tool => {
+                    pi_update(json!({"type": "toolcall_start", "contentIndex": index}));
+                    pi_update(json!({"type": "toolcall_end", "contentIndex": index,
+                        "toolCall": {"type": "toolCall", "id": "call", "name": "bash",
+                        "arguments": {"command": "true"}}}));
+                }
+            }
+        }
+        pi_message_end(stop);
+    }
+
+    fn text(&self, text: &str) {
+        self.message(&[PiBlock::Text(&[text])], "stop");
+    }
+
+    /// The run's end: `agent_end`, then `agent_settled`.
+    fn settle(&self, aborted: bool) {
+        emit(&json!({"type": "agent_end", "messages": [], "willRetry": false}));
+        emit(&json!({"type": "agent_settled", "aborted": aborted}));
+    }
+
+    /// One extension dialog, awaited: its answer, as the reply lists it.
+    fn dialog(&mut self, request: Value) -> String {
+        let id = request["id"].clone();
+        emit(&request);
+        let reply = self
+            .input
+            .until(|v| v["type"] == "extension_ui_response" && v["id"] == id);
+        if reply["cancelled"] == true {
+            "cancelled".into()
+        } else if let Some(confirmed) = reply["confirmed"].as_bool() {
+            confirmed.to_string()
+        } else {
+            reply["value"].as_str().unwrap_or("none").to_owned()
+        }
+    }
+
+    fn turn(&mut self, request: &Value, text: &str) {
+        match text {
+            "reject" => {
+                return emit(&json!({"type": "response", "id": request["id"],
+                    "command": "prompt", "success": false, "error": "synthetic refusal"}));
+            }
+            "handled" | "queued" => {
+                return pi_response(request, json!({"disposition": text}));
+            }
+            "unknown" => return pi_response(request, json!({})),
+            _ => {
+                pi_response(request, json!({"disposition": "started"}));
+                emit(&json!({"type": "agent_start"}));
+            }
+        }
+        match text {
+            "hello" | "quick" => self.message(&[PiBlock::Text(&["h", "i"])], "stop"),
+            "approve" | "narrow" => {
+                let answer = self.dialog(json!({"type": "extension_ui_request",
+                    "id": "confirm-1", "method": "confirm", "title": "Allow the write?",
+                    "message": "synthetic"}));
+                self.text(match answer.as_str() {
+                    "true" => "allowed",
+                    "false" => "denied",
+                    _ => "cancelled",
+                });
+            }
+            "wait" | "slowstop" => {
+                pi_message_start();
+                pi_update(json!({"type": "text_start", "contentIndex": 0}));
+                pi_update(json!({"type": "text_delta", "contentIndex": 0, "delta": "working"}));
+                let mut aborts = vec![self.input.until(|v| v["type"] == "abort")];
+                if text == "slowstop" {
+                    // Still stopping: the run settles only after another abort.
+                    pi_update(json!({"type": "text_delta", "contentIndex": 0,
+                        "delta": " stopping"}));
+                    aborts.push(self.input.until(|v| v["type"] == "abort"));
+                }
+                pi_message_end("aborted");
+                self.settle(true);
+                // Pi answers an abort only once the run has settled.
+                return aborts
+                    .iter()
+                    .for_each(|abort| pi_response(abort, Value::Null));
+            }
+            "exit" => {
+                pi_message_start();
+                pi_update(json!({"type": "text_delta", "contentIndex": 0, "delta": "bye"}));
+                std::process::exit(0);
+            }
+            "hang" => return,
+            "flood" => {
+                pi_message_start();
+                for _ in 0..FLOOD {
+                    pi_update(json!({"type": "text_delta", "contentIndex": 0, "delta": "x"}));
+                }
+                pi_message_end("stop");
+            }
+            "story" => {
+                self.message(&[PiBlock::Text(&["Hel", "lo"]), PiBlock::Tool], "toolUse");
+                for kind in ["tool_execution_start", "tool_execution_end"] {
+                    emit(
+                        &json!({"type": kind, "toolCallId": "call", "toolName": "bash",
+                        "args": {"command": "true"}}),
+                    );
+                }
+                self.message(&[PiBlock::Text(&["Wor", "ld"])], "stop");
+            }
+            "blocks" => self.message(
+                &[PiBlock::Text(&["Hel", "lo"]), PiBlock::Text(&["Wor", "ld"])],
+                "stop",
+            ),
+            "rewrite" => self.message(&[PiBlock::Rewritten("draft", "final")], "stop"),
+            "many" => (0..MANY).for_each(|i| self.text(&format!("{i} "))),
+            "dialog" => {
+                let answers = [
+                    json!({"type": "extension_ui_request", "id": "select-1",
+                        "method": "select", "title": "Pick one", "options": ["First", "Second"],
+                        "timeout": 60000}),
+                    json!({"type": "extension_ui_request", "id": "confirm-1",
+                        "method": "confirm", "title": "Go on?", "message": "synthetic"}),
+                    json!({"type": "extension_ui_request", "id": "input-1",
+                        "method": "input", "title": "Name", "placeholder": "synthetic"}),
+                    json!({"type": "extension_ui_request", "id": "editor-1",
+                        "method": "editor", "title": "Notes", "prefill": "line one"}),
+                ]
+                .map(|request| self.dialog(request));
+                self.text(&answers.join(" "));
+            }
+            "retry" => {
+                // A failed attempt that Pi retries within the same run.
+                self.message(&[], "error");
+                emit(&json!({"type": "agent_end", "messages": [], "willRetry": true}));
+                emit(
+                    &json!({"type": "auto_retry_start", "attempt": 1, "maxAttempts": 3,
+                    "delayMs": 1, "errorMessage": "synthetic overload"}),
+                );
+                emit(&json!({"type": "agent_start"}));
+                self.text("Recovered.");
+                emit(&json!({"type": "auto_retry_end", "success": true, "attempt": 1}));
+            }
+            _ => panic!("unknown turn"),
+        }
+        self.settle(false);
     }
 }

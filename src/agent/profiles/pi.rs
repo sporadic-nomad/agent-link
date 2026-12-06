@@ -8,6 +8,7 @@
 //! | `reset_command()` | `/new` |
 //! | `login_check()` | none |
 //! | `rpc_launch()` | `pi` + [`PI_RPC_FLAGS`], `--continue` to resume, else `--no-session` for a probe |
+//! | `rpc_protocol()` | `PiRpc`; the `session` facade starts `pi::launch_with_options`, which never adds `--continue` |
 //! | `signals()` | no title spinner seen; sync frames always; OSC 9;4 not measured |
 
 use std::path::Path;
@@ -21,8 +22,8 @@ use crate::agent::detect::{
 };
 use crate::agent::{
     AgentProfile, Dialog, DialogKind, LaunchPlan, ModelChoice, Permissions, RpcLaunch,
-    RpcLaunchOptions, RpcOverrides, ShellKind, SignInCommand, SignalHints, TrustKey, TrustPolicy,
-    Unlock,
+    RpcLaunchOptions, RpcOverrides, RpcProtocol, ShellKind, SignInCommand, SignalHints, TrustKey,
+    TrustPolicy, Unlock,
 };
 use crate::screen::{ScreenText, cached, normalize};
 
@@ -534,6 +535,13 @@ impl AgentProfile for PiProfile {
             model: true,
             extra_args: true,
         }
+    }
+
+    /// Pi's RPC mode, which `pi::PiSession` drives. The `session` facade starts
+    /// `pi::launch_with_options` for this profile's ID instead of this launch, because
+    /// `--continue` doesn't name an exact session.
+    fn rpc_protocol(&self) -> Option<RpcProtocol> {
+        Some(RpcProtocol::PiRpc)
     }
 
     /// `resume` continues the last session; otherwise a `probe` runs with `--no-session`:

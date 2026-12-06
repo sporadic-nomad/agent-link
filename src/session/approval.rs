@@ -1,11 +1,12 @@
-//! One single-use approval token over the three adapters' native capabilities.
+//! One single-use approval token over the three adapters' native capabilities, and the
+//! write ticket of every reply, Pi's dialog answers included.
 use std::fmt;
 use std::time::Instant;
 
 use serde_json::Value;
 
 use super::{SessionError, SessionFailure};
-use crate::{acp, claude, codex};
+use crate::{acp, claude, codex, pi};
 
 /// What to answer an approval request with.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -18,10 +19,20 @@ pub enum Decision {
 }
 
 /// What to do with approval requests, chosen at spawn
-/// ([`SessionSpec::with_approvals`](super::SessionSpec::with_approvals)).
+/// ([`SessionSpec::with_approvals`](super::SessionSpec::with_approvals)), and with Pi's
+/// extension dialogs ([`SessionDialog`](super::SessionDialog)).
 ///
 /// Every policy delivers the request's event, so the host can audit it. None of them
 /// widens permission: no session-wide or persistent grant is ever chosen.
+///
+/// **No policy ever confirms, selects or types anything in a dialog.** Under
+/// [`Surface`](Self::Surface) its event carries a usable token. Under
+/// [`AutoDeny`](Self::AutoDeny) and [`AutoAllow`](Self::AutoAllow) the facade cancels it as it
+/// delivers its event, and records the reply in
+/// [`SessionEvent::auto_cancel`](super::SessionEvent::auto_cancel): a host that answers
+/// nothing itself has nobody to ask, and the cancellation is the answer that the dialog's
+/// expiry would give anyway (the extension's default: nothing, or `false` for a confirm),
+/// without holding up the run until then.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum ApprovalPolicy {
@@ -33,6 +44,10 @@ pub enum ApprovalPolicy {
     /// own 60 seconds). Codex and ACP end with [`SessionFailure::ApprovalExpired`]; Claude
     /// with [`SessionFailure::DeadlineExceeded`], because its adapter ends an expired
     /// approval and a missed request deadline alike. Nothing is granted by expiry.
+    ///
+    /// **A Pi dialog is different: an unanswered one doesn't end the session.** At its
+    /// deadline (Pi's own `timeout`, or 5 minutes by default) the Pi adapter cancels it, and
+    /// the run goes on with the extension's default answer.
     #[default]
     Surface,
     /// The facade denies each request as it delivers its event, and records the reply in
@@ -263,9 +278,10 @@ enum Reply {
     Codex(codex::ReplyTicket),
     Acp(acp::RequestTicket),
     Claude(claude::Ticket),
+    Pi(pi::Ticket),
 }
 
-/// Observes writing one approval reply. Dropping it changes nothing.
+/// Observes writing one approval reply or dialog answer. Dropping it changes nothing.
 pub struct ReplyTicket(Reply);
 
 impl fmt::Debug for ReplyTicket {
@@ -275,12 +291,18 @@ impl fmt::Debug for ReplyTicket {
 }
 
 impl ReplyTicket {
+    /// A Pi dialog answer's ticket.
+    pub(super) fn pi(ticket: pi::Ticket) -> Self {
+        Self(Reply::Pi(ticket))
+    }
+
     /// The settled outcome, if any.
     pub fn outcome(&self) -> Option<ReplyOutcome> {
         match &self.0 {
             Reply::Codex(ticket) => ticket.outcome().map(|o| codex_reply(&o)),
             Reply::Acp(ticket) => ticket.outcome().map(|o| acp_reply(&o)),
             Reply::Claude(ticket) => ticket.outcome().map(|o| claude_reply(&o)),
+            Reply::Pi(ticket) => ticket.outcome().map(|o| pi_reply(&o)),
         }
     }
 
@@ -291,6 +313,7 @@ impl ReplyTicket {
             Reply::Codex(ticket) => ticket.wait_until(deadline).map(|o| codex_reply(&o)),
             Reply::Acp(ticket) => ticket.wait_until(deadline).map(|o| acp_reply(&o)),
             Reply::Claude(ticket) => ticket.wait_until(deadline).map(|o| claude_reply(&o)),
+            Reply::Pi(ticket) => ticket.wait_until(deadline).map(|o| pi_reply(&o)),
         }
     }
 
@@ -308,11 +331,13 @@ impl ReplyTicket {
             Reply::Codex(ticket) => codex_reply(&*ticket.completion().settled().await),
             Reply::Acp(ticket) => acp_reply(&*ticket.completion().settled().await),
             Reply::Claude(ticket) => claude_reply(&*ticket.completion().settled().await),
+            Reply::Pi(ticket) => pi_reply(&*ticket.completion().settled().await),
         }
     }
 }
 
-/// Whether an approval reply was written. Not the agent's acceptance or the tool's result.
+/// Whether an approval reply or a dialog answer was written. Not the agent's acceptance or
+/// the tool's result.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum ReplyOutcome {
@@ -352,6 +377,19 @@ pub(super) fn claude_reply(outcome: &claude::Outcome) -> ReplyOutcome {
             may_have_been_written: false,
         } => ReplyOutcome::NotWritten((*failure).into()),
         claude::Outcome::Failed { failure, .. } => ReplyOutcome::Unknown((*failure).into()),
+    }
+}
+
+/// A dialog answer has no response: Pi sends nothing back.
+pub(super) fn pi_reply(outcome: &pi::Outcome) -> ReplyOutcome {
+    match outcome {
+        pi::Outcome::Written | pi::Outcome::Response(_) | pi::Outcome::CommandError(_) => {
+            ReplyOutcome::Written
+        }
+        pi::Outcome::NotSent(failure) => ReplyOutcome::NotWritten(failure.clone().into()),
+        pi::Outcome::OutcomeUnknown { failure, .. } => {
+            ReplyOutcome::Unknown(failure.clone().into())
+        }
     }
 }
 

@@ -2,13 +2,12 @@
 
 This chapter covers the layer beneath the [unified session facade](sessions.md): the generic line transport (`rpc`), versioned portable events (`portable`), the bounded native adapters (`codex`, `acp`, `claude` and `pi`), and opt-in approval callbacks (`approvals`).
 
-**To drive Codex, Claude or an ACP agent, start with [Unified Sessions](sessions.md).** Its
-`session::Session` gives every profile with a native protocol one code path: the handshake,
-readiness, turn ends, approvals and resume. It runs on the adapters described here, whose
-semantics, limits and evidence it keeps. Use an adapter directly for what the facade
-doesn't cover, or reach it from a running session with `Session::native`. Pi has its own
-adapter ([`pi`](#pi-rpc-pi)), which the facade doesn't drive yet. Use `rpc` for a CLI
-without a native adapter.
+**To drive Codex, Claude, Pi or an ACP agent, start with [Unified Sessions](sessions.md).**
+Its `session::Session` gives every profile with a native protocol one code path: the
+handshake, readiness, turn ends, approvals, Pi's dialogs and resume. It runs on the
+adapters described here, whose semantics, limits and evidence it keeps. Use an adapter
+directly for what the facade doesn't cover, or reach it from a running session with
+`Session::native`. Use `rpc` for a CLI without a native adapter.
 
 To attach your application's own CLI commands or MCP servers without global installation
 or configuration, enable the optional [application tools facade](application-tools.md).
@@ -122,7 +121,7 @@ refuses arguments that contain control characters, including line breaks.
 - **Unix:** spawns via login shell (`<shell> -l -i -c 'exec ...'`, or `<shell> -c` for `sh`) in a new session (`setsid`).
   Its startup files can change the launch's environment. To keep it, use `RpcSpawn` with a
   [`FinalEnv`](permissions-and-probes.md#keeping-the-final-environment-final_env). `RpcChild`
-  and all three native adapters accept an `RpcSpawn` or an `RpcSpawnSpec`.
+  and all four native adapters accept an `RpcSpawn` or an `RpcSpawnSpec`.
 - **Windows:** resolves launcher directly on `env.effective_path()` with `CREATE_NO_WINDOW`.
 - **Threads per child:** `stderr`, `reader`, `writer`, plus an on-demand `deadlines` worker started on the first `send_line_tracked` call. All threads are detached on teardown.
 
@@ -426,8 +425,13 @@ observed successful result.
 
 Enable `pi` (implies `rpc`, adds `serde_json`). `pi::PiSession` drives one `pi --mode rpc`
 process: one JSON record per LF-terminated line (a trailing CR is accepted), strict UTF-8,
-and frames shorter than `Limits::max_frame_bytes`. **The [session facade](sessions.md)
-doesn't drive Pi yet**, and the Pi profile still declares no native protocol.
+and frames shorter than `Limits::max_frame_bytes`. The Pi profile declares
+`RpcProtocol::PiRpc`, so the [session facade](sessions.md) drives this adapter for the
+built-in `pi`: it sends `get_state` as its handshake, ends each turn at the run's
+`agent_settled` (or at a prompt's response when no run started), sends `abort` for
+`interrupt` and turns each dialog into a `session::SessionDialog`, which no approval policy
+answers affirmatively. Use the adapter directly for what the facade doesn't cover, such as
+`Resume::file`, `Snapshot` or a dialog's native token.
 
 ### Launch & Lifecycle (`PiSession`)
 

@@ -10,20 +10,23 @@ The public `portable` module exposes versioned native-event projections (current
 `codex`, `acp`, `claude` and `pi`); provider mappings and approval capabilities remain adapter-specific.
 `pi::PiSession` speaks Pi's RPC mode: commands correlated by ID, runs that end at
 `agent_settled`, an identity bound by `get_state` and checked exactly on resume, and
-single-use extension dialog answers. The `session` facade doesn't drive it yet, and the
-Pi profile declares no `rpc_protocol`.
-The optional `session` facade (`session::Session`) gives one code path over those three
+single-use extension dialog answers. The Pi profile declares `RpcProtocol::PiRpc`.
+The optional `session` facade (`session::Session`) gives one code path over those four
 adapters, chosen by `AgentProfile::rpc_protocol`: a handshake helper thread, one
 readiness ticket, one turn-end event per send, scope and replay facts, and single-use
-approval tokens that never widen. It only composes the adapters; their semantics stay
-theirs, and Codex's `turn/start` responses reach it through a crate-private hook.
+approval tokens that never widen. Pi's extension dialogs are a separate token
+(`session::SessionDialog`), never an approval: no policy confirms, selects or types, the
+automatic policies cancel them, and an unanswered one is cancelled at its deadline. It
+only composes the adapters; their semantics stay theirs, and Codex's `turn/start`
+responses reach it through a crate-private hook.
 With `tokio`, its tickets and its receiver are awaitable without a thread or a second
 buffer: `protocol`'s completions and event queue wake the task, reached through
 crate-private hooks on the adapters' tickets and receivers.
 `SessionEvent::reply` reconciles each protocol's text updates into new reply text per
 item (`session/reply.rs`), keeping only `REPLY_ITEMS` digests and lengths, never text; its
 state changes only in the receive that returns the event. `send`'s deadline bounds the
-acknowledgement only; ACP turns use the spec's turn timeout.
+acknowledgement only; ACP turns use the spec's turn timeout, and so do Pi aborts, which Pi
+answers only once the run has settled (`interrupt`'s deadline is only checked there).
 Profiles expose operation-scoped compatibility evidence; optional probe reports keep
 runtime readiness and launch-context limitations separate from those declarations.
 Antigravity (`agy`) exposes a raw PTY command and `agy acp` through the existing
@@ -215,8 +218,8 @@ that merely reproduce an implementation expression or unnecessarily expose priva
 | RPC framing, errors or privacy | `src/rpc/tests.rs`, framing/input unit tests, `tests/rpc_roundtrip.rs` |
 | Native adapter lifecycle or protocol | `src/codex/tests.rs`, `tests/codex_adapter.rs`, `src/claude/tests.rs`; synthetic pinned wire projections in `tests/fixtures/codex-app-server/` |
 | Pi RPC adapter (commands, runs, identity, dialogs, budgets) | `pi::` unit tests (`cargo test --locked --features pi --lib pi::`); `tests/pi_adapter.rs` with the fake agent's Pi peer (`--features pi,test-support`); made-up records and provenance in `tests/fixtures/pi-rpc/` |
-| Session facade (handshake, readiness, turn ends, deadlines, reply text, scope/replay, unified approvals, `rpc_protocol`) | `session::tests` and `session::reply::tests` (`--features session --lib session::`); `tests/session_facade.rs` (one body per scenario for all three protocols, and per text shape with Claude's partial messages; fake agent's `session_peer.rs`); the `session_prompt` example's turn in `tests/example_behaviors.rs`; `docs/sessions.md`; affected adapter targets |
-| Session facade's async waits (`wait_async`, `SessionEvents::recv`/`poll_recv`) or the thread-free wake-ups in `protocol` | `protocol::async_tests` and `session::tests` (`--features session,tokio --lib`); `tests/session_async.rs` (`--features session,tokio,test-support`; same peer, one body for all three protocols) |
+| Session facade (handshake, readiness, turn ends, deadlines, reply text, scope/replay, unified approvals, Pi dialogs, `rpc_protocol`) | `session::tests` and `session::reply::tests` (`--features session --lib session::`); `tests/session_facade.rs` (one body per scenario for all four protocols, approvals for the three that have them, Pi's own dialog, run-end and abort tests, and per text shape with Claude's partial messages; fake agent's `session_peer.rs`); the `session_prompt` example's turn in `tests/example_behaviors.rs`; `docs/sessions.md`; affected adapter targets |
+| Session facade's async waits (`wait_async`, `SessionEvents::recv`/`poll_recv`) or the thread-free wake-ups in `protocol` | `protocol::async_tests` and `session::tests` (`--features session,tokio --lib`); `tests/session_async.rs` (`--features session,tokio,test-support`; same peer, one body for all four protocols) |
 | Final environment step | `final_env::` unit tests (run the script in every installed shell that could be `/bin/sh`); `tests/rpc_roundtrip/final_env.rs` (in `rpc_roundtrip`); `tests/claude_adapter.rs`, `tests/codex_adapter.rs`, `tests/acp_adapter.rs` |
 | Program lookup or output capture | `program::`, `proc::capture` and `resolve::` unit tests; `tests/program_resolution.rs`, `tests/probe_agents.rs` |
 | Install, version and sign-in checks | `probe::` unit tests; `tests/probe_agents.rs` (`tests/probe_agents/target.rs` checks one instance, `serialised.rs` the `serde` feature); samples in `tests/fixtures/sign-in/` |

@@ -18,8 +18,8 @@
 //! | run an agent CLI with startup handling and verified delivery | `agent::AgentTerminal` (module `agent`) | `agent` |
 //! | run an agent CLI headless over stdio (JSON lines) | `rpc::RpcChild` (module `rpc`) | `rpc` |
 //! | use native Codex threads, turns and approvals over owned stdio | `codex::CodexAppServer` | `codex` |
-//! | drive Codex, ACP agents and Claude through one session API | `session::Session` | `session` |
-//! | drive Pi's RPC mode: prompts, aborts, session identity and extension dialogs | `pi::PiSession` | `pi` |
+//! | drive Codex, ACP agents, Claude and Pi through one session API | `session::Session` | `session` |
+//! | drive Pi's RPC mode directly: prompts, aborts, session identity and extension dialogs | `pi::PiSession` | `pi` |
 //! | find an agent's program and the `PATH` for its process | `program::find_program` | `agent` |
 //! | keep an RPC launch's environment after shell startup files run | `final_env::FinalEnv` | `agent` |
 //! | tell whether an agent CLI is installed and signed in | `probe::probe_agents` | `probe` |
@@ -30,7 +30,7 @@
 //! programs live in `examples/`: `bare_shell` (a login-shell round trip), `agent_send`
 //! (a real turn on an installed agent CLI), `rpc_child` (`cat` as a JSON-lines agent;
 //! feature `rpc`), `codex_app_server` (a real native turn; feature `codex`),
-//! `session_prompt` (a real turn on Codex, Claude or an ACP agent through one code path;
+//! `session_prompt` (a real turn on Codex, Claude, Pi or an ACP agent through one code path;
 //! feature `session`) and `capture` (records a PTY session as a test fixture).
 //!
 //! ```text
@@ -57,7 +57,7 @@
 //! | `claude` | no | persistent bounded Claude stream-json adapter (implies `rpc`; optional `serde_json`) |
 //! | `codex` | no | bounded Codex app-server pilot (implies `rpc`; optional `serde_json`) |
 //! | `pi` | no | bounded adapter for Pi's RPC mode (implies `rpc`; optional `serde_json`) |
-//! | `session` | no | one session facade over the Codex, ACP and Claude adapters (implies `codex`, `acp` and `claude`; no new dependency) |
+//! | `session` | no | one session facade over the Codex, ACP, Claude and Pi adapters (implies `codex`, `acp`, `claude` and `pi`; no new dependency) |
 //! | `probe` | no | CLI installed / signed-in checks, `probe_agents` (implies `agent`) |
 //! | `serde` | no | `Serialize` and `Deserialize` for `SignInMethod` (with `agent`), and `ProbeResult` and `RuntimeReadiness` (with `probe`) only: fixed values with no text from a CLI (optional `serde`) |
 //! | `tokio` | no | async adapters: event streams, awaitable tickets, `send_async`, teardown on Tokio's blocking pool; with `session`, awaitable session readiness, replies and events (`sync` and `rt` only) |
@@ -132,21 +132,23 @@
 //! means accepted, and its run ends at `agent_settled`, projected as a completed turn.
 //! The first `get_state` binds the session ID, and `PiSession::spawn_resumed` accepts only
 //! the exact session asked for. Extension dialogs carry single-use answers with deadlines,
-//! after which the adapter cancels them. The `session` facade doesn't drive Pi yet. See
-//! `pi` for limits and scope.
+//! after which the adapter cancels them. The `session` facade drives it for the built-in
+//! `pi` profile. See `pi` for limits and scope.
 //!
 //! # Unified sessions
 //!
 //! With `session`, `session::Session` gives one code path for every profile that declares
 //! a native protocol (`agent::AgentProfile::rpc_protocol`): `codex`, `opencode`,
-//! `antigravity` and `claude` among the built-ins; `pi` and `cursor` are refused before
+//! `antigravity`, `claude` and `pi` among the built-ins; `cursor` is refused before
 //! anything starts. It spawns the profile's launch (or a prepared one), performs the
 //! handshake on a short-lived helper thread and reports readiness once with the native
 //! session ID. `send` starts one turn and never queues; exactly one event marks that
 //! turn's end, or the event stream closes with a sticky `session::SessionFailure`.
 //! Events keep the adapter's `portable::EventV1` and native envelope, and add their scope
 //! (root or another thread), ACP replay and a single-use approval token whose
-//! `allow`/`deny` never widen permission. Resume uses an exact native ID and never falls
+//! `allow`/`deny` never widen permission. Pi's extension dialogs get a separate
+//! single-use token, which no approval policy answers affirmatively, and an unanswered one
+//! is cancelled at its deadline. Resume uses an exact native ID and never falls
 //! back to a new session. The adapters stay reachable through `Session::native`. See
 //! `session`.
 //!

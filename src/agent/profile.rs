@@ -637,12 +637,12 @@ impl fmt::Debug for RpcLaunch {
 /// [`AgentProfile::rpc_protocol`].
 ///
 /// It names which native adapter can drive the launch: [`CodexAppServer`](Self::CodexAppServer)
-/// for `codex::CodexAppServer`, [`Acp`](Self::Acp) for `acp::AcpClient` and
-/// [`ClaudeStreamJson`](Self::ClaudeStreamJson) for `claude::ClaudeSession` (features
-/// `codex`, `acp` and `claude`; the `session` feature's `session::Session` drives all three).
-/// It is a declaration, not evidence that an installed CLI speaks it: see
-/// [`AgentProfile::compatibility`] for evidence. Always available, whatever adapters are
-/// compiled. New protocols may be added.
+/// for `codex::CodexAppServer`, [`Acp`](Self::Acp) for `acp::AcpClient`,
+/// [`ClaudeStreamJson`](Self::ClaudeStreamJson) for `claude::ClaudeSession` and
+/// [`PiRpc`](Self::PiRpc) for `pi::PiSession` (features `codex`, `acp`, `claude` and `pi`;
+/// the `session` feature's `session::Session` drives all four). It is a declaration, not
+/// evidence that an installed CLI speaks it: see [`AgentProfile::compatibility`] for
+/// evidence. Always available, whatever adapters are compiled. New protocols may be added.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum RpcProtocol {
@@ -652,6 +652,9 @@ pub enum RpcProtocol {
     Acp,
     /// Claude Code's persistent stream-json control protocol.
     ClaudeStreamJson,
+    /// Pi's RPC mode (`pi --mode rpc`): commands correlated by ID, runs that end at
+    /// `agent_settled`, and extension dialogs.
+    PiRpc,
 }
 
 /// One agent CLI: its screens and how to start it.
@@ -1113,11 +1116,12 @@ pub trait AgentProfile: Send + Sync {
     /// profile before starting anything.
     ///
     /// Built-ins: `codex` is [`RpcProtocol::CodexAppServer`], `opencode` and `antigravity`
-    /// are [`RpcProtocol::Acp`], `claude` is [`RpcProtocol::ClaudeStreamJson`], and `pi` and
-    /// `cursor` have none. A host profile can declare one, for example for another CLI that
-    /// speaks ACP. Declare it only if the launch speaks that protocol on stdio as soon as it
-    /// starts. For the built-in `claude` id, the facade uses the adapter's own launch
-    /// (`claude::launch_with_options`) instead of this profile's.
+    /// are [`RpcProtocol::Acp`], `claude` is [`RpcProtocol::ClaudeStreamJson`], `pi` is
+    /// [`RpcProtocol::PiRpc`], and `cursor` has none. A host profile can declare one, for
+    /// example for another CLI that speaks ACP. Declare it only if the launch speaks that
+    /// protocol on stdio as soon as it starts. For the built-in `claude` and `pi` IDs, the
+    /// facade uses the adapter's own launch (`claude::launch_with_options`,
+    /// `pi::launch_with_options`) instead of this profile's.
     fn rpc_protocol(&self) -> Option<RpcProtocol> {
         None
     }

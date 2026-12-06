@@ -2,6 +2,7 @@
 use crate::acp::{self, AcpError};
 use crate::claude;
 use crate::codex::{self, CodexError};
+use crate::pi::{self, PiError};
 use crate::rpc::RpcTransportError;
 
 /// Why a session ended. Sticky: [`Session::failure`](super::Session::failure) keeps
@@ -28,22 +29,27 @@ pub enum SessionFailure {
     #[error("agent write failed")]
     WriteFailed,
     /// A request's absolute deadline passed: an acknowledgement after `send`'s or
-    /// `interrupt`'s deadline, an ACP turn after the turn timeout, or a handshake after the
-    /// startup timeout. Whether the agent acted on the request is unknown. Claude's
-    /// expired approvals end with this too: its adapter doesn't tell them apart.
+    /// `interrupt`'s deadline, an ACP turn or a Pi abort after the turn timeout, or a
+    /// handshake after the startup timeout. Whether the agent acted on the request is
+    /// unknown. Claude's expired approvals end with this too: its adapter doesn't tell them
+    /// apart.
     #[error("session deadline exceeded")]
     DeadlineExceeded,
     /// An approval request wasn't answered in time (Codex and ACP). Nothing was granted.
+    /// Pi's dialogs never end the session this way: the adapter cancels them instead.
     #[error("approval deadline exceeded")]
     ApprovalExpired,
-    /// Events weren't read in time, or their receiver was dropped (Codex and ACP).
+    /// Events weren't read in time, or their receiver was dropped (Codex, ACP and Pi).
     #[error("session events were not read in time")]
     ConsumerLagged,
     /// A finite queue or registry filled. For Claude this also means unread events,
-    /// which its adapter doesn't tell apart.
+    /// which its adapter doesn't tell apart. For Pi, too many unanswered dialogs, or a
+    /// cancellation at a dialog's deadline that the adapter couldn't queue.
     #[error("session capacity exhausted")]
     Overloaded,
-    /// The agent sent an invalid message or a conflicting identity.
+    /// The agent sent an invalid message or a conflicting identity, such as another
+    /// session's ID. Pi's `get_state` reporting another session than the one resumed or
+    /// first reported ([`pi::Failure::SessionMismatch`]) ends with this.
     #[error("invalid native protocol message")]
     Protocol,
     /// The agent answered a handshake request with an error: it refused to start or
@@ -88,6 +94,23 @@ impl From<acp::Failure> for SessionFailure {
     }
 }
 
+/// Pi's [`SessionMismatch`](pi::Failure::SessionMismatch) is a conflicting identity:
+/// [`Protocol`](SessionFailure::Protocol).
+impl From<pi::Failure> for SessionFailure {
+    fn from(failure: pi::Failure) -> Self {
+        match failure {
+            pi::Failure::Closed => Self::Closed,
+            pi::Failure::Eof => Self::Eof,
+            pi::Failure::Transport(error) => Self::Transport(Some(error)),
+            pi::Failure::WriteFailed => Self::WriteFailed,
+            pi::Failure::DeadlineExceeded => Self::DeadlineExceeded,
+            pi::Failure::ConsumerLagged => Self::ConsumerLagged,
+            pi::Failure::Overloaded => Self::Overloaded,
+            pi::Failure::Protocol | pi::Failure::SessionMismatch => Self::Protocol,
+        }
+    }
+}
+
 /// Without the transport detail; [`Session::failure`](super::Session::failure) adds it
 /// when Claude's adapter kept it.
 impl From<claude::Failure> for SessionFailure {
@@ -117,13 +140,13 @@ pub enum SessionError {
     #[error("a turn is already active")]
     Busy,
     /// There's no turn to interrupt, or not yet: a Codex turn is interruptible once its
-    /// ID has been observed, and a resumed Claude session once Claude has reported the
-    /// expected session ID.
+    /// ID has been observed, a resumed Claude session once Claude has reported the
+    /// expected session ID, and a Pi turn once its run has started (`agent_start`).
     #[error("no interruptible turn")]
     NoActiveTurn,
     /// The profile declares no native protocol
-    /// ([`AgentProfile::rpc_protocol`](crate::agent::AgentProfile::rpc_protocol)), or the
-    /// session can't do this.
+    /// ([`AgentProfile::rpc_protocol`](crate::agent::AgentProfile::rpc_protocol)), such as
+    /// `cursor`, or the session can't do this.
     #[error("not supported by this profile or session")]
     Unsupported,
     /// The session has ended, for this reason.
@@ -134,10 +157,13 @@ pub enum SessionError {
     /// being read; the session fails soon after.
     #[error(transparent)]
     Transport(#[from] crate::Error),
-    /// The approval was answered, cancelled, expired or belongs to an ended session.
+    /// The approval or dialog was answered, cancelled, expired or belongs to an ended
+    /// session.
     #[error("approval is no longer pending")]
     StaleApproval,
-    /// The request doesn't offer that decision. The token wasn't used and stays valid.
+    /// The request doesn't offer that decision, or the dialog doesn't take that answer:
+    /// another kind of dialog, or an option that it doesn't offer. The token wasn't used
+    /// and stays valid.
     #[error("approval decision was not offered")]
     DecisionNotOffered,
 }
@@ -166,6 +192,19 @@ impl From<AcpError> for SessionError {
             AcpError::StaleApproval => Self::StaleApproval,
             AcpError::InvalidDecision => Self::DecisionNotOffered,
             AcpError::NotOffered => Self::Unsupported,
+        }
+    }
+}
+
+impl From<PiError> for SessionError {
+    fn from(error: PiError) -> Self {
+        match error {
+            PiError::Transport(error) => Self::Transport(error),
+            PiError::Closed(failure) => Self::Closed(failure.into()),
+            // A resumed session whose identity `get_state` hasn't confirmed yet.
+            PiError::InvalidState => Self::NotReady,
+            PiError::StaleDialog => Self::StaleApproval,
+            PiError::InvalidAnswer => Self::DecisionNotOffered,
         }
     }
 }

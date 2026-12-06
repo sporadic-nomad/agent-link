@@ -1,7 +1,9 @@
 //! The session facade over owned stdio, against the fake agent's session peer
 //! (`tests/support/fake_agent/session_peer.rs`) in isolated homes. Each generic test runs
-//! one body against all three protocols, through the built-in profiles' own launches;
-//! the reply text tests also run Claude with partial messages.
+//! one body against all four protocols, through the built-in profiles' own launches;
+//! the reply text tests also run Claude with partial messages. Approvals run against the
+//! three protocols that have them; Pi's dialogs, which are never approvals, have tests of
+//! their own.
 mod common;
 
 use std::path::{Path, PathBuf};
@@ -13,12 +15,20 @@ use agent_link::codex::CodexLimits;
 use agent_link::portable::{CompletionStatus, EventKind, TextUpdate};
 use agent_link::rpc::RpcSpawnSpec;
 use agent_link::session::{
-    ApprovalPolicy, Decision, NativeSession, REPLY_ITEMS, ReplyItem, ReplyOutcome, Scope, Session,
-    SessionError, SessionEvent, SessionEvents, SessionFailure, SessionInfo, SessionSpec, TurnEnd,
-    profile_launch,
+    ApprovalPolicy, Decision, DialogKind, NativeDialog, NativeSession, REPLY_ITEMS, ReplyItem,
+    ReplyOutcome, Scope, Session, SessionError, SessionEvent, SessionEvents, SessionFailure,
+    SessionInfo, SessionSpec, TurnEnd, profile_launch,
 };
 
-const PROTOCOLS: [RpcProtocol; 3] = [
+const PROTOCOLS: [RpcProtocol; 4] = [
+    RpcProtocol::CodexAppServer,
+    RpcProtocol::Acp,
+    RpcProtocol::ClaudeStreamJson,
+    RpcProtocol::PiRpc,
+];
+
+/// The protocols with approvals: Pi has none.
+const APPROVING: [RpcProtocol; 3] = [
     RpcProtocol::CodexAppServer,
     RpcProtocol::Acp,
     RpcProtocol::ClaudeStreamJson,
@@ -35,13 +45,16 @@ enum Shape {
     Claude,
     /// Each content block's deltas, then the block whole.
     ClaudePartial,
+    /// Each text block's deltas, then its whole text, with the adapter's item IDs.
+    Pi,
 }
 
-const SHAPES: [Shape; 4] = [
+const SHAPES: [Shape; 5] = [
     Shape::Codex,
     Shape::Acp,
     Shape::Claude,
     Shape::ClaudePartial,
+    Shape::Pi,
 ];
 
 impl Shape {
@@ -50,13 +63,16 @@ impl Shape {
             Self::Codex => RpcProtocol::CodexAppServer,
             Self::Acp => RpcProtocol::Acp,
             Self::Claude | Self::ClaudePartial => RpcProtocol::ClaudeStreamJson,
+            Self::Pi => RpcProtocol::PiRpc,
         }
     }
 
     /// The text updates that the peer sends for this shape.
     fn updates(self) -> Vec<TextUpdate> {
         match self {
-            Self::Codex | Self::ClaudePartial => vec![TextUpdate::Delta, TextUpdate::Replace],
+            Self::Codex | Self::ClaudePartial | Self::Pi => {
+                vec![TextUpdate::Delta, TextUpdate::Replace]
+            }
             Self::Acp => vec![TextUpdate::Delta],
             Self::Claude => vec![TextUpdate::Replace],
         }
@@ -64,7 +80,7 @@ impl Shape {
 
     /// Whether this shape can send a snapshot that its deltas didn't lead up to.
     fn rewrites(self) -> bool {
-        matches!(self, Self::Codex | Self::ClaudePartial)
+        matches!(self, Self::Codex | Self::ClaudePartial | Self::Pi)
     }
 }
 
@@ -78,6 +94,7 @@ fn profile_id(protocol: RpcProtocol) -> (&'static str, &'static str) {
         RpcProtocol::CodexAppServer => ("codex", "t"),
         RpcProtocol::Acp => ("opencode", "s"),
         RpcProtocol::ClaudeStreamJson => ("claude", "provider-session"),
+        RpcProtocol::PiRpc => ("pi", "pi-session"),
         _ => unreachable!(),
     }
 }
@@ -317,6 +334,7 @@ fn every_protocol_streams_text_and_ends_each_turn_exactly_once() {
             (RpcProtocol::CodexAppServer, NativeSession::Codex(_))
                 | (RpcProtocol::Acp, NativeSession::Acp(_))
                 | (RpcProtocol::ClaudeStreamJson, NativeSession::Claude(_))
+                | (RpcProtocol::PiRpc, NativeSession::Pi(_))
         ));
 
         // An expired deadline is refused, unsent, on every protocol.
@@ -342,7 +360,9 @@ fn every_protocol_streams_text_and_ends_each_turn_exactly_once() {
         assert_eq!(
             peer.inputs()
                 .iter()
-                .filter(|name| ["turn/start", "session/prompt", "user"].contains(&name.as_str()))
+                .filter(|name| {
+                    ["turn/start", "session/prompt", "user", "prompt"].contains(&name.as_str())
+                })
                 .count(),
             2,
             "{protocol:?}: exactly the two sends"
@@ -437,9 +457,16 @@ fn resume_restores_exactly_the_given_session_and_never_starts_another() {
                         .any(|i| i == "session/new" || i == "session/load")
                 );
             }
-            _ => {
+            RpcProtocol::ClaudeStreamJson => {
                 let args = std::fs::read_to_string(peer.path("peer-args")).unwrap();
                 assert!(args.lines().any(|arg| arg == "--resume=provider-session"));
+            }
+            _ => {
+                // The exact ID, last, and `get_state` confirmed it.
+                let args = std::fs::read_to_string(peer.path("peer-args")).unwrap();
+                assert!(args.ends_with("\n--session\npi-session"), "{args}");
+                assert!(!args.lines().any(|arg| arg == "--continue"));
+                assert_eq!(peer.inputs()[..2], ["get_state", "prompt"]);
             }
         }
         assert_eq!(peer.session.session_id().as_deref(), Some(known));
@@ -451,7 +478,8 @@ fn resume_restores_exactly_the_given_session_and_never_starts_another() {
         let peer = start_with(protocol, "session", |spec| spec.with_resume("missing"));
         let outcome = peer.session.ready().wait_until(deadline()).unwrap();
         match protocol {
-            RpcProtocol::ClaudeStreamJson => assert!(outcome.is_err()),
+            // Both exit for a session that they don't have.
+            RpcProtocol::ClaudeStreamJson | RpcProtocol::PiRpc => assert!(outcome.is_err()),
             _ => assert_eq!(outcome, Err(SessionFailure::Rejected), "{protocol:?}"),
         }
         assert!(matches!(
@@ -460,10 +488,14 @@ fn resume_restores_exactly_the_given_session_and_never_starts_another() {
         ));
         let inputs = peer.inputs();
         assert!(
-            !inputs
-                .iter()
-                .any(|i| ["thread/start", "session/new", "session/load", "user"]
-                    .contains(&i.as_str())),
+            !inputs.iter().any(|i| [
+                "thread/start",
+                "session/new",
+                "session/load",
+                "user",
+                "prompt"
+            ]
+            .contains(&i.as_str())),
             "{protocol:?}: {inputs:?}"
         );
         peer.torn_down();
@@ -510,7 +542,7 @@ fn interrupt_ends_only_an_active_turn() {
 
 #[test]
 fn approvals_allow_and_deny_one_request_without_widening() {
-    for protocol in PROTOCOLS {
+    for protocol in APPROVING {
         let peer = start(protocol, "session");
         ready(&peer);
         for (decision, word) in [(Decision::Allow, "allowed"), (Decision::Deny, "denied")] {
@@ -556,7 +588,7 @@ fn approvals_allow_and_deny_one_request_without_widening() {
 
 #[test]
 fn an_unoffered_decision_is_refused_without_using_the_token() {
-    for protocol in PROTOCOLS {
+    for protocol in APPROVING {
         let peer = start(protocol, "session");
         ready(&peer);
         peer.session.send("narrow", deadline()).unwrap();
@@ -598,7 +630,7 @@ fn an_unoffered_decision_is_refused_without_using_the_token() {
 
 #[test]
 fn automatic_policies_answer_once_and_still_deliver_the_request() {
-    for protocol in PROTOCOLS {
+    for protocol in APPROVING {
         for (policy, decision, word) in [
             (ApprovalPolicy::AutoDeny, Decision::Deny, "denied"),
             (ApprovalPolicy::AutoAllow, Decision::Allow, "allowed"),
@@ -794,15 +826,13 @@ fn acp_resume_is_preferred_then_load_replays_history_and_neither_falls_back() {
 #[test]
 fn profiles_without_a_protocol_are_refused_before_anything_starts() {
     let dir = tempfile::tempdir().unwrap();
-    for id in ["pi", "cursor"] {
-        let profile = ProfileRegistry::builtin().get(id).unwrap();
-        let spec = SessionSpec::from_profile(profile, dir.path());
-        assert_eq!(spec.protocol(), None);
-        assert!(matches!(
-            Session::spawn(spec),
-            Err(SessionError::Unsupported)
-        ));
-    }
+    let profile = ProfileRegistry::builtin().get("cursor").unwrap();
+    let spec = SessionSpec::from_profile(profile, dir.path());
+    assert_eq!(spec.protocol(), None);
+    assert!(matches!(
+        Session::spawn(spec),
+        Err(SessionError::Unsupported)
+    ));
     assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
 }
 
@@ -890,9 +920,12 @@ fn past_the_item_cap_only_a_dropped_items_later_snapshot_repeats() {
                 events: 1024,
                 ..Default::default()
             };
+            let mut pi = agent_link::pi::Limits::default();
+            pi.events = 1024;
             spec.with_codex_limits(codex)
                 .with_acp_limits(acp)
                 .with_claude_limits(claude)
+                .with_pi_limits(pi)
         });
         peer.session.send("many", deadline()).unwrap();
         let (rendered, end) = peer.turn_end(|_| {});
@@ -907,8 +940,8 @@ fn past_the_item_cap_only_a_dropped_items_later_snapshot_repeats() {
 }
 
 /// `send`'s deadline bounds only the acknowledgement, the same on every protocol: a turn
-/// that outlives it, here waiting on an approval, still ends normally. ACP's whole turn
-/// had to fit in it before.
+/// that outlives it, here waiting on an approval (Pi's dialog), still ends normally. ACP's
+/// whole turn had to fit in it before.
 #[test]
 fn a_turn_outlives_the_send_deadline_on_every_protocol() {
     for protocol in PROTOCOLS {
@@ -918,12 +951,17 @@ fn a_turn_outlives_the_send_deadline_on_every_protocol() {
         let acknowledged = Instant::now() + Duration::from_secs(1);
         peer.session.send("approve", acknowledged).unwrap();
         let (text, end) = peer.turn(|event| {
-            if let Some(approval) = &event.approval {
-                // Answer only once the deadline has passed.
-                while let Some(left) = acknowledged.checked_duration_since(Instant::now()) {
-                    std::thread::sleep(left + Duration::from_millis(50));
-                }
-                approval.allow().unwrap();
+            if event.approval.is_none() && event.dialog.is_none() {
+                return;
+            }
+            // Answer only once the deadline has passed.
+            while let Some(left) = acknowledged.checked_duration_since(Instant::now()) {
+                std::thread::sleep(left + Duration::from_millis(50));
+            }
+            match (&event.approval, &event.dialog) {
+                (Some(approval), _) => drop(approval.allow().unwrap()),
+                (_, Some(dialog)) => drop(dialog.confirm(true).unwrap()),
+                _ => unreachable!(),
             }
         });
         assert_eq!(
@@ -936,8 +974,8 @@ fn a_turn_outlives_the_send_deadline_on_every_protocol() {
 }
 
 /// The turn timeout ends an ACP turn whose `session/prompt` response never comes, and
-/// bounds no Codex or Claude turn. All three turns start before ACP's ends, so the others'
-/// timeouts have passed by then too.
+/// bounds no Codex, Claude or Pi turn. All four turns start before ACP's ends, so the
+/// others' timeouts have passed by then too.
 #[test]
 fn the_turn_timeout_bounds_an_acp_turn_only() {
     let timeout = Duration::from_millis(500);
@@ -945,10 +983,10 @@ fn the_turn_timeout_bounds_an_acp_turn_only() {
         .into_iter()
         .map(|protocol| start_with(protocol, "session", |spec| spec.with_turn_timeout(timeout)))
         .collect();
-    let [codex, acp, claude] = &peers[..] else {
+    let [codex, acp, claude, pi] = &peers[..] else {
         unreachable!()
     };
-    for peer in [codex, claude, acp] {
+    for peer in [codex, claude, pi, acp] {
         ready(peer);
         peer.session.send("hang", deadline()).unwrap();
     }
@@ -959,12 +997,296 @@ fn the_turn_timeout_bounds_an_acp_turn_only() {
         Some(SessionFailure::DeadlineExceeded)
     );
     assert!(!acp.drain(), "a timed-out turn never ends");
-    for peer in [codex, claude] {
+    for peer in [codex, claude, pi] {
         let protocol = peer.session.protocol();
         assert_eq!(peer.session.failure(), None, "{protocol:?}");
         assert!(matches!(
             peer.session.send("hello", deadline()),
             Err(SessionError::Busy)
         ));
+    }
+}
+
+/// Pi's extension dialogs arrive as dialogs, never as approvals, and take only their own
+/// kind's answer. A wrong answer keeps the token; an admitted one uses up every clone.
+#[test]
+fn pi_dialogs_take_typed_answers_and_are_never_approvals() {
+    let peer = start(RpcProtocol::PiRpc, "session");
+    ready(&peer);
+    peer.session.send("dialog", deadline()).unwrap();
+    let mut kinds = Vec::new();
+    let mut used = Vec::new();
+    let (text, end) = peer.turn(|event| {
+        let Some(dialog) = &event.dialog else {
+            return;
+        };
+        assert!(event.approval.is_none() && event.auto_answer.is_none());
+        assert!(event.auto_cancel.is_none(), "Surface leaves it to the host");
+        assert!(matches!(dialog.native(), NativeDialog::Pi(_)));
+        assert_eq!(dialog.request()["type"], "extension_ui_request");
+        kinds.push(dialog.kind());
+        let reply = match dialog.kind() {
+            DialogKind::Select => {
+                assert_eq!(dialog.title(), Some("Pick one"));
+                assert_eq!(dialog.options(), ["First", "Second"]);
+                // Pi's own 60 s timeout is shorter than the adapter's 5 minutes.
+                let left = dialog.deadline().saturating_duration_since(Instant::now());
+                assert!(left <= Duration::from_secs(60), "{left:?}");
+                assert!(matches!(
+                    dialog.select("Third"),
+                    Err(SessionError::DecisionNotOffered)
+                ));
+                assert!(matches!(
+                    dialog.confirm(true),
+                    Err(SessionError::DecisionNotOffered)
+                ));
+                dialog.select("Second")
+            }
+            DialogKind::Confirm => {
+                assert!(dialog.options().is_empty());
+                let left = dialog.deadline().saturating_duration_since(Instant::now());
+                assert!(left > Duration::from_secs(240), "{left:?}");
+                assert!(matches!(
+                    dialog.answer("yes"),
+                    Err(SessionError::DecisionNotOffered)
+                ));
+                dialog.confirm(false)
+            }
+            DialogKind::Input => dialog.answer("Ada"),
+            DialogKind::Editor => dialog.cancel(),
+            kind => panic!("unexpected dialog kind {kind:?}"),
+        };
+        let reply = reply.unwrap();
+        assert_eq!(reply.wait_until(deadline()), Some(ReplyOutcome::Written));
+        used.push(dialog.clone());
+    });
+    assert_eq!(
+        kinds,
+        [
+            DialogKind::Select,
+            DialogKind::Confirm,
+            DialogKind::Input,
+            DialogKind::Editor
+        ]
+    );
+    assert_eq!(
+        (text.as_str(), end),
+        ("Second false Ada cancelled", completed())
+    );
+    // Single use: every clone is stale once an answer was admitted.
+    for dialog in used {
+        assert!(matches!(dialog.cancel(), Err(SessionError::StaleApproval)));
+    }
+    assert_eq!(peer.session.failure(), None);
+    assert_eq!(peer.send_turn("hello"), ("hi".into(), completed()));
+}
+
+/// Unlike an approval, an unanswered dialog doesn't end the session: the adapter cancels
+/// it at its deadline, the run goes on, and the token is stale.
+#[test]
+fn an_unanswered_pi_dialog_is_cancelled_at_its_deadline_and_the_session_goes_on() {
+    let peer = start_with(RpcProtocol::PiRpc, "session", |spec| {
+        let mut limits = agent_link::pi::Limits::default();
+        limits.dialog_timeout = Duration::from_millis(300);
+        spec.with_pi_limits(limits)
+    });
+    ready(&peer);
+    peer.session.send("approve", deadline()).unwrap();
+    let mut token = None;
+    let (text, end) = peer.turn(|event| {
+        if let Some(dialog) = &event.dialog {
+            token = Some(dialog.clone());
+        }
+    });
+    assert_eq!((text.as_str(), end), ("cancelled", completed()));
+    assert_eq!(peer.session.failure(), None);
+    assert!(matches!(
+        token.expect("a dialog").confirm(true),
+        Err(SessionError::StaleApproval)
+    ));
+    assert_eq!(peer.send_turn("hello"), ("hi".into(), completed()));
+}
+
+/// No policy ever confirms, selects or types in a dialog: both automatic policies cancel
+/// each one as it's received, and report the cancellation in `auto_cancel`.
+#[test]
+fn automatic_policies_cancel_pi_dialogs_and_never_answer_them() {
+    for policy in [ApprovalPolicy::AutoDeny, ApprovalPolicy::AutoAllow] {
+        let peer = start_with(RpcProtocol::PiRpc, "session", |spec| {
+            spec.with_approvals(policy)
+        });
+        ready(&peer);
+        for (prompt, expected) in [
+            ("approve", "cancelled"),
+            ("dialog", "cancelled cancelled cancelled cancelled"),
+        ] {
+            peer.session.send(prompt, deadline()).unwrap();
+            let mut cancelled = 0;
+            let (text, end) = peer.turn(|event| {
+                assert!(event.auto_answer.is_none() && event.approval.is_none());
+                let Some(dialog) = &event.dialog else {
+                    assert!(event.auto_cancel.is_none());
+                    return;
+                };
+                let reply = event.auto_cancel.as_ref().expect("cancelled at once");
+                let reply = reply.as_ref().expect("the cancellation was admitted");
+                assert_eq!(reply.wait_until(deadline()), Some(ReplyOutcome::Written));
+                // Already used: the host can't answer it any more.
+                assert!(matches!(dialog.cancel(), Err(SessionError::StaleApproval)));
+                cancelled += 1;
+            });
+            assert_eq!(
+                (text.as_str(), end),
+                (expected, completed()),
+                "{policy:?}: {prompt}"
+            );
+            assert_eq!(cancelled, expected.split(' ').count(), "{policy:?}");
+        }
+    }
+}
+
+/// A Pi run ends at `agent_settled`, not at an `agent_end` that Pi follows with a retry in
+/// the same run.
+#[test]
+fn a_pi_run_ends_only_at_agent_settled() {
+    let peer = start(RpcProtocol::PiRpc, "session");
+    ready(&peer);
+    peer.session.send("retry", deadline()).unwrap();
+    let mut methods = Vec::new();
+    let (rendered, end) = peer.turn_end(|event| {
+        methods.push(event.portable.native_method.clone());
+    });
+    assert_eq!(rendered.texts(), ["Recovered."]);
+    assert_eq!((end.status, end.rejected), completed());
+    assert_eq!(methods.last().map(String::as_str), Some("agent_settled"));
+    let first_end = methods.iter().position(|m| m == "agent_end").unwrap();
+    assert!(
+        methods[first_end..]
+            .iter()
+            .filter(|m| *m == "agent_start")
+            .count()
+            == 1,
+        "the retry started after the first `agent_end`: {methods:?}"
+    );
+    assert_eq!(peer.send_turn("hello"), ("hi".into(), completed()));
+}
+
+/// A prompt that starts no run ends its turn at its response: `Completed` when an extension
+/// handled it, `Unknown` when Pi queued it or gave no disposition. There's nothing to
+/// interrupt then.
+#[test]
+fn a_pi_prompt_without_a_run_ends_at_its_response() {
+    let peer = start(RpcProtocol::PiRpc, "session");
+    ready(&peer);
+    for (prompt, status) in [
+        ("handled", CompletionStatus::Completed),
+        ("queued", CompletionStatus::Unknown),
+        ("unknown", CompletionStatus::Unknown),
+    ] {
+        peer.session.send(prompt, deadline()).unwrap();
+        // No run has started, so no abort is sent.
+        assert!(matches!(
+            peer.session.interrupt(deadline()),
+            Err(SessionError::NoActiveTurn)
+        ));
+        let event = loop {
+            let event = peer.next();
+            if event.turn_end.is_some() {
+                break event;
+            }
+        };
+        assert_eq!(event.portable.native_method, "response", "{prompt}");
+        let end = event.turn_end.unwrap();
+        assert_eq!(
+            (end.status, end.rejected, end.interrupt_requested),
+            (status, false, false),
+            "{prompt}"
+        );
+    }
+    assert!(!peer.inputs().contains(&"abort".into()));
+    assert_eq!(peer.send_turn("hello"), ("hi".into(), completed()));
+}
+
+/// Pi answers an abort only once its run has settled. A short `interrupt` deadline is only
+/// checked: the run that takes longer to stop still ends normally, with the session alive.
+#[test]
+fn a_pi_abort_outlives_a_short_interrupt_deadline() {
+    let peer = start(RpcProtocol::PiRpc, "session");
+    ready(&peer);
+    assert!(matches!(
+        peer.session.interrupt(deadline()),
+        Err(SessionError::NoActiveTurn)
+    ));
+    peer.session.send("slowstop", deadline()).unwrap();
+    let short = Instant::now() + Duration::from_millis(300);
+    let mut stopping = false;
+    let mut events = Vec::new();
+    while !stopping {
+        let event = peer.next();
+        if matches!(&event.portable.kind, EventKind::Text { text, .. } if text == "working") {
+            // An expired deadline is still refused.
+            assert!(matches!(
+                peer.session.interrupt(Instant::now()),
+                Err(SessionError::Transport(agent_link::Error::InvalidInput(_)))
+            ));
+            peer.session.interrupt(short).unwrap();
+        }
+        stopping = matches!(
+            &event.portable.kind,
+            EventKind::Text { text, .. } if text == " stopping"
+        );
+        assert!(event.turn_end.is_none());
+        events.push(event);
+    }
+    // Past the short deadline, nothing has ended.
+    assert!(
+        peer.events
+            .recv_until(short + Duration::from_millis(300))
+            .is_none()
+    );
+    assert!(Instant::now() > short);
+    assert_eq!(peer.session.failure(), None);
+    // The run settles after another abort.
+    peer.session.interrupt(deadline()).unwrap();
+    let (rendered, end) = peer.turn_end(|_| {});
+    assert_eq!(rendered.appended, "");
+    assert_eq!(
+        (end.status, end.rejected, end.interrupt_requested),
+        (CompletionStatus::Interrupted, false, true)
+    );
+    assert_eq!(peer.session.failure(), None);
+    assert_eq!(peer.send_turn("hello"), ("hi".into(), completed()));
+    let aborts = peer.inputs().iter().filter(|i| *i == "abort").count();
+    assert_eq!(aborts, 2);
+}
+
+/// A Pi resume needs Pi to report exactly the given ID: Pi opens a session whose ID only
+/// starts with it, which ends the session. An ID that Pi wouldn't read as one is refused
+/// before anything starts.
+#[test]
+fn a_pi_resume_accepts_only_the_exact_id() {
+    let peer = start_with(RpcProtocol::PiRpc, "session", |spec| {
+        spec.with_resume("pi-sess")
+    });
+    assert_eq!(
+        peer.session.ready().wait_until(deadline()),
+        Some(Err(SessionFailure::Protocol))
+    );
+    assert_eq!(peer.session.failure(), Some(SessionFailure::Protocol));
+    assert_eq!(peer.session.session_id(), None);
+    peer.torn_down();
+    assert_eq!(peer.inputs(), ["get_state"]);
+
+    for id in ["../pi-session", "pi-session.jsonl", "-pi"] {
+        let dir = tempfile::tempdir().unwrap();
+        let spec = spec(RpcProtocol::PiRpc, "session", dir.path()).with_resume(id);
+        assert!(
+            matches!(
+                Session::spawn(spec),
+                Err(SessionError::Transport(agent_link::Error::InvalidInput(_)))
+            ),
+            "{id}"
+        );
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0, "{id}");
     }
 }

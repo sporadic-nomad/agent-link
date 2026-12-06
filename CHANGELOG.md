@@ -46,8 +46,8 @@ format. Versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   protocol's turn end, reply text, approval decisions, resume, async use and limits. The
   facade has been tested only against an offline fake agent on macOS.
 - `agent::RpcProtocol` and `AgentProfile::rpc_protocol` (default `None`) declare which
-  native protocol a profile's stdio launch speaks: `codex`, `opencode`, `antigravity` and
-  `claude` do; `pi` and `cursor` don't. Host profiles can declare one too.
+  native protocol a profile's stdio launch speaks: `codex`, `opencode`, `antigravity`,
+  `claude` and `pi` do; `cursor` doesn't. Host profiles can declare one too.
 - `pi` feature: `pi::PiSession` drives Pi's RPC mode (`pi --mode rpc`) over owned stdio,
   with one dispatcher thread and the same bounded frames, budgets and sticky failure as
   the other adapters. `get_state`, text `prompt` and `abort` return tickets that Pi's
@@ -64,9 +64,31 @@ format. Versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   (`select`, `confirm`, `input`, `editor`) carry single-use answers that expire after Pi's
   own timeout or 5 minutes; the adapter then cancels the ones that Pi still waits for.
   With `tools`, a launch whose MCP connections were prepared for another backend than
-  `McpBackend::Pi` is refused before spawning. The session facade doesn't drive Pi yet. The
-  records are made up after Pi 1.8.0's documents and type definitions
-  (`pi::PROTOCOL_REVISION`) and tested against a fake peer; no Pi process was run.
+  `McpBackend::Pi` is refused before spawning. The records are made up after Pi 1.8.0's
+  documents and type definitions (`pi::PROTOCOL_REVISION`) and tested against a fake
+  peer; no Pi process was run.
+- `session` now drives Pi too, and implies `pi`. The built-in `pi` profile declares the new
+  `RpcProtocol::PiRpc`, and `session::profile_launch` starts `pi::launch_with_options` for
+  a profile with the ID `pi`. The handshake is `get_state`; `with_resume` adds
+  `--session <id>` and needs `get_state` to report exactly that ID (an ID that Pi wouldn't
+  read as one is refused at spawn). A turn ends at the `agent_settled` of the run that its
+  prompt started (`Interrupted` when `aborted`, else Pi's own stop-reason rule), never at
+  an `agent_end` that Pi follows with a retry; a prompt that starts no run ends at its
+  response, `Completed` for `handled` and `Unknown` for `queued` or an unknown
+  disposition, and a `success: false` response is `rejected`. `interrupt` sends `abort`
+  only once the run has started (`NoActiveTurn` before); because Pi answers an abort only
+  after the run settles, `interrupt`'s deadline is only checked there, and the turn
+  timeout bounds the abort instead. Pi's extension dialogs arrive in the new
+  `SessionEvent::dialog` as a `session::SessionDialog` (`DialogKind`, `NativeDialog`):
+  typed `select`, `confirm`, `answer` and `cancel`, never an approval. No policy confirms,
+  selects or types: `AutoDeny` and `AutoAllow` cancel each dialog at once and record it in
+  the new `SessionEvent::auto_cancel`, and an unanswered dialog is cancelled at its
+  deadline while the session goes on. `SessionSpec::with_pi_limits` sets the adapter's
+  budgets, and `NativeSession::Pi` reaches it. **Migration:** `Session::spawn` and
+  `profile_launch` no longer refuse `pi` with `Unsupported`; only `cursor` declares no
+  protocol. The facade's Pi records follow the adapter's fixtures; it has been tested only
+  against an offline fake agent on macOS, and no live Pi interoperability has been
+  checked.
 
 ## [0.4.1] — 2026-12-05
 

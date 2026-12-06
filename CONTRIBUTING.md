@@ -188,7 +188,7 @@ The shared static gate checks `approvals` alone and with each native adapter wit
 default features; the all-features MSRV gate includes approval callbacks. Callback
 regressions use synthetic state and offline pipes; they do not establish live CLI support.
 
-The `session` facade runs one test body per scenario against all three native protocols,
+The `session` facade runs one test body per scenario against all four native protocols,
 through the built-in profiles' own launches and the fake agent's session peer. Run it,
 its unit tests and the adapter targets that a facade change touches:
 

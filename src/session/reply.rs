@@ -1,8 +1,8 @@
-//! One kind of reply text over the three protocols' text updates.
+//! One kind of reply text over the four protocols' text updates.
 //!
-//! Codex streams deltas and then snapshots of the same item, ACP streams deltas only, and
+//! Codex streams deltas and then snapshots of the same item, ACP streams deltas only,
 //! Claude sends each content block whole, after its partial deltas when the launch asks
-//! for them. [`Replies`] turns each of them into the text that the item hasn't shown yet,
+//! for them, and Pi streams each text block's deltas and then the block whole. [`Replies`] turns each of them into the text that the item hasn't shown yet,
 //! keeping per item only lengths and digests, never text.
 use std::collections::VecDeque;
 use std::fmt;
@@ -44,7 +44,8 @@ pub struct ReplyText<'a> {
     /// The item that the text belongs to. Start a new line or block when it changes.
     pub item: ReplyItem,
     /// The item's native phase: from this event, or from an earlier snapshot of the same
-    /// item (Codex reports it on snapshots, not on deltas). `Unknown` for ACP and Claude.
+    /// item (Codex reports it on snapshots, not on deltas). `Unknown` for ACP, Claude and
+    /// Pi.
     pub phase: TextPhase,
     /// The agent sent a snapshot of the item that doesn't extend the text already
     /// delivered for it. `text` is then the item's whole new text, which replaces what was
@@ -143,7 +144,7 @@ impl Tracked {
 /// How a protocol's snapshots relate to what came before them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Mode {
-    /// Codex and ACP: a snapshot holds its item's whole text, deltas included.
+    /// Codex, ACP and Pi: a snapshot holds its item's whole text, deltas included.
     Items,
     /// Claude: each whole `assistant` text is one content block and its own item. Partial
     /// deltas, which carry no message ID, belong to the next whole text.

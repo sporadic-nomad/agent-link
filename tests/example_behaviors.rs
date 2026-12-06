@@ -277,10 +277,11 @@ fn session_spec(
 
 /// One built-in profile per native protocol, and the session that the peer reports.
 #[cfg(feature = "session")]
-const SESSION_PROFILES: [(&str, &str); 3] = [
+const SESSION_PROFILES: [(&str, &str); 4] = [
     ("codex", "t"),
     ("opencode", "s"),
     ("claude", "provider-session"),
+    ("pi", "pi-session"),
 ];
 
 /// Runs the session example's whole turn against the peer: its output, or its error.
@@ -315,8 +316,8 @@ const PARTIAL: &[&str] = &["--include-partial-messages"];
 fn session_example_prints_each_protocols_reply_through_one_code_path() {
     for (profile, known) in SESSION_PROFILES {
         let (output, id) = session_example(profile, "hello").unwrap();
-        // Codex streams deltas then a snapshot, ACP deltas, Claude each message whole:
-        // each reply's text is printed once.
+        // Codex streams deltas then a snapshot, ACP deltas, Claude each message whole,
+        // Pi each block's deltas then the block whole: each reply's text is printed once.
         let reply = output.split_once('\n').unwrap().1;
         assert_eq!(reply, "hi\nTurn completed\n", "{profile}: {output}");
         // A new Claude session reports its ID with its first turn.
@@ -358,11 +359,13 @@ fn session_example_prints_each_reply_item_once_on_its_own_line() {
 fn session_example_denies_approval_requests_visibly() {
     for (profile, _) in SESSION_PROFILES {
         let (output, _) = session_example(profile, "approve").unwrap();
-        // The peer's text says which one-time decision it received.
-        assert!(
-            output.ends_with("[denied an approval request]\ndenied\nTurn completed\n"),
-            "{profile}: {output}"
-        );
+        // The peer's text says which one-time decision it received. Pi asks with an
+        // extension dialog instead, which the example cancels: never an approval.
+        let expected = match profile {
+            "pi" => "[cancelled an extension dialog]\ncancelled\nTurn completed\n",
+            _ => "[denied an approval request]\ndenied\nTurn completed\n",
+        };
+        assert!(output.ends_with(expected), "{profile}: {output}");
     }
 }
 
@@ -371,7 +374,7 @@ fn session_example_denies_approval_requests_visibly() {
 fn session_example_reports_unsuccessful_and_unfinished_turns() {
     for (profile, _) in SESSION_PROFILES {
         let error = session_example(profile, "reject").unwrap_err();
-        // Codex and ACP refuse the turn; Claude ends it with an error result.
+        // Codex, ACP and Pi refuse the turn; Claude ends it with an error result.
         let expected = match profile {
             "claude" => "status: Failed, rejected: false",
             _ => "status: Failed, rejected: true",
@@ -389,7 +392,7 @@ fn session_example_reports_unsuccessful_and_unfinished_turns() {
     // A profile without a native protocol is refused before anything starts.
     let home = tempfile::tempdir().unwrap();
     let profile = agent_link::agent::ProfileRegistry::builtin()
-        .get("pi")
+        .get("cursor")
         .unwrap();
     let spec = agent_link::session::SessionSpec::from_profile(profile, home.path());
     let mut output = Vec::new();
