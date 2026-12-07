@@ -98,7 +98,7 @@ pub enum NativeApproval {
 /// | Protocol | Allow | Deny |
 /// |---|---|---|
 /// | Codex | `"accept"` | `"decline"`, else `"cancel"` |
-/// | ACP | the option of kind `allow_once` | the option of kind `reject_once`, else the native `cancelled` outcome |
+/// | ACP | the first option of kind `allow_once` whose ID no other option has | the first such option of kind `reject_once`, else the native `cancelled` outcome |
 /// | Claude | allow with the request's own tool input | deny with the adapter's denial message |
 ///
 /// A decision that isn't offered returns [`SessionError::DecisionNotOffered`] without
@@ -308,11 +308,13 @@ pub(super) fn acp_choice(params: &Value, decision: Decision) -> Option<Choice> {
     };
     let options = || params["options"].as_array().into_iter().flatten();
     // The reply carries only the option's ID. An ID that another option shares could
-    // mean that one too, such as a persistent grant, so it's never sent.
+    // mean that one too, such as a persistent grant, so it's never sent: the first
+    // option of the kind whose ID is its own is the choice.
+    let unique = |id: &str| options().filter(|other| other["optionId"] == id).count() == 1;
     let option = options()
-        .find(|option| option["kind"] == kind)
-        .and_then(|option| option["optionId"].as_str())
-        .filter(|id| options().filter(|other| other["optionId"] == *id).count() == 1);
+        .filter(|option| option["kind"] == kind)
+        .filter_map(|option| option["optionId"].as_str())
+        .find(|id| unique(id));
     match (option, decision) {
         (Some(id), _) => Some(Choice::AcpSelect(id.to_owned())),
         (None, Decision::Deny) => Some(Choice::AcpCancel),

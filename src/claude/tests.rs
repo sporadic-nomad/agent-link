@@ -1296,3 +1296,161 @@ fn an_interrupt_for_a_turn_is_refused_once_its_result_is_routed() {
     );
     shared.stop(Failure::Closed);
 }
+
+/// Claude's interrupt names no turn. One that waits behind another control frame must
+/// still reach the transport before a message that the host sends afterwards: written
+/// after that message, it would stop the message's turn. The message waits for it, even
+/// though its own lane is free.
+#[test]
+fn a_later_message_waits_for_an_earlier_interrupt_to_enter_the_transport() {
+    use crate::rpc::QueueForTest;
+
+    let shared = shared(Limits::default(), None);
+    lock(&shared.state).snapshot.initialized = true;
+    message(&shared).unwrap();
+    write_message(&shared);
+    let request = json!({"type":"control_request", "request_id":"r",
+        "request":{"subtype":"can_use_tool","input":{}}});
+    route(&shared, 0, &request.to_string()).unwrap();
+    let event = shared.events.recv_until(deadline()).unwrap();
+    let reply = event.approval.unwrap().respond(None, None).unwrap();
+    interrupt(&shared).unwrap();
+
+    let queue = QueueForTest::new(2);
+    let wire = Mutex::new(Vec::new());
+    let (tx, rx) = crossbeam_channel::bounded(8);
+    let (handed, reply_handed) = crossbeam_channel::bounded(1);
+    std::thread::scope(|scope| {
+        let dispatcher = scope.spawn(|| {
+            run_loop(Arc::clone(&shared), rx, |line, deadline| {
+                let frame: Value = serde_json::from_str(line).unwrap();
+                let kind = frame["type"].as_str().unwrap().to_owned();
+                let receipt = queue.send(line, deadline)?;
+                match kind.as_str() {
+                    // The transport's writer doesn't come to the reply yet: the control
+                    // lane stays busy.
+                    "control_response" => handed.send(()).unwrap(),
+                    "control_request" => assert!(queue.write().is_some()),
+                    _ => {
+                        assert!(queue.write().is_some());
+                        tx.send(RpcEvent::Exit {
+                            id: shared.generation,
+                            stderr_tail: String::new(),
+                        })
+                        .unwrap();
+                    }
+                }
+                lock(&wire).push(kind);
+                Ok(receipt)
+            });
+        });
+        reply_handed
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the reply reached the transport");
+        // The first turn ends and the host sends the next message, whose lane is free.
+        let later = message(&shared).unwrap();
+        // One line at a time, each routed before the next is sent: by the third, the
+        // dispatcher has chosen what to write with the message queued and nothing left
+        // in the receiver for it to wait for.
+        for seq in 1..4 {
+            let line = if seq == 1 {
+                result_line(&shared, seq)
+            } else {
+                let line = json!({"type":"system","subtype":"status"}).to_string();
+                let id = shared.generation;
+                RpcEvent::Line { id, seq, line }
+            };
+            tx.send(line).unwrap();
+            let end = deadline();
+            while lock(&shared.state).lines_routed <= seq {
+                assert!(Instant::now() < end, "line {seq} was never routed");
+                std::thread::yield_now();
+            }
+        }
+        assert_eq!(*lock(&wire), ["control_response"], "the message waits");
+        // The writer comes to the reply: the interrupt follows it, then the message.
+        assert!(queue.write().is_some());
+        dispatcher.join().unwrap();
+        assert!(matches!(later.outcome().as_deref(), Some(Outcome::Written)));
+    });
+    assert_eq!(
+        *lock(&wire),
+        ["control_response", "control_request", "user"]
+    );
+    assert!(matches!(reply.outcome().as_deref(), Some(Outcome::Written)));
+}
+
+/// A second close returns only once every ticket is settled, as the first does: a host's
+/// close can race the dispatcher's own failure, or another close, which is still
+/// settling them.
+#[test]
+fn a_concurrent_close_returns_with_every_ticket_settled() {
+    let shared = shared(Limits::default(), None);
+    lock(&shared.state).snapshot.initialized = true;
+    let first = message(&shared).unwrap();
+    let second = interrupt(&shared).unwrap();
+    let (entered, release) = first.0.pause_next_finish();
+    let worker = {
+        let shared = Arc::clone(&shared);
+        std::thread::spawn(move || shared.stop(Failure::Eof))
+    };
+    entered
+        .recv_timeout(Duration::from_secs(5))
+        .expect("the first close is settling its tickets");
+    shared.stop(Failure::Closed);
+    for ticket in [&first, &second] {
+        let outcome = ticket.outcome().expect("settled when close returns");
+        assert!(matches!(
+            &*outcome,
+            Outcome::Failed {
+                failure: Failure::Eof,
+                may_have_been_written: false
+            }
+        ));
+    }
+    drop(release);
+    worker.join().unwrap();
+    let state = lock(&shared.state);
+    assert_eq!(state.snapshot.failure, Some(Failure::Eof));
+    assert!(state.pending.is_empty());
+}
+
+/// A close settles an unwritten frame as not written before it removes it. A dispatcher
+/// that had already seen the session open must not write that frame afterwards: a host
+/// that sends the message again would have Claude receive it twice. Nor is anything
+/// recorded for it from a line that arrives then.
+#[test]
+fn a_frame_that_close_settled_as_unwritten_is_never_written() {
+    let shared = shared(Limits::default(), None);
+    lock(&shared.state).snapshot.initialized = true;
+    let user = json!({"type":"user"});
+    let (ticket, results) = shared
+        .admit(Action::Write, user, deadline(), false, Bind::Watch("abc"))
+        .unwrap();
+    let (entered, release) = ticket.0.pause_next_finish();
+    let closer = {
+        let shared = Arc::clone(&shared);
+        std::thread::spawn(move || shared.stop(Failure::Closed))
+    };
+    entered
+        .recv_timeout(Duration::from_secs(5))
+        .expect("the close is settling its tickets");
+    // The close has classified the message and released the lock; the message is still
+    // registered. This is the dispatcher's pass after it saw the session open.
+    let (_tx, rx) = crossbeam_channel::bounded(1);
+    run_loop(Arc::clone(&shared), rx, |_, _| {
+        panic!("settled as unwritten")
+    });
+    route(&shared, 0, &result_naming(json!({}))).unwrap();
+    assert_eq!((results.last(), results.answer()), (None, None));
+    assert_eq!(unread(&shared), 0);
+    drop(release);
+    closer.join().unwrap();
+    assert!(matches!(
+        &*ticket.outcome().unwrap(),
+        Outcome::Failed {
+            failure: Failure::Closed,
+            may_have_been_written: false
+        }
+    ));
+}

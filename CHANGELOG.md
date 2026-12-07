@@ -281,6 +281,23 @@ format. Versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 - Pi prompts that exceed the frame budget once wrapped in JSON now consistently return
   `Error::InputTooLarge`.
 - The `session_prompt` example enforces its 120-second deadline even with events queued.
+- **A Claude interrupt that waits behind another control frame can no longer stop the
+  next turn.** A message sent after `ClaudeSession::interrupt` now enters the transport
+  after that interrupt, as an ACP prompt already follows an earlier `session/cancel`. The
+  dispatcher wrote the message first while the control lane was busy, for example with an
+  approval reply, so Claude read the turnless interrupt after the new message.
+- An ACP update that the agent sent while idle no longer makes a later refusal look like
+  a started turn (`TurnEnd::rejected: false`) when the dispatcher routes it only after it
+  has handed the prompt to the writer. A record that the transport had read before its
+  writer took the prompt isn't the prompt's.
+- `AcpClient::close`, `ClaudeSession::close` and `Session::close` on those adapters
+  return with every ticket settled when another close, or the dispatcher's own failure,
+  is still settling them. The second caller returned at once, with tickets still
+  pending. The Codex and Pi adapters already did this.
+- `SessionApproval::allow`, `offers` and `ApprovalPolicy::AutoAllow` choose an ACP
+  `allow_once` option whose ID is its own when an earlier `allow_once` option shares its
+  ID with another option (`deny` likewise for `reject_once`). Only the first option of
+  the kind was considered, so such a request was denied or cancelled.
 
 - **A Codex, ACP or Claude request whose deadline passes just before the transport admits
   its write** now ends the session with the adapter's deadline failure

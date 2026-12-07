@@ -121,7 +121,7 @@ impl RpcWriteReceipt {
     ///
     /// A lower bound only: output that the reader hadn't read yet, such as what the pipe
     /// still held, isn't counted.
-    #[cfg(any(test, feature = "claude"))]
+    #[cfg(any(test, feature = "claude", feature = "acp"))]
     pub(crate) fn lines_read_before_claim(&self) -> Option<u64> {
         self.state.lines_read.get().copied()
     }

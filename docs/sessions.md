@@ -188,7 +188,8 @@ generation, never a native ID.
 `session.close()` settles readiness with `SessionFailure::Closed` if the handshake hasn't
 finished, settles the adapter's tickets and tears the child down asynchronously. The event
 stream closes after its queued events. It's idempotent, and dropping the `Session` does the
-same. **It cancels no remote work explicitly:** call `interrupt` first if the agent should
+same. Every call returns with the adapter's tickets settled, also one that races another
+close or the adapter's own failure. **It cancels no remote work explicitly:** call `interrupt` first if the agent should
 stop a turn. Event receivers never keep the session alive.
 
 ### Threads and locks
@@ -315,7 +316,8 @@ receives that event**, so `send` stays `Busy` until then.
   The ACP adapter records that silence as it reads the agent's records, from the moment it
   hands the prompt to the writer until the response. **It doesn't depend on when you read
   events:** an update that the agent sent while idle is never the next turn's, even if you
-  read it after `send`.
+  read it after `send`, or the adapter itself comes to it only after it has handed over
+  the prompt: the transport had read it before its writer took the prompt.
 
 Codex `turn/start` responses that end nothing are hidden, as the Codex adapter hides every
 response.
@@ -405,7 +407,8 @@ another abort, each answered once the run has settled.
   event that ends it yet: an interrupt then would stop a later turn, such as a background
   task's. The adapter records that result as it reads it, under the lock that admits the
   interrupt. An interrupt admitted before then is written, and Claude stops whichever
-  turn is active when it reads it.
+  turn is active when it reads it. It is written before any message that you send
+  afterwards, so it never stops the next `send`'s turn.
 - `SessionError::Busy` while a Codex interrupt is pending. Otherwise, as for `send`.
 
 ---
@@ -548,7 +551,7 @@ approvals: its extensions' questions are [dialogs](#dialogs-pi).
 | Protocol | `allow()` | `deny()` |
 | --- | --- | --- |
 | Codex | `"accept"` | `"decline"`, else `"cancel"` |
-| ACP | The option of kind `allow_once` | The option of kind `reject_once`, else the native `cancelled` outcome |
+| ACP | The first option of kind `allow_once` whose ID no other option has | The first such option of kind `reject_once`, else the native `cancelled` outcome |
 | Claude | Allow, with the request's own tool input | Deny, with the adapter's denial message |
 
 - **No session-wide or persistent choice is ever made:** never Codex's `acceptForSession`
@@ -557,10 +560,11 @@ approvals: its extensions' questions are [dialogs](#dialogs-pi).
 - **A decision that isn't offered** returns `SessionError::DecisionNotOffered` without
   using the token, which stays valid. That happens for a Codex request without `"accept"`
   (allow) or without both `"decline"` and `"cancel"` (deny), an ACP request without an
-  `allow_once` option (allow), or whose `allow_once` option shares its `optionId` with
-  another option (the reply carries only the ID, so it could mean a persistent grant; a
-  deny whose ID is shared sends the native `cancelled` outcome), and a Claude request
-  without a tool input object (allow).
+  `allow_once` option (allow), or whose every `allow_once` option shares its `optionId`
+  with another option (the reply carries only the ID, so it could mean a persistent
+  grant; the first option of the kind whose ID is its own is chosen, and a deny without
+  one sends the native `cancelled` outcome), and a Claude request without a tool input
+  object (allow).
   `offers(decision)` checks first. It reads only the request, so a stale token can still say
   yes.
 - **Single use:** clones share one native claim, so once a reply is admitted, every clone

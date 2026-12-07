@@ -361,9 +361,12 @@ impl AcpClient {
     }
     /// Whether the agent sent anything of its own (a notification or a request) from the
     /// moment the prompt request `id` was handed to the writer until its response. `true`
-    /// too for a request that isn't the last prompt, about which nothing is known. For the
-    /// session facade, which tells a refused turn from a failed one by it: it depends only
-    /// on the order of the agent's records and that write, never on when events are read.
+    /// too for a request that isn't the last prompt, about which nothing is known. A
+    /// record that the transport had read before its writer took the prompt doesn't
+    /// count, even if it is routed afterwards: the agent sent it before it could read the
+    /// prompt. For the session facade, which tells a refused turn from a failed one by
+    /// it: it depends only on the order of the agent's records and that write, never on
+    /// when events are read.
     #[cfg(feature = "session")]
     pub(crate) fn prompt_was_active(&self, id: &str) -> bool {
         let state = lock(&self.shared.state);
@@ -675,39 +678,45 @@ impl Shared {
         Ok(ticket)
     }
     fn stop(&self, failure: Failure) {
-        let pending = {
+        let settled = {
             let mut state = lock(&self.state);
-            if state.snapshot.failure.is_some() {
-                return;
-            }
-            state.snapshot.failure = Some(failure.clone());
+            let failure = state.snapshot.failure.get_or_insert(failure).clone();
             state.permissions.clear();
-            std::mem::take(&mut state.pending)
-        };
-        for p in pending {
-            let outcome = p.request_outcome.unwrap_or_else(|| {
+            // Every completion stays registered until it is settled below. A second
+            // caller, such as a host's close that races the dispatcher's own failure,
+            // then settles them too, instead of returning before the first has finished.
+            let mut settled = Vec::new();
+            for p in &mut state.pending {
                 let write = p.receipt.as_ref().and_then(|r| match r.status() {
                     RpcWriteStatus::Finished(w) => Some(w),
                     _ => None,
                 });
-                if p.id.is_none() && write == Some(RpcWriteOutcome::Written) {
-                    RequestOutcome::Written
-                } else if !p.dispatched || matches!(write, Some(RpcWriteOutcome::NotWritten(_))) {
-                    RequestOutcome::NotSent(failure.clone())
-                } else {
-                    RequestOutcome::OutcomeUnknown {
-                        failure: failure.clone(),
-                        write,
+                let outcome = p.request_outcome.get_or_insert_with(|| {
+                    if p.id.is_none() && write == Some(RpcWriteOutcome::Written) {
+                        RequestOutcome::Written
+                    } else if !p.dispatched || matches!(write, Some(RpcWriteOutcome::NotWritten(_)))
+                    {
+                        RequestOutcome::NotSent(failure.clone())
+                    } else {
+                        RequestOutcome::OutcomeUnknown {
+                            failure: failure.clone(),
+                            write,
+                        }
                     }
+                });
+                for completion in p.request.iter().chain(&p.reply) {
+                    settled.push((Arc::clone(completion), outcome.clone()));
                 }
-            });
-            if let Some(c) = p.request {
-                c.finish(outcome.clone());
             }
-            if let Some(c) = p.reply {
-                c.finish(outcome);
-            }
+            settled
+        };
+        // Never under the lock: settling a ticket wakes its waiters.
+        for (completion, outcome) in settled {
+            completion.finish(outcome);
         }
+        // The failure refuses every admission, so all that was registered is settled now.
+        let pending = std::mem::take(&mut lock(&self.state).pending);
+        drop(pending);
         self.events.close();
         self.wake();
     }
@@ -846,14 +855,7 @@ fn run_loop(
         }
         if !draining {
             for control in [true, false] {
-                let outgoing = {
-                    let mut state = lock(&shared.state);
-                    next_write(&mut state.pending, control).map(|p| {
-                        p.dispatched = true;
-                        (p.request.clone(), p.line.take().unwrap(), p.deadline)
-                    })
-                };
-                if let Some((completion, line, deadline)) = outgoing {
+                if let Some((completion, line, deadline)) = take_write(&shared, control) {
                     match send(&line, deadline) {
                         Ok(receipt) => {
                             let mut state = lock(&shared.state);
@@ -924,6 +926,21 @@ fn run_loop(
             default(Duration::from_millis(5)) => {}
         }
     }
+}
+/// A frame for the transport: its ticket, its line and its deadline.
+type Outgoing = (Option<Arc<Completion<RequestOutcome>>>, String, Instant);
+/// A lane's next frame for the transport, marked as dispatched.
+fn take_write(shared: &Shared, control: bool) -> Option<Outgoing> {
+    let mut state = lock(&shared.state);
+    // Under the lock that `stop` classifies the requests under: one that it has settled
+    // as never sent must never be written afterwards.
+    if state.snapshot.failure.is_some() {
+        return None;
+    }
+    next_write(&mut state.pending, control).map(|p| {
+        p.dispatched = true;
+        (p.request.clone(), p.line.take().unwrap(), p.deadline)
+    })
 }
 fn next_write(pending: &mut VecDeque<Pending>, control: bool) -> Option<&mut Pending> {
     if pending.iter().any(|p| {
@@ -1032,7 +1049,7 @@ fn ingress(shared: &Arc<Shared>, seq: u64, line: &str) -> Result<(), Failure> {
         {
             return Err(Failure::Protocol);
         }
-        note_prompt_activity(&mut lock(&shared.state));
+        note_prompt_activity(&mut lock(&shared.state), seq);
         let mut permission = None;
         let mut kind = EventKind::Other;
         if let Some(id) = frame.get("id") {
@@ -1133,6 +1150,10 @@ fn ingress(shared: &Arc<Shared>, seq: u64, line: &str) -> Result<(), Failure> {
     }
     let (completion, outcome, method, kind, cleanup_failed) = {
         let mut state = lock(&shared.state);
+        // An ended session's tickets are being settled with what was known at its end.
+        if state.snapshot.failure.is_some() {
+            return Ok(());
+        }
         let Some(index) = state
             .pending
             .iter()
@@ -1288,17 +1309,36 @@ fn ingress(shared: &Arc<Shared>, seq: u64, line: &str) -> Result<(), Failure> {
     }
     publish(shared, seq, method, &frame, kind, None)
 }
-/// Records that the agent sent something of its own while a prompt was outstanding. The
-/// prompt counts from the moment its frame is handed to the writer: the agent can answer
-/// before the write is known to have finished, and only an agent that is known to have
-/// sent nothing may be said to have refused the turn.
-fn note_prompt_activity(state: &mut State) {
-    let outstanding = |p: &Pending| matches!(p.action, Action::Prompt) && p.dispatched;
-    if state.pending.iter().any(|p| outstanding(p) && !p.responded) {
+/// Records that the agent sent the record at `seq` of its own while a prompt was
+/// outstanding. The prompt counts from the moment its frame is handed to the writer: the
+/// agent can answer before the write is known to have finished, and only an agent that is
+/// known to have sent nothing may be said to have refused the turn. A record that the
+/// agent sent before any byte of the prompt was written isn't an answer to it, however
+/// late the dispatcher comes to it.
+fn note_prompt_activity(state: &mut State, seq: u64) {
+    let outstanding = |p: &Pending| {
+        matches!(p.action, Action::Prompt) && p.dispatched && !p.responded && !predates(p, seq)
+    };
+    if state.pending.iter().any(outstanding) {
         if let Some((_, active)) = &mut state.prompt_activity {
             *active = true;
         }
     }
+}
+/// Whether the transport's reader had read the line at `seq` before its writer took this
+/// frame: the writer hasn't come to it, never did, or had that line read at its claim.
+/// The reader can be ahead of the dispatcher, so such a line can be routed only after the
+/// frame is handed over. A lower bound, as
+/// [`lines_read_before_claim`](crate::rpc::RpcWriteReceipt::lines_read_before_claim) is.
+fn predates(p: &Pending, seq: u64) -> bool {
+    p.receipt.as_ref().is_some_and(|receipt| {
+        matches!(
+            receipt.status(),
+            RpcWriteStatus::Queued | RpcWriteStatus::Finished(RpcWriteOutcome::NotWritten(_))
+        ) || receipt
+            .lines_read_before_claim()
+            .is_some_and(|read| seq < read)
+    })
 }
 fn request_key(id: &Value) -> Result<String, Failure> {
     match id {

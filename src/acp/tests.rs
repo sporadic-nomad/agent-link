@@ -970,6 +970,65 @@ fn response_publication_retains_admission_and_close_preserves_observed_result() 
     assert!(app.snapshot().last_prompt.is_some());
 }
 
+/// A second close returns only once every ticket is settled, as the first does: a host's
+/// close can race the dispatcher's own failure, or another close, which is still
+/// settling them.
+#[test]
+fn a_concurrent_close_returns_with_every_ticket_settled() {
+    let (app, _events) = ready(AcpLimits::default());
+    let first = app.prompt("hello", deadline()).unwrap();
+    let second = app.cancel(deadline()).unwrap();
+    let (entered, release) = first.completion.pause_next_finish();
+    let worker = {
+        let shared = Arc::clone(&app.shared);
+        std::thread::spawn(move || shared.stop(Failure::Eof))
+    };
+    entered
+        .recv_timeout(Duration::from_secs(5))
+        .expect("the first close is settling its tickets");
+    app.close();
+    for ticket in [&first, &second] {
+        let outcome = ticket.outcome().expect("settled when close returns");
+        assert!(matches!(&*outcome, RequestOutcome::NotSent(Failure::Eof)));
+    }
+    drop(release);
+    worker.join().unwrap();
+    let state = lock(&app.shared.state);
+    assert!(matches!(state.snapshot.failure, Some(Failure::Eof)));
+    assert!(state.pending.is_empty());
+}
+
+/// A close settles an unwritten request as never sent before it removes it. A dispatcher
+/// that had already seen the connection open must not write that request afterwards: a
+/// host that sends it again on `NotSent` would have the agent receive it twice. Nor does
+/// a response that arrives then replace what the close decided.
+#[test]
+fn a_request_that_close_settled_as_not_sent_is_never_written() {
+    let (app, _events) = ready(AcpLimits::default());
+    let prompt = app.prompt("hello", deadline()).unwrap();
+    let (entered, release) = prompt.completion.pause_next_finish();
+    let closer = {
+        let shared = Arc::clone(&app.shared);
+        std::thread::spawn(move || shared.stop(Failure::Closed))
+    };
+    entered
+        .recv_timeout(Duration::from_secs(5))
+        .expect("the close is settling its tickets");
+    // The close has classified the prompt and released the lock; the prompt is still
+    // registered. This is the dispatcher's pass after its own check of the failure.
+    assert!(take_write(&app.shared, false).is_none());
+    let line =
+        json!({"jsonrpc":"2.0","id":prompt.id(),"result":{"stopReason":"end_turn"}}).to_string();
+    assert!(ingress(&app.shared, 1, &line).is_ok());
+    drop(release);
+    closer.join().unwrap();
+    assert!(matches!(
+        &*prompt.outcome().unwrap(),
+        RequestOutcome::NotSent(Failure::Closed)
+    ));
+    assert!(app.snapshot().last_prompt.is_none());
+}
+
 /// The session facade tells a refused turn from a failed one by whether the agent sent
 /// anything of its own while the prompt was outstanding. That is recorded as the agent's
 /// records are read, so it never depends on when their events are.
@@ -1030,6 +1089,57 @@ fn prompt_activity_counts_only_the_agents_records_while_the_prompt_is_outstandin
         let next = app.prompt("again", deadline()).unwrap();
         assert!(!app.prompt_was_active(next.id()));
         assert!(app.prompt_was_active(prompt.id()));
+    }
+}
+
+/// The transport's reader can be ahead of the dispatcher: an update that the agent sent
+/// while idle can be routed only once the prompt has been handed to the writer. The
+/// agent sent it before any byte of the prompt was written, so it isn't the prompt's, and
+/// a refusal that follows is still a refusal. The write's receipt tells: the prompt still
+/// waits for the writer, or the reader had the line when the writer took the prompt.
+#[cfg(feature = "session")]
+#[test]
+fn a_record_read_before_the_prompt_was_written_is_not_prompt_activity() {
+    use crate::rpc::QueueForTest;
+
+    let update = |app: &AcpClient, seq: u64| {
+        let chunk =
+            json!({"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"x"}});
+        let line = json!({"jsonrpc":"2.0","method":"session/update",
+            "params":{"sessionId":"s","update":chunk}});
+        ingress(&app.shared, seq, &line.to_string()).unwrap();
+    };
+    // (the sequence of an update routed after the write, whether it is the prompt's)
+    for (after_write, active) in [(1, false), (2, true)] {
+        let (app, _events) = ready(AcpLimits::default());
+        let prompt = app.prompt("hello", deadline()).unwrap();
+        // The reader has read two lines that the dispatcher hasn't routed yet.
+        let queue = QueueForTest::new(2);
+        queue.read_lines(2);
+        // Handed to the transport, as the dispatcher does.
+        {
+            let mut state = lock(&app.shared.state);
+            let mut pending = state.pending.iter_mut();
+            let p = pending.find(|p| p.id.as_deref() == Some(prompt.id()));
+            let p = p.unwrap();
+            let line = p.line.take().unwrap();
+            p.dispatched = true;
+            p.receipt = Some(queue.send(&line, deadline()).unwrap());
+        }
+        // The writer hasn't come to the prompt.
+        update(&app, 0);
+        assert!(!app.prompt_was_active(prompt.id()));
+        // It takes the prompt after the reader's two lines, and writes it.
+        assert!(queue.write().is_some());
+        update(&app, after_write);
+        assert_eq!(app.prompt_was_active(prompt.id()), active);
+        let error = json!({"code":-32602,"message":"synthetic refusal"});
+        input(
+            &app,
+            json!({"jsonrpc":"2.0","id":prompt.id(),"error":error}),
+        );
+        assert_eq!(app.prompt_was_active(prompt.id()), active);
+        assert_eq!(app.failure(), None);
     }
 }
 

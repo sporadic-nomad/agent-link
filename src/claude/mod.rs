@@ -465,45 +465,41 @@ impl Shared {
     fn stop(&self, failure: Failure) {
         let completions = {
             let mut state = lock(&self.state);
-            if state.snapshot.failure.is_some() {
-                return;
-            }
-            state.snapshot.failure = Some(failure);
-            // Once the write receipts are removed, an in-flight result can no longer
-            // establish which messages it could answer.
+            let failure = *state.snapshot.failure.get_or_insert(failure);
+            // An in-flight result no longer records which messages it could answer.
             state.awaiting_answer.clear();
             state.approvals.clear();
-            state
-                .pending
-                .drain(..)
-                .map(|p| {
-                    let outcome = p.committed.unwrap_or_else(|| {
-                        let status = p.receipt.as_ref().map(RpcWriteReceipt::status);
-                        match status {
-                            Some(RpcWriteStatus::Finished(RpcWriteOutcome::Written))
-                                if p.action == Action::Write =>
-                            {
-                                Outcome::Written
-                            }
-                            _ => Outcome::Failed {
-                                failure,
-                                may_have_been_written: p.dispatched
-                                    && !matches!(
-                                        status,
-                                        Some(RpcWriteStatus::Finished(
-                                            RpcWriteOutcome::NotWritten(_)
-                                        ))
-                                    ),
-                            },
-                        }
-                    });
-                    (p.ticket, outcome)
-                })
-                .collect::<Vec<_>>()
+            // Every ticket stays registered until it is settled below. A second caller,
+            // such as a host's close that races the dispatcher's own failure, then
+            // settles them too, instead of returning before the first has finished.
+            let settle = |p: &mut Pending| {
+                let status = p.receipt.as_ref().map(RpcWriteReceipt::status);
+                let outcome = p.committed.get_or_insert_with(|| match status {
+                    Some(RpcWriteStatus::Finished(RpcWriteOutcome::Written))
+                        if p.action == Action::Write =>
+                    {
+                        Outcome::Written
+                    }
+                    _ => Outcome::Failed {
+                        failure,
+                        may_have_been_written: p.dispatched
+                            && !matches!(
+                                status,
+                                Some(RpcWriteStatus::Finished(RpcWriteOutcome::NotWritten(_)))
+                            ),
+                    },
+                });
+                (Arc::clone(&p.ticket), outcome.clone())
+            };
+            state.pending.iter_mut().map(settle).collect::<Vec<_>>()
         };
+        // Never under the lock: settling a ticket wakes its waiters.
         for (ticket, outcome) in completions {
             ticket.finish(outcome);
         }
+        // The failure refuses every admission, so all that was registered is settled now.
+        let pending = std::mem::take(&mut lock(&self.state).pending);
+        drop(pending);
         self.events.close();
     }
     fn enqueue(
@@ -859,6 +855,9 @@ impl ClaudeSession {
     }
     /// Reserved control admission. A successful response is not turn completion.
     /// After a resume, it's refused until Claude reports the expected ID.
+    ///
+    /// Claude's interrupt names no turn, so any message sent after this call enters the
+    /// transport after the interrupt, even while another control frame is being written.
     pub fn interrupt(&self, deadline: Instant) -> crate::Result<Ticket> {
         self.shared.enqueue(
             Action::Control,
@@ -1036,6 +1035,12 @@ fn prune(state: &mut State) {
     });
 }
 
+/// An interrupt that the dispatcher hasn't handed to the transport. The interrupt is the
+/// only control request besides `initialize`; approval replies are writes.
+fn is_unsent_interrupt(p: &Pending) -> bool {
+    p.action == Action::Control && p.line.is_some()
+}
+
 /// How many lines the transport's reader had read when its writer took this frame.
 fn read_before_claim(p: &Pending) -> Option<u64> {
     p.receipt
@@ -1066,11 +1071,13 @@ fn run_loop(
     // (`MessageResults::last`).
     let mut backlog: Option<(String, usize)> = None;
     loop {
-        if lock(&shared.state).snapshot.failure.is_some() {
-            break;
-        }
         let (dispatch, complete, failure) = {
             let mut state = lock(&shared.state);
+            // Under the lock that `stop` classifies the frames under: one that it has
+            // settled as unwritten must never be written afterwards.
+            if state.snapshot.failure.is_some() {
+                break;
+            }
             let now = Instant::now();
             let mut failure = state
                 .approvals
@@ -1130,19 +1137,26 @@ fn run_loop(
                         )
                     })
             });
+            // An interrupt names no turn. A message admitted after one may enter the
+            // transport's FIFO only after it, even while the control lane is busy with
+            // another frame: written after the message, the interrupt would stop the
+            // message's turn instead of the one that it was admitted for.
+            let interrupt = state.pending.iter().position(is_unsent_interrupt);
             let dispatch = state
                 .pending
                 .iter_mut()
-                .filter(|p| {
+                .enumerate()
+                .filter(|(index, p)| {
                     failure.is_none()
                         && !draining
                         && p.line.is_some()
                         && if p.control {
                             !control_active
                         } else {
-                            !ordinary_active
+                            !ordinary_active && interrupt.is_none_or(|at| *index < at)
                         }
                 })
+                .map(|(_, p)| p)
                 .min_by_key(|p| !p.control)
                 .and_then(|p| {
                     if !p.control {
@@ -1266,6 +1280,10 @@ fn route_line(shared: &Arc<Shared>, seq: u64, line: &str) -> Result<(), Failure>
             .ok_or(Failure::Protocol)?;
         let completion = {
             let mut state = lock(&shared.state);
+            // An ended session's tickets are being settled with what was known at its end.
+            if state.snapshot.failure.is_some() {
+                return Ok(());
+            }
             let Some(p) = state
                 .pending
                 .iter_mut()
@@ -1309,6 +1327,10 @@ fn route_line(shared: &Arc<Shared>, seq: u64, line: &str) -> Result<(), Failure>
         .map(str::to_owned);
     {
         let mut state = lock(&shared.state);
+        // As above: nothing is recorded for the frames that a close still holds.
+        if state.snapshot.failure.is_some() {
+            return Ok(());
+        }
         if let Some(id) = &session_id {
             if id.is_empty()
                 || shared

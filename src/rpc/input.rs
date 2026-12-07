@@ -420,10 +420,10 @@ impl Input {
 
 /// A write queue without a writer thread, for adapter tests that decide when the writer
 /// claims a line.
-#[cfg(all(test, any(feature = "pi", feature = "claude")))]
+#[cfg(all(test, any(feature = "pi", feature = "claude", feature = "acp")))]
 pub(crate) struct QueueForTest(Input);
 
-#[cfg(all(test, any(feature = "pi", feature = "claude")))]
+#[cfg(all(test, any(feature = "pi", feature = "claude", feature = "acp")))]
 impl QueueForTest {
     pub(crate) fn new(max_lines: usize) -> Self {
         Self(Input::new(RpcLimits {
@@ -442,7 +442,7 @@ impl QueueForTest {
     }
 
     /// The reader's count of the stdout lines that it has read so far.
-    #[cfg(feature = "claude")]
+    #[cfg(any(feature = "claude", feature = "acp"))]
     pub(crate) fn read_lines(&self, lines: u64) {
         self.0.note_lines_read(lines);
     }

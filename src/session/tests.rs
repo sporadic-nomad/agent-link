@@ -322,6 +322,24 @@ fn acp_decisions_follow_option_kinds_only() {
         acp_choice(&shared, Decision::Deny),
         Some(Choice::AcpCancel)
     ));
+    // A shared ID rules out only the options that have it: a later one of the same kind
+    // with an ID of its own is still the choice.
+    let later = json!({"options": [
+        {"optionId": "yes", "name": "Once", "kind": "allow_once"},
+        {"optionId": "yes", "name": "Always", "kind": "allow_always"},
+        {"optionId": "once", "name": "Just this", "kind": "allow_once"},
+        {"optionId": "no", "name": "Once", "kind": "reject_once"},
+        {"optionId": "no", "name": "Always", "kind": "reject_always"},
+        {"optionId": "not-now", "name": "Not now", "kind": "reject_once"},
+    ]});
+    assert_eq!(
+        id(acp_choice(&later, Decision::Allow)).as_deref(),
+        Some("once")
+    );
+    assert_eq!(
+        id(acp_choice(&later, Decision::Deny)).as_deref(),
+        Some("not-now")
+    );
 }
 
 #[test]
