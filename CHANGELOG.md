@@ -273,6 +273,9 @@ format. Versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### Fixed
 
+- Pi dialog expiry now queues a cancellation even when aborts or host replies fill the
+  control queue. The cancellation uses the dialog budget until its write finishes.
+
 - A buffered Claude result can no longer end a turn whose message the transport never
   wrote. Codex interrupts now target the turn identified by the facade's own start
   response, even while its completion and a successor's start are queued.

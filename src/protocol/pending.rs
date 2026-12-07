@@ -1,5 +1,4 @@
 //! Common registration/admission records; wire actions and outcomes remain generic.
-use std::collections::VecDeque;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -30,15 +29,15 @@ pub(crate) struct Pending<A, R, C> {
 
 /// Nonblocking admission within the caller's registration lock. Active and responded
 /// but unpublished records still count. Callers reserve control capacity separately.
-pub(crate) fn admit<A, R, C>(
-    pending: &VecDeque<Pending<A, R, C>>,
+pub(crate) fn admit<'a, A: 'a, R: 'a, C: 'a>(
+    pending: impl IntoIterator<Item = &'a Pending<A, R, C>>,
     bytes: usize,
     control: bool,
     max_count: usize,
     max_bytes: usize,
 ) -> Result<()> {
     let (count, used) = pending
-        .iter()
+        .into_iter()
         .filter(|p| p.control == control)
         .fold((0usize, 0usize), |(count, bytes), p| {
             (count + 1, bytes + p.bytes)

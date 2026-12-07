@@ -51,16 +51,17 @@ pub struct Limits {
     pub pending_requests: usize,
     /// Their serialized bytes. Default: 32 MiB.
     pub pending_bytes: usize,
-    /// Aborts and dialog replies, including automatic cancellations, awaiting their write
+    /// Aborts and host dialog replies awaiting their write
     /// or response. Separate from ordinary requests, so they are never queued behind them.
     /// Default: 8.
     pub control_capacity: usize,
     /// Their serialized bytes. Default: 32 MiB.
     pub control_bytes: usize,
-    /// Unanswered dialogs. Another one fails the session with [`Failure::Overloaded`].
+    /// Unanswered dialogs, including expiry cancellations awaiting their write. Another one fails the session with [`Failure::Overloaded`].
     /// Default: 8.
     pub dialogs: usize,
-    /// Serialized bytes of unanswered dialog requests, and of their IDs once more.
+    /// Serialized bytes of unanswered dialog requests and their IDs once more. On expiry,
+    /// the cancellation uses this budget until its write finishes.
     /// Default: 16 MiB.
     pub dialog_bytes: usize,
     /// How long the host has to answer a dialog, from its arrival; Pi's own shorter

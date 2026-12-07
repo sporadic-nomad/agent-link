@@ -697,7 +697,8 @@ inferred from its title or options.
 
 **Unanswered, a dialog doesn't end the session, unlike an approval.** At its deadline, the
 adapter writes a cancellation itself (or Pi resolves it after its own `timeout`), and the
-run goes on. Dropping a token sends nothing.
+run goes on. An expiry cancellation uses the dialog's own slot and byte budget until
+written, so it can be queued even when the control queue is full. Dropping a token sends nothing.
 
 Under `ApprovalPolicy::AutoDeny` and `AutoAllow`, the facade **cancels each dialog as it
 delivers its event**, and records the cancellation's ticket, or why it couldn't be sent, in

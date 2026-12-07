@@ -119,6 +119,8 @@ enum Action {
     AbortRun(u64),
     /// A dialog reply, which Pi doesn't answer.
     Reply,
+    /// A cancellation charged to the expired dialog until its write finishes.
+    ExpireDialog,
 }
 
 impl Action {
@@ -127,7 +129,7 @@ impl Action {
         match self {
             Self::Command(command) => Some(command),
             Self::AbortRun(_) => Some(Command::Abort),
-            Self::Reply => None,
+            Self::Reply | Self::ExpireDialog => None,
         }
     }
 }
@@ -584,7 +586,14 @@ impl Shared {
         } else {
             (self.limits.pending_requests, self.limits.pending_bytes)
         };
-        crate::protocol::admit(&state.pending, bytes, control, count, budget)?;
+        // Expiry writes use the slots and bytes of the dialogs they replace.
+        if action != Action::ExpireDialog {
+            let requests = state
+                .pending
+                .iter()
+                .filter(|p| p.action != Action::ExpireDialog);
+            crate::protocol::admit(requests, bytes, control, count, budget)?;
+        }
         let completion = Completion::new();
         let ticket_id = id.clone().unwrap_or_default();
         state.pending.push_back(Pending {
@@ -767,7 +776,10 @@ fn limits_fit(l: Limits, address: usize) -> bool {
     let memory = [
         (l.pending_requests, std::mem::size_of::<Pending>()),
         (l.control_capacity, std::mem::size_of::<Pending>()),
-        (l.dialogs, std::mem::size_of::<Offered>()),
+        (
+            l.dialogs,
+            std::mem::size_of::<Offered>().max(std::mem::size_of::<Pending>()),
+        ),
         (l.events, std::mem::size_of::<Event>()),
     ];
     // A byte budget is only compared with a total that never exceeds it, so it needs no
@@ -1148,9 +1160,12 @@ fn expire_dialogs(shared: &Shared, state: &mut State, now: Instant) -> Result<()
         let frame = json!({"type": "extension_ui_response", "id": id, "cancelled": true});
         let line =
             encode(&frame, shared.limits.max_frame_bytes).map_err(|_| Failure::Overloaded)?;
+        // The cancellation repeats the ID once and has less framing than even
+        // the smallest dialog request. Transfer its registry charge under this lock.
+        debug_assert!(line.len() < offered.bytes);
         let deadline = now + shared.limits.control_timeout;
         shared
-            .enqueue(state, None, Action::Reply, line, true, deadline)
+            .enqueue(state, None, Action::ExpireDialog, line, true, deadline)
             .map_err(|_| Failure::Overloaded)?;
     }
     Ok(())
@@ -1379,9 +1394,18 @@ fn dialog(shared: &Arc<Shared>, record: &Record) -> Result<(), Failure> {
         if state.dialogs.contains_key(&id) {
             return Err(Failure::Protocol);
         }
-        let used: usize = state.dialogs.values().map(|d| d.bytes).sum();
-        if state.dialogs.len() >= limits.dialogs || bytes > limits.dialog_bytes.saturating_sub(used)
-        {
+        let cancellations = state
+            .pending
+            .iter()
+            .filter(|p| p.action == Action::ExpireDialog);
+        let (count, used) = cancellations.fold(
+            (
+                state.dialogs.len(),
+                state.dialogs.values().map(|d| d.bytes).sum::<usize>(),
+            ),
+            |(count, used), p| (count + 1, used + p.bytes),
+        );
+        if count >= limits.dialogs || bytes > limits.dialog_bytes.saturating_sub(used) {
             return Err(Failure::Overloaded);
         }
         state.dialogs.insert(

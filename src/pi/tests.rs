@@ -1898,22 +1898,60 @@ fn dialogs_expire_on_pis_timeout_quietly_and_on_ours_with_a_cancellation() {
 }
 
 #[test]
-fn an_unanswered_dialog_that_cannot_be_cancelled_overloads_the_session() {
+fn expired_dialogs_are_cancelled_even_while_aborts_hold_every_control_slot() {
     let limits = Limits {
-        dialog_timeout: Duration::from_millis(10),
+        dialogs: 3,
         control_capacity: 2,
         ..Limits::default()
     };
     let shared = shared_with(limits, NativeEvents::Retain, None);
-    command(&shared, Command::Abort).unwrap();
-    command(&shared, Command::Abort).unwrap();
-    dialog(&shared, "input");
-    std::thread::sleep(Duration::from_millis(20));
-    let mut draining = false;
-    assert_eq!(
-        maintenance(&shared, &mut draining),
-        Err(Failure::Overloaded)
-    );
+    let aborts = [
+        command(&shared, Command::Abort).unwrap(),
+        command(&shared, Command::Abort).unwrap(),
+    ];
+    assert_eq!(written(&shared).len(), 2);
+    let dialogs = ["confirm", "input", "editor"].map(|kind| dialog(&shared, kind));
+    let now = dialogs.iter().map(Dialog::deadline).max().unwrap();
+    expire_dialogs(&shared, &mut lock(&shared.state), now).unwrap();
+    let mut replies = Vec::new();
+    for _ in &dialogs {
+        dispatch(&shared, &mut false, &mut |line, _| {
+            replies.push(serde_json::from_str::<Value>(line).unwrap());
+            Ok(RpcWriteReceipt::finished_for_test(RpcWriteOutcome::Written))
+        });
+        maintenance(&shared, &mut false).unwrap();
+    }
+    for token in &dialogs {
+        assert!(matches!(token.cancel(), Err(PiError::StaleDialog)));
+        let expected =
+            json!({"type":"extension_ui_response","id":token.request_id(),"cancelled":true});
+        assert!(replies.contains(&expected));
+    }
+    assert_eq!(replies.len(), dialogs.len());
+    assert_eq!(lock(&shared.state).snapshot.expired_dialogs, 3);
+    assert!(aborts.iter().all(|abort| abort.outcome().is_none()));
+    dialog(&shared, "select");
+}
+
+#[test]
+fn queued_expiry_writes_stay_within_the_dialog_count_and_byte_budgets() {
+    let first = fixture()["dialogs"]["input"].clone();
+    let mut second = first.clone();
+    second["id"] = json!("fixture-dialog-other");
+    let bytes = second.to_string().len() + second["id"].as_str().unwrap().len();
+    for (dialogs, dialog_bytes) in [(1, usize::MAX / 2), (2, bytes)] {
+        let limits = Limits {
+            dialogs,
+            dialog_bytes,
+            ..Limits::default()
+        };
+        let shared = shared_with(limits, NativeEvents::Omit, None);
+        feed(&shared, 0, &first).unwrap();
+        let token = recv(&shared).dialog.unwrap();
+        expire_dialogs(&shared, &mut lock(&shared.state), token.deadline()).unwrap();
+        // The live token has expired, but its cancellation still needs to be written.
+        assert_eq!(feed(&shared, 1, &second), Err(Failure::Overloaded));
+    }
 }
 
 #[test]

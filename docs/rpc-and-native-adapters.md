@@ -597,9 +597,9 @@ plain `Other` events, because Pi waits for no answer.
 
 A dialog's token expires at the earlier of Pi's `timeout` and `Limits::dialog_timeout`
 (5 minutes), counted from its arrival. Pi resolves a dialog with its own timeout itself.
-For any other, the adapter writes Pi's cancellation (`cancelled: true`), so an unanswered
-dialog never blocks an extension for longer; if it can't be queued, the session fails with
-`Overloaded`. `Snapshot::expired_dialogs` counts expired dialogs. A reply's ticket proves
+For any other, the adapter queues Pi's cancellation (`cancelled: true`) even if aborts
+or host replies fill the control queue. Until written, it occupies the expired dialog's
+slot and counts its serialized bytes against `dialog_bytes`. `Snapshot::expired_dialogs` counts expired dialogs. A reply's ticket proves
 only the write: Pi ignores a reply to a dialog that it already resolved, for example after
 an abort.
 
