@@ -17,17 +17,17 @@ Add `agent-link` from crates.io to `Cargo.toml`:
 ```toml
 [dependencies]
 # Default features: `screen` + `agent`
-agent-link = "0.4"
+agent-link = "0.5"
 
 # Minimal PTY-only build (no vt100, regex, or agent profiles)
-# agent-link = { version = "0.4", default-features = false }
+# agent-link = { version = "0.5", default-features = false }
 
 # Add headless stdio RPC, CLI probes, or Tokio adapters
-# agent-link = { version = "0.4", features = ["rpc", "probe", "tokio"] }
+# agent-link = { version = "0.5", features = ["rpc", "probe", "tokio"] }
 
 # Drive Codex, Claude, Pi and ACP agents through one API, blocking or awaited
-# agent-link = { version = "0.4", features = ["session"] }
-# agent-link = { version = "0.4", features = ["session", "tokio"] }
+# agent-link = { version = "0.5", features = ["session"] }
+# agent-link = { version = "0.5", features = ["session", "tokio"] }
 ```
 
 For development, use `{ path = "../agent-link" }` or

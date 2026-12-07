@@ -6,6 +6,11 @@ format. Versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
+## [0.5.0] — 2026-12-07
+
+This release also publishes `agent-link-config` 0.2.0, which requires core 0.5.0. Its own
+API is unchanged, but it exposes core types, so it moves to a new minor version with core.
+
 ### Added
 
 - `session` feature: `session::Session` drives Codex app-server, ACP and Claude

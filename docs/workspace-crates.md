@@ -1,7 +1,7 @@
 # Workspace Companion Crates (`config`, `supervisor`, `daemon`, `http`)
 
 Alongside the core `agent-link` crate, the repository workspace includes four companion crates:
-- `agent-link-config` (`config/`), which provides host settings for `agent-link` 0.4
+- `agent-link-config` (`config/`), which provides host settings for `agent-link` 0.5
 - `agent-link-supervisor` (`supervisor/`), `agent-link-daemon` (`daemon/`) and `agent-link-http` (`http/`), which are **unpublished** (`publish = false`)
 
 They are excluded from the published `agent-link` package on crates.io and do not add dependencies (such as SQLite or HTTP parsers), async runtimes, or modified `Drop` behavior to `agent-link`. Default Cargo commands at the repository root select `agent-link` only; pass `-p <crate>` to build or test them.
@@ -16,7 +16,7 @@ Agent settings for a host application. For now, it describes agents, checks the 
 
 ```toml
 [dependencies]
-agent-link-config = "0.1"
+agent-link-config = "0.2"
 ```
 
 ### Drivers

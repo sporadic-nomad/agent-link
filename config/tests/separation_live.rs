@@ -35,8 +35,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use agent_link::agent::compatibility::Compatibility;
 use agent_link::agent::{
     AgentProfile, Dialog, DialogKind, LaunchPlan, LoginCheck, ModelChoice, Permissions, RpcLaunch,
-    RpcLaunchOptions, RpcOverrides, ScreenState, SeparationEvidence, ShellKind, SignInCommand,
-    SignInMarker, SignInMethod, SignalHints, TrustPolicy,
+    RpcLaunchOptions, RpcOverrides, RpcProtocol, ScreenState, SeparationEvidence, ShellKind,
+    SignInCommand, SignInMarker, SignInMethod, SignalHints, TrustPolicy,
 };
 use agent_link::claude::{self, ClaudeSession};
 use agent_link::codex::{self, CodexAppServer, CodexEvents, CodexOptions};
@@ -945,6 +945,9 @@ impl AgentProfile for Evidenced {
     }
     fn rpc_launch_with_options(&self, options: &RpcLaunchOptions) -> agent_link::Result<RpcLaunch> {
         self.inner.rpc_launch_with_options(options)
+    }
+    fn rpc_protocol(&self) -> Option<RpcProtocol> {
+        self.inner.rpc_protocol()
     }
 }
 

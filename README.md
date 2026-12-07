@@ -14,7 +14,7 @@ transports.
 - **No UI or host-framework dependency:** applications own rendering and UX over a
   synchronous, thread-backed core, with optional Tokio adapters behind `tokio`.
 
-**Version: 0.4.1** · **MSRV: 1.85** · **License: MIT.** Before 1.0, minor releases may
+**Version: 0.5.0** · **MSRV: 1.85** · **License: MIT.** Before 1.0, minor releases may
 introduce breaking API changes. See the [user manual](docs/README.md) for usage guides
 and [release preparation](CONTRIBUTING.md#release-preparation) for publication
 requirements.
@@ -48,10 +48,10 @@ tools without approval where supported (and disable Codex's sandbox). Set
 
 ```toml
 [dependencies]
-agent-link = "0.4" # default: screen + agent
-# agent-link = { version = "0.4", default-features = false }
-# agent-link = { version = "0.4", features = ["session", "tokio"] }
-# agent-link = { version = "0.4", features = ["rpc", "probe", "tools", "tokio"] }
+agent-link = "0.5" # default: screen + agent
+# agent-link = { version = "0.5", default-features = false }
+# agent-link = { version = "0.5", features = ["session", "tokio"] }
+# agent-link = { version = "0.5", features = ["rpc", "probe", "tools", "tokio"] }
 ```
 
 ## Examples

@@ -11,8 +11,8 @@ each Pi extension dialog a [token of its own](#dialogs-pi). It implies `codex`, 
 theirs.** Runnable example: [`examples/session_prompt.rs`](../examples/session_prompt.rs).
 
 ```toml
-agent-link = { version = "0.4", features = ["session"] }
-# agent-link = { version = "0.4", features = ["session", "tokio"] } # to await it
+agent-link = { version = "0.5", features = ["session"] }
+# agent-link = { version = "0.5", features = ["session", "tokio"] } # to await it
 ```
 
 **Prev:** [Permissions & Probes](permissions-and-probes.md) · **Next:** [RPC & Native Adapters](rpc-and-native-adapters.md)
@@ -715,7 +715,7 @@ host's.
 ## Async (`tokio`)
 
 ```toml
-agent-link = { version = "0.4", features = ["session", "tokio"] }
+agent-link = { version = "0.5", features = ["session", "tokio"] }
 ```
 
 With `tokio` too, an async host awaits the same objects without blocking a runtime thread:
